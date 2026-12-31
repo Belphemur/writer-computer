@@ -130,6 +130,32 @@ export const commands = {
 	serverGatewayStatus: (hostId: string, options?: InvokeOptions) => __TAURI_INVOKE<GatewayStatusData>("plugin:server|server_gateway_status", { hostId }, options),
 	serverGatewayVerificationAccept: (hostId: string, flowId: string, options?: InvokeOptions) => __TAURI_INVOKE<GatewayOkReply>("plugin:server|server_gateway_verification_accept", { hostId, flowId }, options),
 	serverGatewayVerificationReject: (hostId: string, flowId: string, options?: InvokeOptions) => __TAURI_INVOKE<GatewayOkReply>("plugin:server|server_gateway_verification_reject", { hostId, flowId }, options),
+	/** The repository of the vault in this window, or `url` as it was typed. */
+	serverGitDefaults: (url: string | null, options?: InvokeOptions) => __TAURI_INVOKE<GitDefaults>("plugin:server|server_git_defaults", { url }, options),
+	/** What a server's Git is and does now. */
+	serverGitView: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<GitView>("plugin:server|server_git_view", { id }, options),
+	/**
+	 * The key and the host's keys for the repository at `url`: the server begins, and the view says
+	 * how far it is.
+	 */
+	serverGitPrepare: (id: string, url: string, key: GitKeySource, newKey: boolean, options?: InvokeOptions) => __TAURI_INVOKE<GitView>("plugin:server|server_git_prepare", { id, url, key, newKey }, options),
+	/** Checks the access and syncs. `None`: the user did not trust the host's key, or is being asked. */
+	serverGitSetup: (id: string, setup: GitSetup, options?: InvokeOptions) => __TAURI_INVOKE<GitView | null>("plugin:server|server_git_setup", { id, setup }, options),
+	serverGitSync: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<GitView>("plugin:server|server_git_sync", { id }, options),
+	/**
+	 * Whether "Add it for me" has something to add with: a login on this computer that administers the
+	 * repository.
+	 */
+	serverGitCanAdd: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_git_can_add", { id }, options),
+	/** Adds the server's key on the forge, with the user's own login there. */
+	serverGitKeyAdd: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<KeyAdded>("plugin:server|server_git_key_add", { id }, options),
+	/**
+	 * Once the server works with a new key, or without one: those it had are taken off the forge. The
+	 * key the user added by hand is kept on record, so that they are told of it when it is of no use.
+	 */
+	serverGitTidy: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<KeyLeft[]>("plugin:server|server_git_tidy", { id }, options),
+	/** Unlinks the server's vault, on the user's yes. `None`: they said no, or are being asked. */
+	serverGitRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<RemoteRemoved | null>("plugin:server|server_git_remove", { id }, options),
 };
 
 /** Built-in Tauri events */
@@ -718,6 +744,60 @@ export type GatewayStatusData = {
 	lastError?: string | null,
 };
 
+/**  How a server reaches its vault's remote. */
+export type GitAuth = 
+/**  `https` with the stored token. */
+"token" | 
+/**  SSH with a key the server made. */
+"deploy-key" | 
+/**  SSH with a key file the user mounted. */
+"mounted-key";
+
+/**  The repository to offer, in both ways to write it. */
+export type GitDefaults = {
+	ssh?: string | null,
+	https?: string | null,
+	/**  A deploy key is what to begin with. */
+	deployKey: boolean,
+	tokenHint: string,
+	/**  Who the vault here signs its versions as. */
+	name?: string | null,
+	email?: string | null,
+};
+
+/**  Where a key comes from. */
+export type GitKeySource = "made" | "mounted";
+
+/**
+ *  What the page sends to link a server to a repository. The token is not here: the user typed it in
+ *  the window for secrets, which sent it.
+ */
+export type GitSetup = {
+	/**  Absent: the one it has. */
+	url?: string | null,
+	auth?: GitAuth | null,
+	name?: string | null,
+	email?: string | null,
+	/**  The fingerprints the user was shown and accepted. */
+	hostKeys?: string[],
+};
+
+/**  A server's Git with what this desktop knows about its forge. */
+export type GitView = {
+	status: HostGitStatus,
+	/**  The forge's name, or its host. */
+	site?: string | null,
+	/**  `owner/repo`. */
+	repo?: string | null,
+	keysPage?: string | null,
+	addHint: string,
+	hostKey?: HostKeyTrust | null,
+	/**  The same repository where port 22 is closed. */
+	otherPort?: string | null,
+	/**  There are deploy keys on the forge that this server does not use any more. */
+	oldKeys: boolean,
+};
+
 /**
  *  The `host.info` agent status rows (installed, version, minimum, ok?, supported/version issue).
  *  The one reply shape shared by the host strip and the desktop `server` feature's deserializer
@@ -748,6 +828,89 @@ export type HostCheck = {
 	crashDisabled: string[],
 };
 
+/**  A key that the remote's host showed. */
+export type HostGitHostKey = {
+	/**  `ED25519`. */
+	algorithm: string,
+	/**  `SHA256:...`. */
+	fingerprint: string,
+};
+
+/**  The public half of a key. There is no type here for the private one. */
+export type HostGitKey = {
+	source: GitKeySource,
+	public: string,
+	fingerprint: string,
+	/**  The forge greeted it as an account's key (a mounted key on GitHub). */
+	opensAccount?: boolean,
+};
+
+/**  What a server's vault is to its version history (ADR 2026-12-30, decision 6). */
+export type HostGitKind = 
+/**  `git.setup` never ran: nothing is versioned. */
+"not-set-up" | 
+/**  The host keeps the history, in a repository of its own outside the vault. */
+"private" | 
+/**  The folder came as a Git clone: its state is shown, and nothing is committed or synced. */
+"clone";
+
+/**  The SSH setup of a server's vault, from the first `git.ssh.prepare` on. */
+export type HostGitSsh = {
+	/**  The address it is for: `git@host:owner/repo.git`, never with a password. */
+	url: string,
+	host: string,
+	port: number,
+	/**  The key in use, or the one that is to be. */
+	key?: HostGitKey | null,
+	/**  One that takes its place once it was seen to read and write. */
+	nextKey?: HostGitKey | null,
+	/**  What the last scan of the host showed, ED25519 first. */
+	scanned: HostGitHostKey[],
+	/**  The user accepted all of it. */
+	hostKeyAccepted: boolean,
+	/**  The key in use was seen to read and to write. */
+	verified: boolean,
+};
+
+/**  The `git.status` facts. No file path, no title and no URL with a login. */
+export type HostGitStatus = {
+	kind?: HostGitKind,
+	/**  The remote as `host/owner/repo`, `None` without one. */
+	remote?: string | null,
+	branch?: string | null,
+	ahead?: number,
+	behind?: number,
+	/**  Seconds since the epoch of the last successful sync since the host started. */
+	lastSync?: number | null,
+	/**  The remote's history is on its way into the vault. */
+	cloning?: boolean,
+	syncing?: boolean,
+	/**  The last failure (a clone, a version or a sync), one line. */
+	error?: string | null,
+	/**  How many files the user has to settle. */
+	conflicts?: number,
+	/**  There is no name and email for the versions, so none is made. */
+	identityError?: boolean,
+	/**
+	 *  One line about the vault that needs the user's eye: a clone that is only shown, a folder that
+	 *  came up empty, ignore rules that keep notes out of versions.
+	 */
+	attention?: string | null,
+	auth?: GitAuth | null,
+	ssh?: HostGitSsh | null,
+	/**  The server has an SSH client. `None`: it is too old to know SSH. */
+	sshReady?: boolean | null,
+	/**  The user mounted a key file. */
+	keyFile?: boolean,
+	/**  What it does right now, while it says so. */
+	step?: HostGitStep | null,
+	/**  What `error` is, as `transport::Kind::name`. */
+	errorKind?: string | null,
+};
+
+/**  What a server's Git does right now. */
+export type HostGitStep = "key" | "host-key" | "read" | "write" | "sync";
+
 /**
  *  The one `host.info` reply shape: the host serializes it and the desktop `server` feature
  *  deserializes the same type (`features/server/rust/control.rs`), never a hand-kept copy.
@@ -777,6 +940,9 @@ export type HostInfo = {
 	 */
 	turnRunning?: boolean | null,
 };
+
+/**  What the host's keys are to this desktop. */
+export type HostKeyTrust = "published" | "unknown" | "mismatch";
 
 /**  An operation on a server as its row shows it. */
 export type HostOperation = "starting" | "updating" | "stopping" | "removing";
@@ -822,6 +988,22 @@ export type HostSummary = {
 	/**  What is being done to the server now, whichever window asked for it. */
 	operation?: HostOperation | null,
 } & HostRecord;
+
+/**  How adding the key ended: nothing said is done. */
+export type KeyAdded = {
+	/**  Why it was not added. */
+	line?: string | null,
+	next?: KeyNext | null,
+};
+
+/**  A deploy key the user has to delete on the forge. */
+export type KeyLeft = {
+	line: string,
+	page?: string | null,
+};
+
+/**  What to do instead. */
+export type KeyNext = "token" | "new-key";
 
 /**  One entry of `secrets.list`: a name and its state, never a value. */
 export type ListedSecret = {
@@ -979,13 +1161,21 @@ export type RemoteProgress = {
 	created?: string | null,
 };
 
+/**  How removing the remote ended. */
+export type RemoteRemoved = {
+	view: GitView,
+	keysLeft: KeyLeft[],
+};
+
 export type RemoteStep = "docker" | "ssh" | "remote-docker" | "context" | "verify";
 
 /**
  *  How a removal the user was asked about ended. A refusal is an error of the command instead: the
  *  removal did not begin, and nothing was removed.
  */
-export type RemovalEnd = { end: "removed" } | 
+export type RemovalEnd = { end: "removed"; 
+/**  The server's deploy keys that are still on their forge. */
+keysLeft?: KeyLeft[] } | 
 /**  The user said no. */
 { end: "kept" } | 
 /**  It began and failed: the entry is still there, and what it names may be half gone. */

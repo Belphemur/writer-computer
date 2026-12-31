@@ -22,6 +22,9 @@ const ipc = vi.hoisted(() => ({
   listenRemoteProgress: vi.fn(),
   remoteCheck: vi.fn(),
   remoteCancel: vi.fn(),
+  gitView: vi.fn(),
+  gitDefaults: vi.fn(),
+  secretsList: vi.fn(),
 }));
 vi.mock("../web/ipc", () => ({ ...ipc, dataVolume: "writer-data", vaultVolume: "writer-vault" }));
 const openExternal = vi.hoisted(() => vi.fn());
@@ -91,6 +94,9 @@ beforeEach(() => {
   Object.values(ipc).forEach((f) => f.mockReset());
   useServerWork.setState({ unusedContexts: [] });
   ipc.setups.mockResolvedValue([]);
+  ipc.gitView.mockResolvedValue({ status: { kind: "not-set-up" }, addHint: "", oldKeys: false });
+  ipc.gitDefaults.mockResolvedValue({ deployKey: true, tokenHint: "" });
+  ipc.secretsList.mockResolvedValue([]);
   ipc.listenHostsChanged.mockResolvedValue(() => {});
   stopListening.mockReset();
   onClose.mockReset();
@@ -284,7 +290,7 @@ describe("a machine that is checked", () => {
     ipc.credentialsStatus.mockResolvedValue(false);
     await click("[data-test=server-next]");
     await click("[data-test=server-start]");
-    expect(at("[data-test=server-step-agents]")).not.toBeNull();
+    expect(at("[data-test=server-step-git]")).not.toBeNull();
     expect(at("[data-test=server-unused-context]")).toBeNull();
   });
 

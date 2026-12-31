@@ -243,9 +243,56 @@ pub struct HostsFile {
     /// a quit cut off left a container no record names.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setups: Vec<String>,
+    /// `host id -> the deploy keys its server has or had`, public halves: what the desktop added on
+    /// a forge, it takes away. By the host's own id, so that pairing it again keeps them.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub deploy_keys: BTreeMap<String, Vec<DeployKey>>,
     /// Keys this version does not know, written back as they were.
     #[serde(flatten)]
     pub other: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The public half of a server's deploy key, on the forge it is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeployKey {
+    /// The forge's name.
+    pub site: String,
+    pub host: String,
+    pub owner: String,
+    pub repo: String,
+    pub public: String,
+    /// Its name there, when this desktop added it; absent for one the user added.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+}
+
+pub fn deploy_keys(data_dir: &Path, host_id: &str) -> Result<Vec<DeployKey>, String> {
+    let mut file = read_file(data_dir)?;
+    Ok(file.deploy_keys.remove(host_id).unwrap_or_default())
+}
+
+/// Puts `key` on record, once: added here is what counts for one the user added before.
+pub fn keep_deploy_key(data_dir: &Path, host_id: &str, key: DeployKey) -> Result<(), String> {
+    let _guard = store_guard();
+    let mut file = read_file(data_dir)?;
+    let keys = file.deploy_keys.entry(host_id.to_string()).or_default();
+    keys.retain(|k| k.public != key.public);
+    keys.push(key);
+    write_file(data_dir, &file)
+}
+
+pub fn forget_deploy_key(data_dir: &Path, host_id: &str, public: &str) -> Result<(), String> {
+    let _guard = store_guard();
+    let mut file = read_file(data_dir)?;
+    let Some(keys) = file.deploy_keys.get_mut(host_id) else {
+        return Ok(());
+    };
+    keys.retain(|k| k.public != public);
+    if keys.is_empty() {
+        file.deploy_keys.remove(host_id);
+    }
+    write_file(data_dir, &file)
 }
 
 impl HostsFile {
@@ -343,6 +390,14 @@ fn upsert_locked(data_dir: &Path, record: HostRecord) -> Result<HostRecord, Stri
         .retain(|s| Some(s.as_str()) != record.setup.as_deref());
     match file.hosts.iter_mut().find(|h| h.id == record.id) {
         Some(existing) => {
+            // set up again: the keys of the server that was there are of no use to this one, and
+            // are taken off their forge once it works
+            if existing.host_id != record.host_id {
+                if let Some(keys) = file.deploy_keys.remove(&existing.host_id) {
+                    let now = file.deploy_keys.entry(record.host_id.clone()).or_default();
+                    now.extend(keys);
+                }
+            }
             let before = std::mem::replace(existing, record.clone()).address;
             file.address_changed(&record.id, before, &record.address);
         }
@@ -377,7 +432,9 @@ pub fn upsert(data_dir: &Path, record: HostRecord) -> Result<HostRecord, String>
 fn remove_locked(data_dir: &Path, id: &str) -> Result<(), String> {
     let id = id.trim();
     let mut file = read_file(data_dir)?;
-    file.hosts.retain(|h| h.id != id);
+    for host in file.hosts.extract_if(.., |h| h.id == id) {
+        file.deploy_keys.remove(&host.host_id);
+    }
     file.paired_addresses.remove(id);
     write_file(data_dir, &file)
 }

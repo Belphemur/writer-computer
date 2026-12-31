@@ -1,0 +1,418 @@
+//! A server's remote and how it is reached (ADR 2026-12-30 "sync a server's vault over SSH with a deploy
+//! key"): `git.ssh.prepare`, what `git.setup` says of a key and of host keys, and the check before the
+//! first sync. The keys are in the host's secret store; the engine is `crate::git::ssh`. No reply, line
+//! or log here has a private half.
+
+use super::host::{begun, not_now, refused, running};
+use super::runtime::{self, Vaults};
+use super::sync::{self, Skip};
+use crate::control::protocol::{
+    GitAuth, GitKeySource, GitSetupArgs, GitSshPrepareArgs, HostGitHostKey, HostGitKey, HostGitSsh,
+    HostGitStep,
+};
+use crate::features::{secrets, Host};
+use crate::git::host::ONLY_SHOWN;
+use crate::git::location::{self, Decided};
+use crate::git::remote_url::{RemoteUrl, Scheme};
+use crate::git::ssh::{self, Key, Known, Slot};
+use crate::git::transport::{self, Access, Exec, Transport, TransportError};
+use crate::git::{config_write, sync as engine};
+use crate::ipc::protocol::IpcError;
+use std::path::Path;
+
+/// How a remote is reached.
+#[derive(Debug, Clone)]
+pub(super) struct Way {
+    url: RemoteUrl,
+    /// The key of an SSH remote.
+    slot: Option<Slot>,
+    host_keys: Vec<String>,
+}
+
+fn told(e: TransportError) -> IpcError {
+    refused(e.line)
+}
+
+/// The remote there is.
+fn remote(root: &Path) -> Option<RemoteUrl> {
+    let url = config_write::remote_url(root, transport::REMOTE).ok()??;
+    RemoteUrl::read(&url)
+}
+
+/// Is the remote of a server's vault reached over SSH?
+pub(super) fn over_ssh(root: &Path) -> bool {
+    location::hosted(root) && remote(root).is_some_and(|u| u.scheme == Scheme::Ssh)
+}
+
+/// An SSH remote whose key was not yet seen to read and write: nothing syncs with it by itself.
+pub(super) fn waits(root: &Path) -> bool {
+    over_ssh(root) && !Known::read(root).is_ok_and(|k| k.verified)
+}
+
+/// What `git.setup` asks for beyond a name: `None` when it says nothing of the remote. Everything is
+/// checked, nothing is written.
+pub(super) fn way(root: &Path, args: &GitSetupArgs) -> Result<Option<Way>, IpcError> {
+    let given = args.url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+    let asks =
+        given.is_some() || args.auth.is_some() || args.token_for_url || !args.host_keys.is_empty();
+    if !asks || location::decided(root) == Some(Decided::Clone) {
+        return Ok(None);
+    }
+    let url = match given {
+        Some(url) => Some(transport::check_host_url(root, url).map_err(told)?),
+        None => remote(root),
+    };
+    let Some(url) = url else { return Ok(None) };
+    let known = Known::read(root).map_err(told)?;
+    let auth = args.auth.unwrap_or(match (url.scheme, known.in_use) {
+        (Scheme::Ssh, Some(Slot::Mounted)) => GitAuth::MountedKey,
+        (Scheme::Ssh, _) => GitAuth::DeployKey,
+        _ => GitAuth::Token,
+    });
+    let slot = match (auth, url.scheme == Scheme::Ssh) {
+        (GitAuth::Token, false) => None,
+        (GitAuth::Token, true) => return Err(refused("A token needs an https:// address")),
+        (_, false) => return Err(refused("A deploy key needs a git@ address")),
+        (GitAuth::DeployKey, true) => Some(known.deploy_key_for(&url).map_err(told)?),
+        (GitAuth::MountedKey, true) => {
+            let ready = known.keys.contains_key(&Slot::Mounted) && ssh::mounted(root).is_some();
+            Some(
+                ready
+                    .then_some(Slot::Mounted)
+                    .ok_or_else(|| refused(ssh::NO_KEY_FILE))?,
+            )
+        }
+    };
+    let way = Way {
+        url,
+        slot,
+        host_keys: args.host_keys.clone(),
+    };
+    way.accept(known)?;
+    Ok(Some(way))
+}
+
+impl Way {
+    /// `known` with the host keys this setup accepts, or the refusal: there are none yet, or not these.
+    fn accept(&self, mut known: Known) -> Result<Known, IpcError> {
+        if self.slot.is_none() {
+            return Ok(known);
+        }
+        if !self.host_keys.is_empty() {
+            known.accept(&self.url, &self.host_keys).map_err(told)?;
+        } else if !known.host_accepted(&self.url) {
+            return Err(refused("Accept the host key first"));
+        }
+        Ok(known)
+    }
+
+    /// The remote is `self`'s from here on.
+    pub(super) fn begin(&self, root: &Path) -> Result<(), IpcError> {
+        let Some(slot) = self.slot else {
+            return Ok(());
+        };
+        let accepted = self.accept(Known::read(root).map_err(told)?)?.accepted;
+        Known::update(root, |k| {
+            k.accepted = accepted;
+            k.url = Some(self.url.text().to_string());
+            match slot {
+                // the key there is goes on with its own repository until the new one is seen to work
+                Slot::Next => {
+                    let same = k.keys.get(&Slot::Made);
+                    k.verified &= same.is_some_and(|m| m.repo == self.url.repo_id());
+                }
+                slot => {
+                    k.in_use = Some(slot);
+                    k.verified = false;
+                }
+            }
+        })
+        .map(drop)
+        .map_err(told)
+    }
+
+    /// The way of a setup that a stop of the host cut short before its check was over.
+    pub(super) fn resumed(root: &Path) -> Option<Way> {
+        let known = Known::read(root).ok()?;
+        waits(root).then_some(())?;
+        Some(Way {
+            url: remote(root)?,
+            slot: known.in_use,
+            host_keys: Vec::new(),
+        })
+    }
+
+    /// Reads the remote and tries to write to it. When both can be, the key is the one in use, and
+    /// what another way left is gone.
+    pub(super) fn check(
+        &self,
+        host: &dyn Host,
+        v: &Vaults,
+        label: &str,
+        root: &Path,
+    ) -> Result<(), TransportError> {
+        let stopped = || TransportError::line(Skip::Stopped.line());
+        let exec = sync::exec_of(host)
+            .ok_or_else(stopped)?
+            .with_ssh_key(self.slot);
+        let helper = sync::helper_for(host, root);
+        let step = |half| {
+            let step = match half {
+                Access::Read => HostGitStep::Read,
+                Access::Write => HostGitStep::Write,
+            };
+            v.step(host, label, step);
+        };
+        Transport {
+            exec: &exec,
+            root,
+            helper: helper.as_ref(),
+            secrets: Vec::new(),
+        }
+        .check_access(&step)
+        .map_err(|e| sync::said(e, root, helper.as_ref()))?;
+        match self.slot {
+            None => {
+                forget(host, root);
+                Ok(())
+            }
+            Some(slot) => self.keep(host, root, slot, &exec),
+        }
+    }
+
+    fn keep(
+        &self,
+        host: &dyn Host,
+        root: &Path,
+        slot: Slot,
+        exec: &Exec,
+    ) -> Result<(), TransportError> {
+        // a mounted key can be anybody's own: GitHub says whose
+        let github = (crate::git::github::FORGE.accepts)(self.url.host(), None);
+        let greeted = (slot == Slot::Mounted && github)
+            .then(|| exec.ssh_greeting(root, &self.url))
+            .flatten();
+        if slot == Slot::Next {
+            let store = store(host)?;
+            let key = secret(slot);
+            let new = secrets::secret_with(store, runtime::ID, key).map_err(|_| not_kept())?;
+            let new = new.ok_or_else(not_kept)?;
+            save(host, Slot::Made, new.expose())?;
+        }
+        Known::update(root, |k| {
+            if let Some(next) = k.keys.remove(&Slot::Next).filter(|_| slot == Slot::Next) {
+                k.keys.insert(Slot::Made, next);
+            }
+            if let Some(key) = k.keys.get_mut(&slot) {
+                key.opens_account = greeted.is_some_and(|who| !who.contains('/'));
+            }
+            let slot = match slot {
+                Slot::Next => Slot::Made,
+                slot => slot,
+            };
+            k.keys.retain(|s, _| *s == slot);
+            k.in_use = Some(slot);
+            k.verified = true;
+        })?;
+        drop_secret(host, Slot::Next);
+        if slot == Slot::Mounted {
+            drop_secret(host, Slot::Made);
+        }
+        Ok(())
+    }
+}
+
+// ---- the store ----------------------------------------------------------------------------------
+
+fn not_kept() -> TransportError {
+    TransportError::line("The server could not keep the key")
+}
+
+fn store(host: &dyn Host) -> Result<&crate::plugin_secrets::PluginSecrets, TransportError> {
+    host.secrets().ok_or_else(not_kept)
+}
+
+/// The name in the store of a key that the server made.
+fn secret(slot: Slot) -> &'static str {
+    slot.secret().unwrap_or_default()
+}
+
+fn save(host: &dyn Host, slot: Slot, key: &str) -> Result<(), TransportError> {
+    secrets::set_with(store(host)?, runtime::ID, secret(slot), key).map_err(|_| not_kept())
+}
+
+fn drop_secret(host: &dyn Host, slot: Slot) {
+    let done = store(host).map(|s| secrets::delete_with(s, runtime::ID, secret(slot)));
+    if !matches!(done, Ok(Ok(()))) {
+        log::warn!(target: "git", "git: a deploy key was not removed from the secret store");
+    }
+}
+
+/// Forgets every key and host key: another way is in use, or none.
+pub(super) fn forget(host: &dyn Host, root: &Path) {
+    if !Known::read(root).is_ok_and(|k| k == Known::default()) {
+        drop_secret(host, Slot::Made);
+        drop_secret(host, Slot::Next);
+    }
+    if let Err(e) = Known::remove(root) {
+        log::warn!(target: "git", "git: the SSH setup was not removed: {}", e.kind());
+    }
+}
+
+// ---- git.ssh.prepare ----------------------------------------------------------------------------
+
+/// Makes the key when it is the server's and there is none for this repository, reads the mounted one,
+/// and asks the host for its keys. The answer comes at once, and `git.status` says how it goes.
+pub(super) fn prepare(host: &dyn Host, args: &GitSshPrepareArgs) -> Result<(), IpcError> {
+    let (v, label, root) = running(host)?;
+    let url = RemoteUrl::for_server(&args.url).map_err(refused)?;
+    if url.scheme != Scheme::Ssh {
+        return Err(refused("A deploy key needs a git@ address"));
+    }
+    let exec = sync::exec_of(host).ok_or_else(|| not_now(Skip::Stopped.line()))?;
+    if !ssh::ready(&exec, &root) {
+        return Err(not_now(ssh::NO_SSH));
+    }
+    if args.key == GitKeySource::Mounted && ssh::mounted(&root).is_none() {
+        return Err(refused(ssh::NO_KEY_FILE));
+    }
+    if !v.begin_sync(&label) {
+        return Err(not_now(Skip::Busy.line()));
+    }
+    let end = |e| {
+        v.end_sync(&label, |_| {});
+        Err(e)
+    };
+    match location::decide(&root) {
+        Ok(Decided::Private) => {}
+        Ok(Decided::Clone) => return end(refused(ONLY_SHOWN)),
+        Err(_) => return end(refused("Could not read or write the server's own folder")),
+    }
+    v.forget_failure(&label);
+    v.step(host, &label, HostGitStep::Key);
+    let (source, new) = (args.key, args.new_key);
+    begun(host, &v, &label, move |host, label| {
+        let Some(v) = runtime::vaults(host) else {
+            return;
+        };
+        let Some(root) = v.root_of(label) else { return };
+        let scanning = || v.step(host, label, HostGitStep::HostKey);
+        let done = prepare_now(host, (&root, &exec, &url), source, new, &scanning);
+        let failed = done.err().map(|e| {
+            log::warn!(target: "git", "git: preparing SSH stopped: {}", e.kind.name());
+            sync::failure(&engine::Error::Transport(e))
+        });
+        v.end_sync(label, |r| r.failure = failed);
+        runtime::announce_changed(host, label);
+    })
+}
+
+/// Where a new key goes, `None` when the one there is does.
+fn to_make(known: &Known, url: &RemoteUrl, new: bool) -> Option<Slot> {
+    let repo = url.repo_id();
+    let is_for = |slot| known.keys.get(&slot).is_some_and(|k| k.repo == repo);
+    if is_for(Slot::Next) || (is_for(Slot::Made) && !new) {
+        return None;
+    }
+    let works = known.in_use == Some(Slot::Made) && known.verified;
+    Some(if works { Slot::Next } else { Slot::Made })
+}
+
+fn prepare_now(
+    host: &dyn Host,
+    at: (&Path, &Exec, &RemoteUrl),
+    source: GitKeySource,
+    new: bool,
+    scanning: &dyn Fn(),
+) -> Result<(), TransportError> {
+    let (root, exec, url) = at;
+    let known = Known::read(root)?;
+    let key = |public| Key {
+        public,
+        repo: url.repo_id(),
+        opens_account: false,
+    };
+    let made = match source {
+        GitKeySource::Mounted => Some((Slot::Mounted, key(ssh::inspect_mounted(exec, root)?))),
+        GitKeySource::Made => match to_make(&known, url, new) {
+            None => None,
+            Some(slot) => {
+                let (private, public) = ssh::make_key(exec, root)?;
+                save(host, slot, &private)?;
+                log::info!(target: "git", "git: a deploy key was made");
+                Some((slot, key(public)))
+            }
+        },
+    };
+    // the key in use goes on, and of the others only one that this request is about waits
+    let stays = |slot: Slot, key: &Key| {
+        let asked = (slot == Slot::Mounted) == (source == GitKeySource::Mounted);
+        known.in_use == Some(slot) || (asked && key.repo == url.repo_id())
+    };
+    let mut gone = Vec::new();
+    Known::update(root, |k| {
+        k.url = Some(url.text().to_string());
+        k.keys.extend(made);
+        gone.extend(k.keys.extract_if(.., |slot, key| !stays(*slot, key)));
+        // what an earlier scan of another host said is not of this one
+        k.scanned.take_if(|s| !s.of(url));
+    })?;
+    for (slot, _) in gone.iter().filter(|(slot, _)| slot.secret().is_some()) {
+        drop_secret(host, *slot);
+    }
+    scanning();
+    let scanned = ssh::scan(exec, root, url)?;
+    Known::update(root, |k| k.scanned = Some(scanned)).map(drop)
+}
+
+// ---- git.status ---------------------------------------------------------------------------------
+
+/// How the remote there is is reached.
+pub(super) fn auth(root: &Path) -> Option<GitAuth> {
+    Some(match remote(root)?.scheme {
+        Scheme::Ssh => match Known::read(root).ok()?.in_use {
+            Some(Slot::Mounted) => GitAuth::MountedKey,
+            _ => GitAuth::DeployKey,
+        },
+        _ => GitAuth::Token,
+    })
+}
+
+/// The SSH setup, `None` when there is none.
+pub(super) fn status(root: &Path) -> Option<HostGitSsh> {
+    let known = Known::read(root).ok()?;
+    let url = RemoteUrl::read(known.url.as_deref()?)?;
+    let key = |slot: Slot| {
+        known.keys.get(&slot).map(|k| HostGitKey {
+            source: match slot {
+                Slot::Mounted => GitKeySource::Mounted,
+                _ => GitKeySource::Made,
+            },
+            public: k.public.clone(),
+            fingerprint: k.fingerprint(),
+            opens_account: k.opens_account,
+        })
+    };
+    let scanned = known.scanned.iter().flat_map(|s| &s.keys);
+    Some(HostGitSsh {
+        url: url.text().to_string(),
+        host: url.host().to_string(),
+        port: url.ssh_port(),
+        key: match known.in_use {
+            Some(slot) => key(slot),
+            None => key(Slot::Made).or_else(|| key(Slot::Mounted)),
+        },
+        next_key: known.in_use.and_then(|used| {
+            let others = [Slot::Next, Slot::Made, Slot::Mounted];
+            others.into_iter().filter(|s| *s != used).find_map(key)
+        }),
+        scanned: scanned
+            .map(|k| HostGitHostKey {
+                algorithm: k.algorithm().to_string(),
+                fingerprint: k.fingerprint(),
+            })
+            .collect(),
+        host_key_accepted: known.host_accepted(&url),
+        verified: known.verified,
+    })
+}

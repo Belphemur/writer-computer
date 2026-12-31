@@ -1,0 +1,67 @@
+{
+  "read": "2026-12-30",
+  "forges": [
+    {
+      "site": "GitHub",
+      "cli": "gh",
+      "hosts": ["github.com"],
+      "suffix": ".ghe.com",
+      "ssh": { "ssh.github.com": "github.com" },
+      "page": "settings/keys/new",
+      "addHint": "Add it and tick Allow write access.",
+      "tokenHint": "Use a fine-grained token for this repository, with Contents: read and write.",
+      "otherPort": "ssh://git@ssh.github.com:443/",
+      "published": {
+        "at": [
+          ["github.com", 22],
+          ["ssh.github.com", 443]
+        ],
+        "source": "https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/githubs-ssh-key-fingerprints",
+        "live": "https://api.github.com/meta",
+        "fingerprints": [
+          "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+          "SHA256:p2QAMXNIC1TJYWeIOttrVc98/R1BUFWu3/LiyKgUfQM",
+          "SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s"
+        ]
+      }
+    },
+    {
+      "site": "GitLab",
+      "hosts": ["gitlab.com"],
+      "page": "-/settings/repository",
+      "addHint": "Add it and tick Grant write permissions to this key.",
+      "published": {
+        "at": [["gitlab.com", 22]],
+        "source": "https://docs.gitlab.com/user/gitlab_com/",
+        "fingerprints": [
+          "SHA256:eUXGGm1YGsMAS7vkcx6JOJdOGHPem5gQp4taiCfCLB8",
+          "SHA256:HbW3g8zUjNSksFbqTiUWPWg2Bq1x8xdGUrliXFzSnUw",
+          "SHA256:ROQFvPThGrW4RuWLoL9tq9I9zJ42fK4XywyRtbOz/EQ",
+          "SHA256:GPQejtZppT30ZIAkUg/zDhPJ8CDF7Zrn7bBE0EJO+co"
+        ]
+      }
+    },
+    {
+      "site": "Codeberg",
+      "cli": "fj",
+      "hosts": ["codeberg.org"],
+      "page": "settings/keys",
+      "published": {
+        "at": [["codeberg.org", 22]],
+        "source": "https://docs.codeberg.org/security/ssh-fingerprint/",
+        "fingerprints": [
+          "SHA256:mIlxA9k46MmM6qdJOdMnAQpzGxF4WIVVL+fj+wZbw0g",
+          "SHA256:T9FYDEHELhVkulEKKwge5aVhVTbqCW0MIRwAfpARs/E",
+          "SHA256:6QQmYi4ppFS4/+zSZ5S4IU+4sa6rwvQ4PbhCtPEBekQ",
+          "SHA256:3PFfeqF2HP1uaeJWdpcWMMRLsNy4TtcU0sdOZuJVgVo"
+        ]
+      }
+    },
+    {
+      "site": "Forgejo",
+      "cli": "fj",
+      "hosts": [],
+      "page": "settings/keys"
+    }
+  ]
+}

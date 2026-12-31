@@ -5,7 +5,7 @@
 
 use crate::control::client::{Connected, ControlClient};
 use crate::control::protocol::{ControlError, Hello};
-use crate::ipc::protocol::{from_value, to_wire};
+use crate::ipc::protocol::{from_wire, to_wire};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -321,7 +321,8 @@ where
 /// `devices.list`) through the dynamic decoder. Both reject a wrong shape.
 pub(crate) fn decode_reply<T: DeserializeOwned>(value: rmpv::Value) -> Result<T, String> {
     match value {
-        rmpv::Value::Map(_) => from_value(value),
+        // not `from_value`: a reply may name a variant (`git.status`), which that one does not read
+        rmpv::Value::Map(_) => from_wire(value),
         other => rmpv::ext::from_value(other).map_err(|e| e.to_string()),
     }
 }

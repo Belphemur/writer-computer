@@ -85,6 +85,8 @@ export interface FeatureSecretDecl {
   key: string;
   label: string;
   description?: string;
+  /** A headless host makes it itself: nobody enters it, and no page lists it. */
+  hostMade?: boolean;
 }
 
 /** Everything a feature registers while active; `dispose` tears it down in reverse order. */

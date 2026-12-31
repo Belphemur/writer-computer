@@ -2548,6 +2548,19 @@ impl Repo {
         Ok(self.repo.write_object(&commit).map_err(git)?.to_string())
     }
 
+    /// A commit of nothing, with no parent, that nothing refers to: what a check of the remote says it
+    /// would push (`Transport::check_access`).
+    pub fn write_empty_commit(&self) -> Result<String> {
+        let nobody = Sig {
+            name: "Writer".into(),
+            email: "writer@localhost".into(),
+            seconds: 0,
+            offset: 0,
+        };
+        let tree = self.write_tree(None, &[])?;
+        self.write_commit(None, &tree, &[], b"access check", &nobody, &nobody)
+    }
+
     /// The unsigned commit object for `tree` with `parents`, as written to the object database.
     fn build_commit(
         &self,

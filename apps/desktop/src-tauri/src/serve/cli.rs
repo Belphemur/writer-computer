@@ -36,7 +36,7 @@ pub(crate) const READY_AFTER: Duration = Duration::from_secs(15);
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8443";
 
 pub const USAGE: &str = "\
-Usage: writer serve --vault <path> --data-dir <dir> [--listen <addr:port>]
+Usage: writer serve --vault <path> --data-dir <dir> [--listen <addr:port>] [--git-key-fd <n>]
        writer serve health --data-dir <dir>
        writer serve pair --data-dir <dir>
 
@@ -54,6 +54,8 @@ Options:
   --data-dir <dir>    The host's Writer app data directory (settings, logs, index, identity).
   --listen <addr:port>  The control channel listener address (default 127.0.0.1:8443; the
                       container image passes 0.0.0.0:8443).
+  --git-key-fd <n>    An open descriptor (3 or more) of an SSH deploy key for the vault's Git
+                      remote. Read into memory at the start and closed; never written anywhere.
   -h, --help          Print this help and exit.
 ";
 
@@ -62,6 +64,8 @@ pub struct ServeOptions {
     pub vault: PathBuf,
     pub data_dir: PathBuf,
     pub listen: SocketAddr,
+    /// The descriptor a mounted SSH key was opened on, by who may read its file.
+    pub git_key_fd: Option<i32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -166,11 +170,17 @@ fn parse_serve(args: &[OsString], cwd: &Path) -> Result<Mode, String> {
     let mut vault: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut listen: Option<String> = None;
+    let mut git_key_fd: Option<i32> = None;
     for (flag, value) in parse_args(args)? {
         match flag.as_str() {
             "vault" => vault = Some(to_absolute(cwd, &value)),
             "data-dir" => data_dir = Some(to_absolute(cwd, &value)),
             "listen" => listen = Some(value),
+            "git-key-fd" => {
+                // 0 to 2 are the terminal's
+                let fd = value.parse().ok().filter(|n| *n > 2);
+                git_key_fd = Some(fd.ok_or("--git-key-fd needs a descriptor of 3 or more")?);
+            }
             _ => return Err(format!("unknown option: --{flag}")),
         }
     }
@@ -184,7 +194,27 @@ fn parse_serve(args: &[OsString], cwd: &Path) -> Result<Mode, String> {
         vault,
         data_dir,
         listen,
+        git_key_fd,
     }))
+}
+
+/// The key on the inherited descriptor `fd`, which is closed: no child of this process gets it.
+#[cfg(unix)]
+fn take_git_key(fd: i32) -> crate::git::ssh::Mounted {
+    use std::os::fd::FromRawFd;
+    // SAFETY: `fcntl(2)` with F_GETFD only asks whether the number is an open descriptor.
+    if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+        return crate::git::ssh::Mounted::Unreadable;
+    }
+    // SAFETY: open (asked above), handed over by name on the command line, and taken once, before
+    // this process opened a file of its own.
+    let file = unsafe { std::fs::File::from_raw_fd(fd) };
+    crate::git::ssh::read_mounted(file)
+}
+
+#[cfg(not(unix))]
+fn take_git_key(_fd: i32) -> crate::git::ssh::Mounted {
+    crate::git::ssh::Mounted::Unreadable
 }
 
 /// Entry point for `writer serve ...` (`argv` includes the program name and `serve`).
@@ -352,6 +382,8 @@ pub(crate) fn lock_data_dir(data_dir: &Path) -> Result<std::fs::File, String> {
 }
 
 fn serve(mut options: ServeOptions) -> ExitCode {
+    // first: nothing of this process has the number yet, and nothing it starts inherits the key
+    let git_key = options.git_key_fd.take().map(take_git_key);
     let vault = match options.vault.canonicalize() {
         Ok(root) if root.is_dir() => root,
         _ => {
@@ -366,6 +398,9 @@ fn serve(mut options: ServeOptions) -> ExitCode {
             return ExitCode::from(EXIT_FAIL);
         }
     };
+    if let Some(key) = git_key {
+        crate::git::ssh::mount(&vault, key);
+    }
     options.vault = vault;
     options.data_dir = data_dir;
     // One host per data dir (B13): an exclusive OS lock held for this process's lifetime.
@@ -718,11 +753,48 @@ mod tests {
                 vault: vault.canonicalize().unwrap(),
                 data_dir: data.canonicalize().unwrap(),
                 listen: "127.0.0.1:0".parse().unwrap(),
+                git_key_fd: None,
             });
         }
         std::fs::remove_dir(data.join("device-id")).unwrap();
         let mut settings = configure_host_identity(&data).unwrap();
         assert!(!crate::features::boot(&data, &mut settings).safe_mode);
+    }
+
+    #[test]
+    fn a_mounted_key_comes_on_a_descriptor_of_its_own() {
+        let options = |fd: &str| {
+            let args = ["--vault", "/v", "--data-dir", "/d", "--git-key-fd", fd];
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            parse(&args, Path::new("/"))
+        };
+        let Ok(Mode::Serve(o)) = options("3") else {
+            panic!("not read");
+        };
+        assert_eq!(o.git_key_fd, Some(3));
+        for bad in ["0", "2", "-1", "/run/key", "3x"] {
+            let e = options(bad).unwrap_err();
+            assert_eq!(e, "--git-key-fd needs a descriptor of 3 or more", "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mounted_key_is_read_once_and_its_descriptor_closed() {
+        use crate::git::ssh::Mounted;
+        use std::os::fd::IntoRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("key");
+        std::fs::write(&file, "a key\n").unwrap();
+        // high enough that no other test's file takes the number after it
+        let low = std::fs::File::open(&file).unwrap().into_raw_fd();
+        // SAFETY: duplicates a descriptor this test owns to a free number, then closes the first.
+        let fd = unsafe { libc::fcntl(low, libc::F_DUPFD_CLOEXEC, 200) };
+        // SAFETY: as above, `low` is this test's own.
+        unsafe { libc::close(low) };
+        assert!(fd >= 200);
+        assert!(matches!(take_git_key(fd), Mounted::Key(k) if k == "a key\n"));
+        assert!(matches!(take_git_key(fd), Mounted::Unreadable));
     }
 
     #[test]

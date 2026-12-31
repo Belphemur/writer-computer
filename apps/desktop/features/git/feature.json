@@ -99,6 +99,18 @@
     },
     "secrets": [
       {
+        "key": "features.git.deploy-key",
+        "label": "Deploy key",
+        "description": "Made by a server for its remote.",
+        "hostMade": true
+      },
+      {
+        "key": "features.git.deploy-key-next",
+        "label": "New deploy key",
+        "description": "Made by a server; takes over once it was checked.",
+        "hostMade": true
+      },
+      {
         "key": "features.git.token",
         "label": "Git token",
         "description": "The personal access token used for HTTPS remotes (SSH uses your own keys)."

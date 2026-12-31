@@ -18,6 +18,12 @@ pub static FORGE: Forge = Forge {
     token,
     accepts: |host, _| github_host(host),
     owner,
+    api: |host| match host {
+        "github.com" => "https://api.github.com".into(),
+        // a host of GitHub's own cloud, else a GitHub Enterprise Server
+        h if h.ends_with(".ghe.com") => format!("https://api.{h}"),
+        h => format!("https://{h}/api/v3"),
+    },
     default_host: Some("github.com"),
     value_options: &["--hostname", "-R", "--repo"],
     create: |_, name| {
@@ -34,14 +40,13 @@ fn signed_in(exec: &Exec) -> Option<Vec<String>> {
     }
 }
 
-/// The token `gh` holds for `host`; never stored by Writer.
+/// The token `gh` holds for `host`; never stored by Writer. The variables for an Enterprise Server
+/// are left out: with them `gh` answers for every host.
 fn token(exec: &Exec, host: &str) -> Option<String> {
-    let out = exec
-        .run(
-            exec.tool(FORGE.binary, &["auth", "token", "--hostname", host]),
-            QUICK_TIMEOUT,
-        )
-        .ok()?;
+    let mut cmd = exec.tool(FORGE.binary, &["auth", "token", "--hostname", host]);
+    cmd.env_remove("GH_ENTERPRISE_TOKEN")
+        .env_remove("GITHUB_ENTERPRISE_TOKEN");
+    let out = exec.run(cmd, QUICK_TIMEOUT).ok()?;
     let token = out.stdout.trim();
     (out.ok() && !token.is_empty()).then(|| token.to_string())
 }

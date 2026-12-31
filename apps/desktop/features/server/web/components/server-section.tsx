@@ -1,7 +1,7 @@
 // Settings > Server (SPECs/server-mode-spec.md §5.2): one row per configured host (name, address,
-// status Connected/Offline/Not paired, version, what is wrong with it), "Set up server" and "Connect
-// to a server". Row actions: Configure, Matrix and Secrets (a connected host), Update, Show logs,
-// Stop or Start, Remove (volumes kept unless "Delete volumes" is ticked).
+// status Connected/Offline/Not paired, version, its Git, what is wrong with it), "Set up server" and
+// "Connect to a server". Row actions: Configure, Git, Matrix and Secrets (a connected host), Update,
+// Show logs, Stop or Start, Remove (volumes kept unless "Delete volumes" is ticked).
 import { useEffect, useRef, useState } from "react";
 import { errorMessage } from "@/lib/error-message";
 import { logger } from "@/lib/logger";
@@ -21,7 +21,8 @@ import { useUnusedContexts } from "../hooks/use-server-work";
 import { contextSettled, serverFailures, serverPhases } from "../stores/server-work-store";
 import { ConnectServerDialog } from "./connect-dialog";
 import { HostSecrets } from "./host-secrets";
-import { AGENTS_STEP, GATEWAY_STEP, ServerSetupDialog } from "./setup-dialog";
+import { GitRow, KeysLeft } from "./git-row";
+import { AGENTS_STEP, GATEWAY_STEP, GIT_STEP, ServerSetupDialog } from "./setup-dialog";
 import { StartFailure } from "./start-failure";
 import { UnusedContext } from "./target-facts";
 import { UpdateRow } from "./update-row";
@@ -69,6 +70,10 @@ export function ServerSection() {
   const [logsBusyFor, setLogsBusyFor] = useState<string | null>(null);
   const unusedContexts = useUnusedContexts();
   const [secretsFor, setSecretsFor] = useState<string | null>(null);
+  /** The deploy keys of a removed server that the user has to delete. */
+  const [keysLeft, setKeysLeft] = useState<readonly ipc.KeyLeft[]>([]);
+  /** Goes up when a dialog that may have changed a server's Git was closed. */
+  const [gitRead, setGitRead] = useState(0);
   /** What this page is doing, by server: one action on a server never holds another server. */
   const busy = useByKey<Action>();
   const phases = useByKey(serverPhases);
@@ -240,6 +245,7 @@ export function ServerSection() {
           forget: true,
           gone: answer.containerGone,
         });
+      if (answer?.end === "removed") setKeysLeft(answer.keysLeft ?? []);
       if (answer && answer.end !== "kept") await read(true);
     } catch (e) {
       // refused: this one did nothing, and one that failed before still did
@@ -266,6 +272,7 @@ export function ServerSection() {
 
   const closeDialog = () => {
     setDialog(null);
+    setGitRead((n) => n + 1);
     void read(true);
   };
   /** A new try: what the last one said is over. */
@@ -357,6 +364,14 @@ export function ServerSection() {
                         <button
                           type="button"
                           className={LINK}
+                          data-server-git-open={h.id}
+                          onClick={() => setDialog({ kind: "setup", host: h, step: GIT_STEP })}
+                        >
+                          Git
+                        </button>
+                        <button
+                          type="button"
+                          className={LINK}
                           data-server-matrix={h.id}
                           onClick={() => setDialog({ kind: "setup", host: h, step: GATEWAY_STEP })}
                         >
@@ -427,6 +442,7 @@ export function ServerSection() {
                     />
                   </div>
                 </div>
+                {connected && <GitRow host={h} reread={gitRead} />}
                 <UpdateRow
                   host={h}
                   version={check?.version}
@@ -526,6 +542,7 @@ export function ServerSection() {
           </button>
         </div>
       ))}
+      <KeysLeft keys={keysLeft} onDismiss={() => setKeysLeft([])} />
       {failedLate && (
         <div className="px-1" data-server-failed-late>
           {failedLate.context === undefined ? (

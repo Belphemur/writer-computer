@@ -75,11 +75,26 @@ Open Settings > Server, click **Set up server** and pick the context under **Doc
 
 Once it runs, Writer connects to the server directly on its control port, not through SSH. The port is 8443 unless you change it in the setup. It must be open from this computer to the other machine: on your local network, or through a VPN. The connection is encrypted, and only paired computers are accepted.
 
+## Sync the server with Git
+
+After the server starts, the setup asks for its Git repository. For a server that runs, click **Git** in Settings > Server. Writer offers the repository your vault already uses. Leave it blank to keep the versions on the server only.
+
+With a **deploy key**, the server makes its own key, which opens that one repository:
+
+1. Click **Continue**. Writer shows the public half of the key.
+2. Add it to the repository with write access. **Open deploy keys** opens the page. If you are signed in with `gh` or `fj` on this computer, Writer can add it for you.
+3. Check the host key. Writer says when it is one your forge publishes. If your forge publishes none, compare it yourself and click **Trust this key**.
+4. Click **Check and sync**.
+
+The private half stays on the server. With a **token**, use one that opens only this repository.
+
+**Remove remote** stops the sync. The notes and versions stay on the server.
+
 ## Where the data is
 
 The server's settings, logins and keys are in a Docker volume on the other machine, named `writer-data`. Your notes are in the vault folder or volume you chose, on that machine too.
 
-Writer does not encrypt this data. It is as protected as that machine's disk, so turn on disk encryption there: LUKS on Linux, FileVault on a Mac, or your provider's volume encryption.
+Writer does not encrypt this data. It is as protected as that machine's disk, so turn on disk encryption there: LUKS on Linux, FileVault on a Mac, or your provider's volume encryption. This includes the deploy key: that disk opens the repository until you delete the key on your forge.
 
 ## Update the server
 

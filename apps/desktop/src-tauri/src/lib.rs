@@ -73,6 +73,7 @@ pub mod skills_state;
 pub mod skills_store;
 pub mod spawn_identity;
 pub mod spellcheck;
+mod ssh_text;
 mod state;
 mod system_open;
 pub mod tasks;

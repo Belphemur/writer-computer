@@ -76,6 +76,11 @@ const ALLOWED: [string, string, string][] = [
   ["images/web/disk-sync.ts", "setTimeout", DEBOUNCE],
   ["lint/web/editor/linter.ts", "subscribe", MIGRATE],
   ["lint/web/lib/fix.ts", "setTimeout", DEBOUNCE],
+  [
+    "server/web/hooks/use-server-git.ts",
+    "setTimeout",
+    "a React effect that asks a busy server again: its cleanup clears it when the component unmounts",
+  ],
   ["spellcheck/web/editor/linter.ts", "subscribe", MIGRATE],
   [
     "tables/web/table-cells.ts",

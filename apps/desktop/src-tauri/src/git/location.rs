@@ -308,14 +308,15 @@ impl Location {
     }
 
     /// Forgets the private repository and its state (a clone that failed), not that the vault is the
-    /// host's to version: a second try must not find another answer.
+    /// host's to version (a second try must not find another answer) nor how its remote is reached over
+    /// SSH.
     pub fn remove_private(&self) -> std::io::Result<()> {
         let Some(base) = self.private() else {
             return Ok(());
         };
         for entry in std::fs::read_dir(base)? {
             let entry = entry?;
-            if entry.file_name() != KIND_FILE {
+            if entry.file_name() != KIND_FILE && !super::ssh::is_file(&entry.file_name()) {
                 crate::open_folder::remove_tree(&entry.path())?;
             }
         }

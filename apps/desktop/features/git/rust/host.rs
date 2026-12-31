@@ -1,16 +1,22 @@
 //! The feature on a headless host (ADR 2026-12-30 "make the host feature plan complete", decisions 6
-//! and 8): the control commands `git.status`, `git.setup`, `git.sync` and `git.remote.remove`. There is
-//! no window and no page, so what the desktop's settings do by a click is asked here, and every answer
-//! is the status. What takes time (a clone, the first version, a sync) runs on a thread of the
-//! feature's scope: a call only starts it. The engine is `crate::git::host`.
+//! and 8): the control commands `git.status`, `git.setup`, `git.sync` and `git.remote.remove`; SSH and
+//! `git.ssh.prepare` are in `host_ssh.rs`. There is no window and no page, so what the desktop's
+//! settings do by a click is asked here, and every answer is the status. What takes time (a clone, the
+//! first version, a sync) runs on a thread of the feature's scope: a call only starts it. The engine is
+//! `crate::git::host`.
 
-use super::runtime::{self, Vaults};
+use super::host_ssh::{self, Way};
+use super::runtime::{self, Needs, Vaults};
 use super::sync::{self, Mode, Ran, Skip};
-use crate::control::protocol::{ControlArgs, GitSetupArgs, HostGitKind, HostGitStatus};
+use crate::control::protocol::{
+    ControlArgs, GitSetupArgs, GitSshPrepareArgs, HostGitKind, HostGitStatus, HostGitStep,
+};
+use crate::features::scope::Spawner;
 use crate::features::Host;
 use crate::git::host::{self as engine, Next};
 use crate::git::location::{self, Decided};
-use crate::git::{self, conflicts, transport};
+use crate::git::transport::{self, Exec};
+use crate::git::{self, conflicts, remote_url, ssh};
 use crate::ipc::protocol::{ErrorCode, IpcError};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -39,6 +45,11 @@ pub(super) fn control(
                 .map_err(|_| refused("the setup could not be read"))
                 .and_then(|args| setup(host, &args))
         }
+        ("git.ssh.prepare", ControlArgs::Json(args)) => {
+            serde_json::from_value::<GitSshPrepareArgs>(args.clone())
+                .map_err(|_| refused("the SSH setup could not be read"))
+                .and_then(|args| host_ssh::prepare(host, &args))
+        }
         ("git.sync", _) => sync_now(host),
         ("git.remote.remove", _) => remove_remote(host),
         _ => return None,
@@ -50,17 +61,17 @@ pub(super) fn control(
 }
 
 /// What was asked for cannot be, in one line.
-fn refused(line: impl Into<String>) -> IpcError {
+pub(super) fn refused(line: impl Into<String>) -> IpcError {
     IpcError::invalid_args(line)
 }
 
 /// It can, but not now.
-fn not_now(line: impl Into<String>) -> IpcError {
+pub(super) fn not_now(line: impl Into<String>) -> IpcError {
     IpcError::new(ErrorCode::Unavailable, line)
 }
 
 /// The vault and the running feature, or why there is none.
-fn running(host: &dyn Host) -> Result<(Arc<Vaults>, String, PathBuf), IpcError> {
+pub(super) fn running(host: &dyn Host) -> Result<(Arc<Vaults>, String, PathBuf), IpcError> {
     let v = runtime::vaults(host)
         .filter(|v| !v.stopped())
         .ok_or_else(|| IpcError::new(ErrorCode::FeatureOff, Skip::Stopped.line()))?;
@@ -81,12 +92,16 @@ fn setup(host: &dyn Host, args: &GitSetupArgs) -> Result<(), IpcError> {
     };
     let lock = v.write_lock(&root);
     let next = match lock.try_lock_for(LOCK_WAIT) {
-        Some(_write) => engine::setup(&root, &want).map_err(|e| refused(e.line)),
+        Some(_write) => host_ssh::way(&root, args).and_then(|way| {
+            let next = engine::setup(&root, &want).map_err(|e| refused(e.line))?;
+            way.as_ref().map_or(Ok(()), |w| w.begin(&root))?;
+            Ok((next, way))
+        }),
         None => Err(not_now(Skip::Busy.line())),
     };
     v.identity.forget(&root);
-    let next = match next {
-        Ok(next) if next != Next::Shown => next,
+    let (next, way) = match next {
+        Ok((next, way)) if next != Next::Shown => (next, way),
         other => {
             v.end_sync(&label, |_| {});
             if other.is_ok() {
@@ -97,29 +112,64 @@ fn setup(host: &dyn Host, args: &GitSetupArgs) -> Result<(), IpcError> {
     };
     log::info!(target: "git", "git: version history set up");
     v.set_error(&label, None);
-    match want.url.is_some() || want.token_for_url {
+    match way.is_some() {
         true => v.start_clean(&label),
         false => v.forget_failure(&label),
     }
     begun(host, &v, &label, move |host, label| {
-        if next == Next::Clone {
-            return sync::clone(host, label);
-        }
+        // the history of what is here is made first: it needs no remote
+        let made = next == Next::Clone || runtime::first_version(host, label);
+        let Some(v) = runtime::vaults(host) else {
+            return;
+        };
         // no sync of a vault whose first version failed: the status says why
-        match runtime::first_version(host, label) {
-            true => sync::go_on(host, label),
-            false => {
-                if let Some(v) = runtime::vaults(host) {
-                    sync::ended(host, &v, label);
-                }
-            }
+        if !made {
+            return sync::ended(host, &v, label);
+        }
+        if !reached(host, &v, label, way.as_ref()) {
+            return;
+        }
+        match next {
+            Next::Clone => sync::clone(host, label),
+            _ => sync::go_on(host, label),
         }
     })
 }
 
+/// Can the remote be read and written the way it was set up? When not, the sync that was begun is over,
+/// with why; and a vault that was to be cloned is as it was before.
+fn reached(host: &dyn Host, v: &Vaults, label: &str, way: Option<&Way>) -> bool {
+    let (Some(way), Some(root)) = (way, v.root_of(label)) else {
+        return true;
+    };
+    let Err(e) = way.check(host, v, label, &root) else {
+        v.step(host, label, HostGitStep::Sync);
+        return true;
+    };
+    log::warn!(target: "git", "git: the remote was not reached: {}", e.kind.name());
+    // (a stop of the host: the next start goes on)
+    if git::state::cloning(&root) && e.kind != transport::Kind::Cancelled {
+        let lock = v.write_lock(&root);
+        let _write = lock.lock();
+        if let Err(e) = engine::not_cloned(&root) {
+            log::warn!(target: "git", "git: a setup was not all taken back: {}", e.kind());
+        }
+        v.identity.forget(&root);
+    }
+    let e = git::sync::Error::Transport(e);
+    let needs = sync::needs_after(&e, v.record_of(label).needs);
+    v.end_sync(label, |r| {
+        r.failure = Some(sync::failure(&e));
+        r.needs = needs;
+    });
+    runtime::attend(host, v, &root, needs);
+    runtime::announce_changed(host, label);
+    false
+}
+
 /// Does what takes time (`work`) on a thread of the feature. The caller has begun the sync
 /// ([`Vaults::begin_sync`]), so that a second call is refused and the status says so at once.
-fn begun(
+pub(super) fn begun(
     host: &dyn Host,
     v: &Vaults,
     label: &str,
@@ -141,7 +191,14 @@ fn begun(
 pub(super) fn resume(host: &dyn Host, v: &Vaults, label: &str, root: &Path) {
     let goes_on = location::of(root).takes_clone() && git::state::cloning(root);
     if goes_on && v.begin_sync(label) {
-        if let Err(e) = begun(host, v, label, sync::clone_again) {
+        let way = Way::resumed(root);
+        let work = move |host: &dyn Host, label: &str| {
+            let reached = |v: Arc<Vaults>| reached(host, &v, label, way.as_ref());
+            if runtime::vaults(host).is_some_and(reached) {
+                sync::clone_again(host, label);
+            }
+        };
+        if let Err(e) = begun(host, v, label, work) {
             log::warn!(target: "git", "git: the clone did not go on: {}", e.message);
         }
     }
@@ -154,6 +211,7 @@ fn sync_now(host: &dyn Host) -> Result<(), IpcError> {
             Some(Decided::Clone) => engine::ONLY_SHOWN.to_string(),
             _ => match git::operation(&root) {
                 Some(op) => format!("Cannot sync now: {}", op.label()),
+                None if host_ssh::waits(&root) => "Add the deploy key first".into(),
                 None => "Add a remote to sync".into(),
             },
         };
@@ -179,12 +237,13 @@ fn remove_remote(host: &dyn Host) -> Result<(), IpcError> {
         None => Err(not_now(Skip::Busy.line())),
     };
     if removed.is_ok() {
+        host_ssh::forget(host, &root);
         v.start_clean(&label);
         log::info!(target: "git", "git: remote unlinked");
     }
     sync::ended(host, &v, &label);
     removed?;
-    runtime::attend(host, &v, &root, false);
+    runtime::attend(host, &v, &root, Needs::default());
     Ok(())
 }
 
@@ -207,6 +266,8 @@ pub(super) fn status(host: &dyn Host) -> HostGitStatus {
     };
     let v = runtime::vaults(host);
     let record = v.as_ref().map(|v| v.record_of(&label)).unwrap_or_default();
+    // (also with the feature off, whose scope runs nothing)
+    let exec = sync::exec_of(host).unwrap_or_else(|| Exec::new(Spawner::detached()));
     let failure = v.as_ref().and_then(|v| v.failure_of(&label));
     let remote = git::sync::remote_info(&root);
     let named = || {
@@ -217,17 +278,23 @@ pub(super) fn status(host: &dyn Host) -> HostGitStatus {
     };
     HostGitStatus {
         kind,
-        remote: remote.url.as_deref().map(transport::display_url).map(shown),
+        remote: remote.url.as_deref().map(remote_url::display).map(shown),
         branch: remote.branch.map(shown),
         ahead: remote.ahead as u32,
         behind: remote.behind as u32,
         last_sync: record.last_at.map(|t| t as f64),
         cloning: kind == HostGitKind::Private && git::state::cloning(&root),
         syncing: record.syncing,
+        step: record.step,
+        error_kind: record.failure.as_ref().map(|f| f.kind.to_string()),
         error: record
             .failure
             .map(|f| f.line)
             .or_else(|| failure.map(|e| e.line)),
+        auth: host_ssh::auth(&root).filter(|_| kind == HostGitKind::Private),
+        ssh: host_ssh::status(&root),
+        ssh_ready: Some(ssh::ready(&exec, &root)),
+        key_file: ssh::mounted(&root).is_some(),
         conflicts: conflicts::read(&root).map_or(0, |b| b.files.len() as u32),
         identity_error: kind != HostGitKind::Clone && !named(),
         attention: engine::attention(&root, v.map_or(0, |v| v.kept_out(&label))),

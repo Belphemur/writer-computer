@@ -1599,6 +1599,8 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
         assert_eq!(inner.init_error, None, "engine init failed");
         assert!(inner.engine.is_some(), "engine missing");
         assert_eq!(inner.root.as_deref(), Some(root.as_path()));
+        let points = crate::features::Host::points(&host).unwrap();
+        assert!(points.extended_by("git.sync-attention", "gateway"));
         assert!(
             !crate::features::host_chats(&crate::features::Host::features(&host).unwrap())
                 .expect("the host's agent")
@@ -1893,6 +1895,7 @@ fn control_calls_answer_while_sync_is_blocked_on_the_transport() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue,
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(super::now_ms),
         worker_starts: std::sync::atomic::AtomicU64::new(0),
@@ -2071,6 +2074,7 @@ fn a_failed_login_settings_write_answers_an_error_and_rolls_back_everything() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue,
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(super::now_ms),
         worker_starts: std::sync::atomic::AtomicU64::new(0),
@@ -2211,6 +2215,7 @@ fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue,
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(super::now_ms),
         worker_starts: std::sync::atomic::AtomicU64::new(0),
@@ -2478,6 +2483,7 @@ fn watcher_changes_reconcile_only_chat_notes_not_written_by_the_gateway() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue,
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(|| 100),
         worker_starts: std::sync::atomic::AtomicU64::new(0),
@@ -3095,6 +3101,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue: Arc::clone(&queue),
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: {
             let c = Arc::clone(&clock_val);
@@ -3608,6 +3615,7 @@ fn a_permission_card_uses_the_post_sync_clock() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue: Arc::clone(&queue),
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(move || clock_for_rt.load(Ordering::SeqCst)),
         worker_starts: AtomicU64::new(0),
@@ -3733,6 +3741,7 @@ fn a_leaving_worker_never_clears_a_replacement_worker() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue,
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(|| 1_000),
         worker_starts: AtomicU64::new(0),
@@ -3962,6 +3971,7 @@ fn a_stopped_runtime_drains_no_more_actions_and_a_second_login_is_bounded() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue: Arc::new(Mutex::new(VecDeque::new())),
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(super::now_ms),
         worker_starts: std::sync::atomic::AtomicU64::new(0),
@@ -4078,6 +4088,7 @@ fn a_notification_restarts_a_stopped_gateway_worker_and_is_handled() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue: Arc::clone(&queue),
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(super::now_ms),
         worker_starts: std::sync::atomic::AtomicU64::new(0),
@@ -4223,6 +4234,7 @@ fn replacing_a_live_pairing_code_retries_a_failed_leave_of_the_old_room() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue,
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(move || clock2.load(Ordering::SeqCst)),
         worker_starts: std::sync::atomic::AtomicU64::new(0),

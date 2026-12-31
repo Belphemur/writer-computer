@@ -1,0 +1,467 @@
+//! A host's calls over SSH with a fake `ssh` that writes down how it was started, asks the agent it was
+//! told of what it holds, and starts the asked `git-upload-pack` or `git-receive-pack` on a bare
+//! repository of this disk. Keys are made and held by the machine's own `ssh-keygen` and `ssh-agent`.
+//! No host is contacted.
+
+use super::super::host_rig::Rig;
+use super::super::transport::{Access, Fetched, Transport, REMOTE};
+use super::super::{config_write, guard, test_child, vouch};
+use super::*;
+use crate::features::scope::Spawner;
+use crate::ipc::peer::SystemProcesses;
+use crate::test_script::{write_program, HANG};
+use std::sync::Arc;
+
+const BLOB: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIFfov8/YijVUvWv1KwWEcflwlW3MEA9/PvxjjCjfZ4Rd";
+
+/// The store of a host that holds these keys.
+struct Store(BTreeMap<Slot, String>);
+
+impl vouch::Secrets for Store {
+    fn token(&self) -> Option<String> {
+        None
+    }
+    fn cli(&self, _: &super::super::forge::Forge, _: &str) -> Option<String> {
+        None
+    }
+    fn deploy_key(&self, slot: Slot) -> Option<String> {
+        self.0.get(&slot).cloned()
+    }
+}
+
+struct World {
+    rig: Rig,
+    bin: PathBuf,
+    bare: PathBuf,
+    url: RemoteUrl,
+    private: String,
+    exec: Exec,
+}
+
+fn there() -> bool {
+    ["ssh-keygen", "ssh-agent", "ssh-add"]
+        .iter()
+        .all(|p| crate::test_script::installed(p))
+}
+
+fn plain(bin: &Path) -> Exec {
+    let git = crate::test_script::git_dir().unwrap().to_path_buf();
+    Exec::new(Spawner::detached()).with_path_prefix(vec![bin.to_path_buf(), git])
+}
+
+/// A served vault with one version, a deploy key, an accepted host key and an SSH remote.
+fn world() -> World {
+    let rig = Rig::new();
+    rig.write("Plan.md", "one\n");
+    rig.init();
+    rig.commit().unwrap();
+    let (bin, bare) = (rig.outside.join("bin"), rig.outside.join("bare.git"));
+    std::fs::create_dir(&bin).unwrap();
+    let env = test_child::env(rig.outside.as_path(), &[]);
+    test_child::git(
+        &env,
+        &rig.outside,
+        &["init", "-q", "--bare", "-b", "main", "bare.git"],
+    );
+    let text = format!("ssh://git@forge.test:2222{}", bare.display());
+    let url = RemoteUrl::for_server(&text).unwrap();
+    config_write::set_remote(&rig.root, REMOTE, &text).unwrap();
+    let (private, public) = make_key(&plain(&bin), &rig.root).unwrap();
+    Known::update(&rig.root, |k| {
+        let key = Key {
+            public,
+            repo: url.repo_id(),
+            opens_account: false,
+        };
+        k.keys.insert(Slot::Made, key);
+        k.in_use = Some(Slot::Made);
+        k.scanned = Some(HostKeys {
+            host: "forge.test".into(),
+            port: 2222,
+            keys: host_keys(&format!("x ssh-ed25519 {BLOB}\n")),
+        });
+        k.accepted = k.scanned.clone();
+    })
+    .unwrap();
+    let ports = vouch::Ports {
+        secrets: Arc::new(Store([(Slot::Made, private.clone())].into())),
+        procs: Arc::new(SystemProcesses),
+    };
+    let exec = plain(&bin).with_vouch_ports(ports);
+    let w = World {
+        rig,
+        bin,
+        bare,
+        url,
+        private,
+        exec,
+    };
+    w.ssh("");
+    w
+}
+
+impl World {
+    /// The fake `ssh`; `first` runs before it serves.
+    fn ssh(&self, first: &str) {
+        let git = crate::test_script::git_dir().unwrap().join("git");
+        let out = self.rig.outside.display().to_string();
+        let body = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{out}/args'\nenv > '{out}/env'\nfor a in \"$@\"; do last=$a; case \"$a\" in IdentityAgent=*) s=${{a#*=}};; UserKnownHostsFile=*) cat \"${{a#*=}}\" > '{out}/hosts';; esac; done\necho \"$s\" > '{out}/socket'\nSSH_AUTH_SOCK=\"$s\" ssh-add -L > '{out}/held'\n{first}\ncase \"$last\" in git-upload-pack*|git-receive-pack*) eval \"exec '{}' ${{last#git-}}\";; esac\necho 'no such command' >&2; exit 1\n",
+            git.display()
+        );
+        write_program(&self.bin.join("ssh"), &body);
+    }
+
+    fn seen(&self, name: &str) -> String {
+        std::fs::read_to_string(self.rig.outside.join(name)).unwrap_or_default()
+    }
+
+    fn over(&self) -> Transport<'_> {
+        Transport {
+            exec: &self.exec,
+            root: &self.rig.root,
+            helper: None,
+            secrets: Vec::new(),
+        }
+    }
+
+    /// The agent of the last call is gone, and its folder.
+    fn agent_gone(&self) {
+        let socket = PathBuf::from(self.seen("socket").trim());
+        assert!(socket.is_absolute(), "a call was made");
+        assert!(!socket.parent().unwrap().exists(), "{socket:?}");
+        assert!(std::os::unix::net::UnixStream::connect(&socket).is_err());
+    }
+}
+
+#[test]
+fn a_call_has_the_key_in_an_agent_of_its_own() {
+    if !there() {
+        return;
+    }
+    let w = world();
+    w.over().push("main").unwrap();
+    let public = Known::read(&w.rig.root).unwrap().keys[&Slot::Made]
+        .public
+        .clone();
+    assert_eq!(w.seen("held").trim(), public);
+    w.agent_gone();
+    assert_eq!(w.over().fetch("main").unwrap(), Fetched::Updated);
+    w.agent_gone();
+    // exactly the options there are, and where to
+    let args = w.seen("args");
+    for option in OPTIONS {
+        assert!(args.contains(&format!("-o\n{option}\n")), "{option}");
+    }
+    assert!(args.starts_with("-F\n/dev/null\n-i\n"), "{args}");
+    assert!(args.contains("-p\n2222\ngit@forge.test\n"), "{args}");
+    assert_eq!(args.matches("-o\n").count(), OPTIONS.len() + 3, "{args}"); // SendEnv is git's
+    assert_eq!(
+        w.seen("hosts"),
+        format!("[forge.test]:2222 ssh-ed25519 {BLOB}\n")
+    );
+    // and nothing of the private half, nor a way to another agent
+    let env = w.seen("env");
+    assert!(
+        !env.contains("SSH_AUTH_SOCK") && !env.contains("WRITER_GIT_"),
+        "{env}"
+    );
+    assert!(env.contains("GIT_ALLOW_PROTOCOL=ssh\n"), "{env}");
+    let secret = w.private.lines().nth(1).unwrap();
+    assert!(![env, args].iter().any(|t| t.contains(secret)));
+}
+
+#[test]
+fn the_agent_ends_with_a_call_that_fails_or_is_cut() {
+    if !there() {
+        return;
+    }
+    let w = world();
+    w.ssh("echo 'git@forge.test: Permission denied (publickey).' >&2; exit 255");
+    assert_eq!(w.over().fetch("main").unwrap_err().kind, Kind::Auth);
+    w.agent_gone();
+    // cut by its deadline, once it runs
+    w.ssh(HANG);
+    std::fs::remove_file(w.rig.outside.join("socket")).unwrap();
+    let cut = w.exec.run_git(
+        &w.rig.root,
+        None,
+        &["fetch", REMOTE],
+        Duration::from_secs(4),
+    );
+    assert_eq!(cut.unwrap_err().kind, Kind::Timeout);
+    if !w.seen("socket").is_empty() {
+        w.agent_gone();
+    }
+}
+
+/// The feature stops while a call runs.
+#[test]
+fn the_agent_ends_when_the_feature_stops() {
+    if !there() {
+        return;
+    }
+    let mut w = world();
+    w.ssh(&format!(
+        ": > '{}'\n{HANG}",
+        w.rig.outside.join("runs").display()
+    ));
+    let scope = crate::features::scope::FeatureScope::new("git", None);
+    let ports = vouch::Ports {
+        secrets: Arc::new(Store([(Slot::Made, w.private.clone())].into())),
+        procs: Arc::new(SystemProcesses),
+    };
+    let git = crate::test_script::git_dir().unwrap().to_path_buf();
+    w.exec = Exec::new(scope.spawner())
+        .with_path_prefix(vec![w.bin.clone(), git])
+        .with_vouch_ports(ports);
+    let runs = w.rig.outside.join("runs");
+    std::thread::scope(|s| {
+        let stop = s.spawn(|| {
+            let until = Instant::now() + crate::test_script::PATIENCE;
+            while !runs.exists() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            scope.shutdown(Duration::from_secs(5));
+        });
+        assert_eq!(w.over().fetch("main").unwrap_err().kind, Kind::Cancelled);
+        stop.join().unwrap();
+    });
+    w.agent_gone();
+}
+
+#[test]
+fn the_check_finds_a_key_that_cannot_write_and_changes_nothing() {
+    if !there() {
+        return;
+    }
+    let w = world();
+    let halves = std::cell::RefCell::new(Vec::new());
+    let told = |a| halves.borrow_mut().push(a);
+    w.over().check_access(&told).unwrap();
+    assert_eq!(halves.take(), [Access::Read, Access::Write]);
+    w.ssh("case \"$last\" in git-receive-pack*) echo 'ERROR: The key you are authenticating with has been marked as read only.' >&2; exit 1;; esac");
+    let err = w.over().check_access(&told).unwrap_err();
+    assert_eq!((err.kind, halves.take().len()), (Kind::ReadOnly, 2));
+    w.ssh("echo 'ERROR: Repository not found.' >&2; exit 1");
+    let err = w.over().check_access(&told).unwrap_err();
+    assert_eq!((err.kind, halves.take().len()), (Kind::NotFound, 1));
+    let env = test_child::env(w.rig.outside.as_path(), &[]);
+    assert_eq!(test_child::git(&env, &w.bare, &["for-each-ref"]), "");
+}
+
+#[test]
+fn a_host_that_was_not_accepted_or_changed_is_not_talked_to() {
+    if !there() {
+        return;
+    }
+    let w = world();
+    w.ssh("echo '@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @' >&2; echo 'Host key verification failed.' >&2; exit 255");
+    let err = w.over().fetch("main").unwrap_err();
+    assert_eq!(err.kind, Kind::HostKey, "{err:?}");
+    std::fs::remove_file(w.rig.outside.join("args")).unwrap();
+    Known::update(&w.rig.root, |k| k.accepted = None).unwrap();
+    assert_eq!(w.over().fetch("main").unwrap_err().kind, Kind::HostKey);
+    assert_eq!(w.seen("args"), "", "no ssh was started");
+}
+
+#[test]
+fn a_config_that_names_an_ssh_command_stops_a_hosts_call() {
+    if !there() {
+        return;
+    }
+    for (section, sub, key) in [
+        ("core", None, "sshCommand"),
+        ("core", None, "gitProxy"),
+        ("ssh", None, "variant"),
+        ("lfs", Some("ssh"), "retries"),
+    ] {
+        let w = world();
+        let entry = config_write::Entry {
+            section,
+            subsection: sub,
+            key,
+            value: "1",
+        };
+        config_write::set_local(&w.rig.root, &[entry]).unwrap();
+        let err = w.over().fetch("main").unwrap_err();
+        assert!(err.line.contains(&key.to_lowercase()), "{}", err.line);
+        assert_eq!(w.seen("args"), "", "{key}");
+        // on a desktop it is the user's own
+        let listing = format!("global\0file:x\0{section}.{key}\n1\0");
+        assert_eq!(guard::refusal_from(listing.as_bytes(), false), None);
+    }
+}
+
+#[test]
+fn a_remote_that_is_read_one_way_and_written_another_is_refused() {
+    if !there() {
+        return;
+    }
+    let w = world();
+    let entry = config_write::Entry {
+        section: "remote",
+        subsection: Some(REMOTE),
+        key: "pushurl",
+        value: "https://forge.test/ada/notes.git",
+    };
+    config_write::set_local(&w.rig.root, &[entry]).unwrap();
+    assert!(w.over().fetch("main").is_err());
+    assert_eq!(w.seen("args"), "");
+}
+
+#[test]
+fn a_made_key_leaves_no_file_and_has_the_fingerprint_openssh_prints() {
+    if !there() {
+        return;
+    }
+    let w = world();
+    assert!(w.private.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") && w.private.len() < 2048);
+    assert!(!locked(&w.private));
+    for (path, bytes, _) in super::super::host_rig::snapshot(&w.rig.data) {
+        let text = String::from_utf8_lossy(&bytes).into_owned();
+        assert!(!text.contains("PRIVATE KEY"), "{path:?}");
+    }
+    // recorded from `ssh-keygen -l`
+    let key = Key {
+        public: format!("ssh-ed25519 {BLOB} writer-server"),
+        repo: String::new(),
+        opens_account: false,
+    };
+    let printed = "SHA256:jkb6fokQm6AEg00e6qkr+pbHI5N55P1X+Kh2tnAoYXw";
+    assert_eq!(key.fingerprint(), printed);
+}
+
+#[test]
+fn a_mounted_key_is_read_by_the_agent_and_a_passphrase_refused() {
+    if !there() {
+        return;
+    }
+    let w = world();
+    let root = &w.rig.root;
+    let inspect = || inspect_mounted(&w.exec, root);
+    assert_eq!(inspect().unwrap_err().line, "This server has no key file");
+    mount(root, read_mounted(w.private.trim_end().as_bytes()));
+    let public = Known::read(root).unwrap().keys[&Slot::Made].public.clone();
+    assert_eq!(inspect().unwrap(), public);
+    let file = w.rig.outside.join("locked");
+    let made = std::process::Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "correct horse", "-f"])
+        .arg(&file)
+        .status();
+    assert!(made.unwrap().success());
+    mount(root, read_mounted(std::fs::File::open(&file).unwrap()));
+    assert_eq!(inspect().unwrap_err().kind, Kind::Passphrase);
+    for bad in [
+        &b""[..],
+        b" \n",
+        b"\xff\xfe",
+        b"not a key\n",
+        &[b'x'; MAX_KEY as usize + 1],
+    ] {
+        mount(root, read_mounted(bad));
+        assert_eq!(inspect().unwrap_err().kind, Kind::KeyFile);
+    }
+    assert!(locked(
+        "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n"
+    ));
+    assert!(!locked("-----BEGIN RSA PRIVATE KEY-----\nMII\n"));
+}
+
+#[test]
+fn a_scan_is_read_as_data() {
+    let rig = Rig::new();
+    rig.init();
+    let bin = rig.outside.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let url = RemoteUrl::for_server("ssh://git@forge.test:443/ada/notes.git").unwrap();
+    let says = |body: &str| {
+        write_program(
+            &bin.join("ssh-keyscan"),
+            &format!(
+                "#!/bin/sh\necho \"$*\" > '{}/asked'\n{body}\n",
+                rig.outside.display()
+            ),
+        );
+        scan(&plain(&bin), &rig.root, &url)
+    };
+    let rsa = STANDARD.encode(b"\0\0\0\x07ssh-rsaxyz");
+    let found = says(&format!(
+        "echo '# forge.test:443 SSH-2.0-x'\necho '[forge.test]:443 ssh-rsa {rsa}'\necho '[forge.test]:443 ssh-ed25519 {BLOB}'\necho '[forge.test]:443 ssh-ed25519 {rsa}'\necho 'a b c d'\necho '@cert-authority * ssh-rsa {rsa}'\nexit 0"
+    ))
+    .unwrap();
+    let asked = std::fs::read_to_string(rig.outside.join("asked")).unwrap();
+    assert_eq!(asked.trim(), "-T 5 -p 443 forge.test");
+    let names: Vec<_> = found.keys.iter().map(HostKey::algorithm).collect();
+    assert_eq!(names, ["ED25519", "RSA"]);
+    let err = says("exit 1").unwrap_err();
+    assert_eq!(err.line, "forge.test did not answer on port 443");
+    assert_eq!(err.kind, Kind::Offline);
+
+    // exactly these are accepted, or none
+    let mut known = Known {
+        scanned: Some(found.clone()),
+        ..Known::default()
+    };
+    let all: Vec<String> = found.keys.iter().map(HostKey::fingerprint).collect();
+    for wrong in [
+        vec![],
+        vec![all[0].clone()],
+        vec![all[0].clone(), "SHA256:x".into()],
+    ] {
+        assert_eq!(known.accept(&url, &wrong).unwrap_err().line, HOST_CHANGED);
+        assert_eq!(known.accepted, None);
+    }
+    let elsewhere = RemoteUrl::for_server("git@forge.test:ada/notes.git").unwrap();
+    assert!(known.accept(&elsewhere, &all).is_err(), "another port");
+    known.accept(&url, &all).unwrap();
+    assert!(known.host_accepted(&url) && !known.host_accepted(&elsewhere));
+    known.scanned.as_mut().unwrap().keys.pop();
+    assert!(known.host_accepted(&url), "one kind missed");
+    known.scanned.as_mut().unwrap().keys[0].blob = rsa;
+    assert!(!known.host_accepted(&url), "another key");
+}
+
+#[test]
+fn a_forges_greeting_tells_an_account_from_a_repository() {
+    if !there() {
+        return;
+    }
+    let w = world();
+    w.ssh("echo \"Hi ada/notes! You've successfully authenticated, but GitHub does not provide shell access.\" >&2; exit 1");
+    let hi = w.exec.ssh_greeting(&w.rig.root, &w.url);
+    assert_eq!(hi.as_deref(), Some("ada/notes"));
+    assert!(w.seen("args").ends_with("-T\n-p\n2222\ngit@forge.test\n"));
+    w.agent_gone();
+}
+
+#[test]
+fn a_path_ssh_would_read_otherwise_is_refused() {
+    let ok = Path::new("/tmp/wgc-1/a");
+    assert!(command(Path::new("/usr/bin/ssh"), ok, ok, ok).is_ok());
+    for bad in ["/tmp/a b", "/tmp/a'b", "/tmp/%h", "/tmp/a\"b", "/tmp/$x"] {
+        assert!(command(ok, ok, Path::new(bad), ok).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn a_failed_clone_keeps_the_key() {
+    let rig = Rig::new();
+    rig.init();
+    let key = Key {
+        public: "ssh-ed25519 A".into(),
+        repo: "r".into(),
+        opens_account: false,
+    };
+    let kept = Known::update(&rig.root, |k| {
+        k.keys.insert(Slot::Made, key);
+    })
+    .unwrap();
+    location::of(&rig.root).remove_private().unwrap();
+    assert!(!rig.git_dir().exists());
+    assert_eq!(Known::read(&rig.root).unwrap(), kept);
+    // one that does not read is an error, not "nothing"
+    let file = location::of(&rig.root).private().unwrap().join(FILE);
+    std::fs::write(file, "{").unwrap();
+    assert!(Known::read(&rig.root).is_err() && Known::update(&rig.root, |_| {}).is_err());
+}

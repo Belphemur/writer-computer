@@ -360,7 +360,7 @@ pub async fn server_setups<R: Runtime>(app: tauri::AppHandle<R>) -> Result<Vec<S
 }
 
 /// The one dialog about `host`, while it is held. `None`: another one about it is open already.
-fn question_about<R: Runtime>(
+pub(super) fn question_about<R: Runtime>(
     app: &tauri::AppHandle<R>,
     host: &HostRecord,
 ) -> Result<Option<super::connections::Operating>, AppError> {
@@ -371,7 +371,7 @@ fn question_about<R: Runtime>(
 /// The user's answer to `question` in the native dialog; `held` is what keeps another one about the
 /// same server away. One that `stop` or the end of the feature ends is a no: what the dialog still
 /// on the screen answers is not read.
-fn ask_user<R: Runtime>(
+pub(super) fn ask_user<R: Runtime>(
     app: &tauri::AppHandle<R>,
     _held: &super::connections::Operating,
     question: Question,
@@ -484,7 +484,12 @@ pub async fn server_host_update<R: Runtime>(
 #[derive(Debug, Serialize, specta::Type)]
 #[serde(tag = "end", rename_all = "lowercase")]
 pub enum RemovalEnd {
-    Removed,
+    #[serde(rename_all = "camelCase")]
+    Removed {
+        /// The server's deploy keys that are still on their forge.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        keys_left: Vec<super::git_setup::KeyLeft>,
+    },
     /// The user said no.
     Kept,
     /// It began and failed: the entry is still there, and what it names may be half gone.
@@ -564,7 +569,7 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    fn of<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) -> Result<Self, AppError> {
+    pub(super) fn of<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) -> Result<Self, AppError> {
         let (host, token, pin, device_id, device_name) = stored_connection(app, id)?;
         Ok(Self {
             host,
@@ -607,7 +612,7 @@ impl Target {
         )
     }
 
-    fn call<T: serde::de::DeserializeOwned, A: Serialize>(
+    pub(super) fn call<T: serde::de::DeserializeOwned, A: Serialize>(
         &self,
         limit: Duration,
         cmd: &str,
@@ -3232,19 +3237,30 @@ fn remove_on_yes<R: Runtime>(
 ) -> Result<Option<RemovalEnd>, AppError> {
     let (data, registry) = (app_data(app)?, connections_of(app)?);
     let id = id.trim();
-    let stored = || store::find_with_waiting(&data, id).map_err(io_err);
+    let stored = || {
+        let Some((host, chats)) = store::find_with_waiting(&data, id)? else {
+            return Ok(None);
+        };
+        let keys = store::deploy_keys(&data, &host.host_id)?;
+        Ok(Some((host, chats, keys)))
+    };
+    let stored = || stored().map_err(io_err);
     // what the user is asked about, and what the removal then works on
-    let subject = |host: &HostRecord, chats: &store::WaitingChats, behind: &Behind| {
+    let subject = |host: &HostRecord,
+                   chats: &store::WaitingChats,
+                   keys: &[store::DeployKey],
+                   behind: &Behind| {
         (
-            (removal.question)(host, chats, behind),
+            (removal.question)(host, chats, behind).with_keys(keys),
             host.host_id.clone(),
             operation_keys(host),
             behind.clone(),
         )
     };
     // gone already: there is nothing to ask about
-    let Some((host, chats)) = stored()? else {
-        return Ok(Some(RemovalEnd::Removed));
+    let gone = || RemovalEnd::Removed { keys_left: vec![] };
+    let Some((host, chats, deploy_keys)) = stored()? else {
+        return Ok(Some(gone()));
     };
     let keys = operation_keys(&host);
     // nothing a yes could not act on is asked
@@ -3254,16 +3270,17 @@ fn remove_on_yes<R: Runtime>(
     };
     // Docker did not answer: nothing is asked about a removal that cannot happen
     let told = (removal.behind)(&host)?;
-    let asked = subject(&host, &chats, &told);
+    let asked = subject(&host, &chats, &deploy_keys, &told);
     if !ask_user(app, &held, asked.0.clone(), &StopSignal::default())? {
         return Ok(Some(RemovalEnd::Kept));
     }
     let _only = registry.operate(removal.what, keys)?;
-    let Some((now, chats)) = stored()? else {
-        return Ok(Some(RemovalEnd::Removed));
+    let Some((now, chats, deploy_keys)) = stored()? else {
+        return Ok(Some(gone()));
     };
     let behind = (removal.behind)(&now);
-    if subject(&now, &chats, behind.as_ref().unwrap_or(&told)) != asked {
+    let is_now = behind.as_ref().unwrap_or(&told);
+    if subject(&now, &chats, &deploy_keys, is_now) != asked {
         return Err(AppError::Refused(
             "This server changed meanwhile. Nothing was removed: try again.".into(),
         ));
@@ -3283,7 +3300,10 @@ fn remove_on_yes<R: Runtime>(
         restart_host_connection(app, id);
     }
     Ok(Some(match done? {
-        Ok(()) => RemovalEnd::Removed,
+        // last: a key that goes first would cut off a server that stays
+        Ok(()) => RemovalEnd::Removed {
+            keys_left: super::git_setup::take_away(app, &deploy_keys),
+        },
         Err(error) => RemovalEnd::Failed {
             error,
             container_gone: answers && matches!((removal.behind)(&now), Ok(Behind::Gone)),

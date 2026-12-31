@@ -1147,7 +1147,7 @@ fn files_written_from_pointers_are_announced() {
 
 #[test]
 fn lfs_commands_pin_the_remotes_own_server() {
-    use super::transport::lfs_endpoint;
+    let lfs_endpoint = |u: &str| super::remote_url::RemoteUrl::read(u)?.lfs_endpoint();
     assert_eq!(
         lfs_endpoint("https://github.com/me/vault.git").as_deref(),
         Some("https://github.com/me/vault.git/info/lfs")

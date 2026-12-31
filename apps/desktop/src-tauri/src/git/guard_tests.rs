@@ -33,11 +33,11 @@ fn listing(scope: &str, text: &str) -> Vec<u8> {
 }
 
 fn local(text: &str) -> Option<String> {
-    refusal_from(&listing("local", text))
+    refusal_from(&listing("local", text), false)
 }
 
 fn global(text: &str) -> Option<String> {
-    refusal_from(&listing("global", text))
+    refusal_from(&listing("global", text), false)
 }
 
 /// Keys that can run a program: refused from any scope.
@@ -174,14 +174,14 @@ fn git_s_own_listing_is_read_by_scope_and_a_listing_that_does_not_parse_refuses(
         out.stdout
     };
     // a global proxy is the user's; Writer's own `-c` entries are not the repository's
-    assert_eq!(refusal_from(list().as_bytes()), None);
+    assert_eq!(refusal_from(list().as_bytes(), false), None);
     git(&["config", "http.proxy", "http://127.0.0.1:1"]);
-    assert!(refusal_from(list().as_bytes())
+    assert!(refusal_from(list().as_bytes(), false)
         .unwrap()
         .contains("http.proxy"));
     git(&["config", "--unset", "http.proxy"]);
     git(&["config", "hook.x.command", "true"]);
-    assert!(refusal_from(list().as_bytes())
+    assert!(refusal_from(list().as_bytes(), false)
         .unwrap()
         .contains("hook.*.command"));
     // a listing that is cut or garbled refuses
@@ -191,13 +191,13 @@ fn git_s_own_listing_is_read_by_scope_and_a_listing_that_does_not_parse_refuses(
         "local\0only-two\0",
     ] {
         assert!(
-            refusal_from(bad.as_bytes())
+            refusal_from(bad.as_bytes(), false)
                 .unwrap()
                 .contains("config unreadable"),
             "{bad:?}"
         );
     }
-    assert_eq!(refusal_from(b""), None);
+    assert_eq!(refusal_from(b"", false), None);
 }
 
 #[test]

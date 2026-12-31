@@ -15,7 +15,7 @@ use crate::config::ConfigValue;
 use crate::control::protocol::ControlArgs;
 use crate::features::host::Host;
 use crate::features::scope::{FeatureScope, Spawner};
-use crate::features::Feature;
+use crate::features::{points, Feature};
 use crate::ipc::protocol::{ErrorCode, IpcError};
 use host_agent::HostAgent;
 use matrix::MatrixTransport;
@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::git::api::{SyncState, SYNC_ATTENTION};
 use core::agent::{AgentNotification, AgentPort};
 use core::config::{GatewayConfig, SettingsWriter};
 use core::engine::Engine;
@@ -52,6 +53,9 @@ pub struct GatewayRuntime {
     host: Arc<dyn Host>,
     spawner: Spawner,
     queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>>,
+    /// What the vault's sync needs of the user, not yet said in the control rooms
+    /// (`git.sync-attention`). It is told once, so it waits here for the engine and its worker.
+    attention: Mutex<VecDeque<SyncState>>,
     /// Set by the watcher observer; the worker checks it (never the watcher thread locks the
     /// engine).
     reconcile_pending: AtomicBool,
@@ -106,6 +110,23 @@ fn pump_engine(
     drain_engine(engine, stop, now);
 }
 
+/// What a control room is told (ADR 2026-12-30): how many, never which note or which remote.
+fn attention_line(state: SyncState) -> Option<String> {
+    Some(match state {
+        SyncState::Conflicts { count: 1 } => {
+            "1 note has a conflict. Resolve it in Writer.".to_string()
+        }
+        SyncState::Conflicts { count } => {
+            format!("{count} notes have conflicts. Resolve them in Writer.")
+        }
+        SyncState::NeedsLogin => "Git needs a new login. Set it in Writer.".to_string(),
+        SyncState::HostKeyChanged => {
+            "The Git server's host key changed. Check it in Writer.".to_string()
+        }
+        SyncState::Clear => return None,
+    })
+}
+
 /// Does this watcher batch touch a chat note that is not the gateway's own write?
 fn changed_chat_note(root: &Path, paths: &[PathBuf], own: &[PathBuf]) -> bool {
     paths.iter().any(|path| {
@@ -134,6 +155,7 @@ impl GatewayRuntime {
             host,
             spawner,
             queue: Arc::new(Mutex::new(VecDeque::new())),
+            attention: Mutex::default(),
             reconcile_pending: AtomicBool::new(false),
             clock: Arc::new(now_ms),
             pump_lock: Mutex::new(()),
@@ -282,8 +304,20 @@ impl GatewayRuntime {
         self.ensure_worker();
     }
 
+    /// Git needs the user, or no longer does: what was not said yet is not said then.
+    fn on_sync_attention(self: &Arc<Self>, state: SyncState) {
+        {
+            let mut waiting = self.attention.lock();
+            match state {
+                SyncState::Clear => waiting.clear(),
+                state => waiting.push_back(state),
+            }
+        }
+        self.ensure_worker();
+    }
+
     fn has_queued(&self) -> bool {
-        !self.queue.lock().is_empty()
+        !self.queue.lock().is_empty() || !self.attention.lock().is_empty()
     }
 
     fn ensure_worker(self: &Arc<Self>) {
@@ -355,6 +389,7 @@ impl GatewayRuntime {
             let mut q = self.queue.lock();
             q.drain(..).collect()
         };
+        let attention = std::mem::take(&mut *self.attention.lock());
         let reconcile = self.reconcile_pending.swap(false, Ordering::AcqRel);
         // fresh timestamp after the long-poll: card expiry, pairing timers and rate windows
         // never use the pre-sync time
@@ -373,6 +408,9 @@ impl GatewayRuntime {
             };
             for (chat, n) in items {
                 eng.on_agent_notification(&chat, n, after);
+            }
+            for line in attention.into_iter().filter_map(attention_line) {
+                eng.tell_control_rooms(&line);
             }
             synced
         };
@@ -870,6 +908,12 @@ impl Feature for Gateway {
         let runtime = GatewayRuntime::new(host, scope.spawner())?;
         let managed = scope.manage(runtime);
         let weak = Arc::downgrade(&managed);
+        let sync_weak = weak.clone();
+        points::extend(host, &SYNC_ATTENTION, "gateway", move |a| {
+            if let Some(rt) = sync_weak.upgrade() {
+                rt.on_sync_attention(a.state);
+            }
+        });
         let observer_weak = weak.clone();
         scope
             .observe(Box::new(move |_label, root, paths, own| {
@@ -965,6 +1009,8 @@ impl Feature for Gateway {
     }
 }
 
+#[cfg(test)]
+mod attention_tests;
 #[cfg(all(test, unix))]
 mod shared_agent_tests;
 #[cfg(test)]

@@ -38,7 +38,7 @@ export function generatedFeatureSection(
   manifest: Pick<FeatureManifest, "id" | "name" | "contributes" | "parent">,
   defs: readonly SettingDef[],
 ): FeatureNavSection | null {
-  const secrets = manifest.contributes?.secrets ?? [];
+  const secrets = (manifest.contributes?.secrets ?? []).filter((s) => !s.hostMade);
   if (defs.length === 0 && secrets.length === 0) return null;
   const id = `feature:${manifest.id}`;
   const hit = cache.get(id);

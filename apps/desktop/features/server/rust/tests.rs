@@ -4390,6 +4390,10 @@ pub(super) struct ControlStub {
     pub(super) addr: std::net::SocketAddr,
     /// The answer to `host.info`, an empty one while there is none.
     pub(super) info: std::sync::Arc<std::sync::Mutex<Option<serde_json::Value>>>,
+    /// The answers to other commands, by their name.
+    replies: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<&'static str, serde_json::Value>>,
+    >,
     /// Every connection is dropped while this file is not there.
     pub(super) up_with: std::sync::Arc<std::sync::Mutex<Option<std::path::PathBuf>>>,
     give: std::sync::Arc<std::sync::Mutex<GiveReply>>,
@@ -4437,6 +4441,11 @@ impl ControlStub {
         let info_thread = std::sync::Arc::clone(&info);
         let up_with = std::sync::Arc::new(std::sync::Mutex::new(None::<std::path::PathBuf>));
         let up_with_thread = std::sync::Arc::clone(&up_with);
+        let replies = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::<
+            &'static str,
+            serde_json::Value,
+        >::new()));
+        let replies_thread = std::sync::Arc::clone(&replies);
         let unanswered = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
         let unanswered_thread = std::sync::Arc::clone(&unanswered);
         let info_error = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
@@ -4475,6 +4484,7 @@ impl ControlStub {
                     let take_reply = take_reply.clone();
                     let give_thread = std::sync::Arc::clone(&give_thread);
                     let info_thread = std::sync::Arc::clone(&info_thread);
+                    let replies_thread = std::sync::Arc::clone(&replies_thread);
                     let unanswered_thread = std::sync::Arc::clone(&unanswered_thread);
                     let info_error_thread = std::sync::Arc::clone(&info_error_thread);
                     let subs_thread = std::sync::Arc::clone(&subs_thread);
@@ -4626,6 +4636,11 @@ impl ControlStub {
                                     {
                                         crate::ipc::protocol::to_wire(info)
                                             .map_err(crate::control::protocol::ControlError::from)
+                                    } else if let Some(reply) =
+                                        replies_thread.lock().unwrap().get(cmd.as_str())
+                                    {
+                                        crate::ipc::protocol::to_wire(reply)
+                                            .map_err(crate::control::protocol::ControlError::from)
                                     } else if cmd == "credentials.delete" {
                                         Ok(crate::ipc::protocol::to_wire(&serde_json::json!({
                                             "note": "Take the setting out by hand."
@@ -4673,6 +4688,7 @@ impl ControlStub {
         Self {
             addr,
             info,
+            replies,
             up_with,
             give,
             unanswered,
@@ -6888,6 +6904,9 @@ fn a_take_whose_answer_was_lost_is_asked_again_and_adopted() {
     );
     server_registry(&app).unwrap().stop_all();
 }
+
+#[path = "git_setup_tests.rs"]
+mod git_setup;
 
 // ----- a value goes to the server it was given for -----
 

@@ -1,5 +1,5 @@
 //! The server feature's typed IPC surface: its one command list and the TypeScript exporter.
-use super::{commands, connections, login, remote_setup, update};
+use super::{commands, connections, git_setup, login, remote_setup, update};
 use tauri::{Runtime, Wry};
 use tauri_specta::{collect_commands, Builder};
 
@@ -67,6 +67,15 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_gateway_status::<Wry>,
             commands::server_gateway_verification_accept::<Wry>,
             commands::server_gateway_verification_reject::<Wry>,
+            git_setup::server_git_defaults::<Wry>,
+            git_setup::server_git_view::<Wry>,
+            git_setup::server_git_prepare::<Wry>,
+            git_setup::server_git_setup::<Wry>,
+            git_setup::server_git_sync::<Wry>,
+            git_setup::server_git_can_add::<Wry>,
+            git_setup::server_git_key_add::<Wry>,
+            git_setup::server_git_tidy::<Wry>,
+            git_setup::server_git_remove::<Wry>,
         ])
 }
 

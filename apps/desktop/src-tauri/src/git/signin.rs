@@ -17,8 +17,8 @@
 //! ([`super::transport::Kind::name`]), so a "Show logs" button is one line in the panel.
 
 use super::forge::{self, Forge};
-use super::state;
-use super::transport::{self, Exec, Helper, Kind, Source, Transport, TransportError};
+use super::transport::{Exec, Helper, Kind, Source, Transport, TransportError};
+use super::{remote_url, state};
 use std::path::Path;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,7 +152,7 @@ pub fn run(
     let ok = step(
         &mut out,
         StepId::Remote,
-        remote.map(|u| transport::display_url(&u)),
+        remote.map(|u| remote_url::display(&u)),
     );
     let url = url.filter(|_| ok);
     if let Some(url) = url {
@@ -191,7 +191,7 @@ fn remote_step(
     // an unreadable remote fails the step: it is never taken for "none" and overwritten
     if let Some(existing) = t.try_remote_url()? {
         // used as it is when it is on the chosen host, never replaced by another
-        return match transport::https_host(&existing) {
+        return match remote_url::https_host(&existing) {
             Some(h) if (f.accepts)(&h, req.host) => Ok(existing),
             _ => Err(failed("A remote is already linked: remove it first")),
         };
@@ -211,7 +211,7 @@ fn remote_step(
             // differ from the host the user is signed in to): only one on the chosen host is
             // linked, otherwise the address is built from the host, the owner and the name, so the
             // credential stays bound to the host the CLI is signed in to
-            Ok(url) if transport::https_host(&url).is_some_and(|h| (f.accepts)(&h, req.host)) => {
+            Ok(url) if remote_url::https_host(&url).is_some_and(|h| (f.accepts)(&h, req.host)) => {
                 url
             }
             Ok(_) => own_url(exec, f, req.host, &name)?,
@@ -244,7 +244,7 @@ fn own_url(
 
 fn credential_step(root: &Path, f: &'static Forge, url: &str) -> Result<String, StepError> {
     state::set_credential_source(root, Source::Cli(f))
-        .and_then(|()| state::set_token_host(root, transport::https_host(url)))
+        .and_then(|()| state::set_token_host(root, remote_url::https_host(url)))
         .map_err(|_| failed("Could not save the sign-in"))?;
     Ok(f.label.to_string())
 }

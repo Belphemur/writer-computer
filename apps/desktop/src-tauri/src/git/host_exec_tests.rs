@@ -122,7 +122,7 @@ fn a_hosts_git_gets_an_environment_of_its_own() {
         assert_eq!(Path::new(&env["HOME"]), base);
         assert_eq!(cmd.get_current_dir(), Some(base.as_path()));
         let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
-        for pin in guard::PINS {
+        for pin in guard::PINS.iter().chain(&guard::HOST_PINS) {
             assert!(args.iter().any(|a| a == pin), "{pin}");
         }
         assert!(args.iter().any(|a| a == "credential.helper="));
@@ -260,8 +260,8 @@ fn every_refused_config_key_stops_a_hosts_call() {
 
 const REFUSED_URLS: &[&str] = &[
     "http://forge.test/ada/vault.git",
-    "ssh://git@forge.test/ada/vault.git",
-    "git@forge.test:ada/vault.git",
+    "ssh://git:pw@forge.test/ada/vault.git",
+    "git@work:ada/vault.git",
     "git://forge.test/ada/vault.git",
     "file:///srv/vault.git",
     "/srv/vault.git",
@@ -283,7 +283,7 @@ const REFUSED_URLS: &[&str] = &[
 ];
 
 #[test]
-fn a_host_takes_no_remote_but_https() {
+fn a_host_takes_no_remote_but_https_and_ssh() {
     let f = fixture();
     let t = Transport {
         exec: &f.exec,
@@ -312,7 +312,7 @@ fn a_host_takes_no_remote_but_https() {
     }
     f.config("remote", Some("origin"), "url", URL);
     f.config("remote", Some("origin"), "pushurl", "file:///srv/vault.git");
-    assert_eq!(f.fetch().unwrap_err().line, HOST_NEEDS_HTTPS);
+    assert_eq!(f.fetch().unwrap_err().line, remote_url::SERVER_TAKES);
     let f = fixture();
     f.config(
         "url",
@@ -320,7 +320,7 @@ fn a_host_takes_no_remote_but_https() {
         "insteadOf",
         "https://forge.test/",
     );
-    assert_eq!(f.fetch().unwrap_err().line, HOST_NEEDS_HTTPS);
+    assert_eq!(f.fetch().unwrap_err().line, remote_url::SERVER_TAKES);
     assert!(!f.fetched());
 }
 
