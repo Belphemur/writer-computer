@@ -5,10 +5,10 @@
 //! or from the New skill form, and goes from there to the one keyring write path.
 
 use super::run_allow::Allowances;
+use crate::features::Host;
 use crate::plugin_secrets::PluginSecrets;
 use crate::pysandbox::secrets::CONSUMER;
 use std::sync::Arc;
-use tauri::{AppHandle, Manager, Runtime};
 
 pub trait AgentSecrets: Send + Sync {
     /// The names of the secrets that are stored and granted to Agent, in any project (what
@@ -30,32 +30,30 @@ impl AgentSecrets for PluginSecrets {
     }
 }
 
-/// The app's store, looked up when used.
-struct AppSecrets<R: Runtime>(AppHandle<R>);
+/// This Writer's store (`Host::secrets`), looked up when used: a host without one has no secrets.
+#[derive(Clone)]
+struct HostStore(Arc<dyn Host>);
 
-impl<R: Runtime> AgentSecrets for AppSecrets<R> {
-    fn names(&self) -> Result<Vec<String>, String> {
-        self.0.state::<PluginSecrets>().names()
-    }
-
-    fn names_in(&self, project: &std::path::Path) -> Result<Vec<String>, String> {
-        self.0.state::<PluginSecrets>().names_in(project)
-    }
-}
-
-/// "Always allow" in the app's keychain document (`run_allow`), looked up when used.
-struct AppAllow<R: Runtime>(AppHandle<R>);
-
-impl<R: Runtime> AppAllow<R> {
-    /// The keychain document, when the app has one (a bare test app does not).
-    fn store(&self) -> Result<tauri::State<'_, PluginSecrets>, String> {
+impl HostStore {
+    fn store(&self) -> Result<&PluginSecrets, String> {
         self.0
-            .try_state::<PluginSecrets>()
+            .secrets()
             .ok_or_else(|| "the secret store is not available".to_string())
     }
 }
 
-impl<R: Runtime> Allowances for AppAllow<R> {
+impl AgentSecrets for HostStore {
+    fn names(&self) -> Result<Vec<String>, String> {
+        self.store()?.names()
+    }
+
+    fn names_in(&self, project: &std::path::Path) -> Result<Vec<String>, String> {
+        self.store()?.names_in(project)
+    }
+}
+
+/// "Always allow" in the store's document (`run_allow`).
+impl Allowances for HostStore {
     fn allow(&self, grant: &super::run_allow::Grant) -> Result<(), String> {
         self.store()?.allow(grant)
     }
@@ -104,7 +102,7 @@ impl<R: Runtime> Allowances for AppAllow<R> {
 
     fn folder_choices(&self) -> crate::pysandbox::grants::Choices {
         self.store()
-            .map(|s| Allowances::folder_choices(&*s))
+            .map(Allowances::folder_choices)
             .unwrap_or_default()
     }
 }
@@ -139,13 +137,14 @@ impl crate::vault_events::Follower for AllowFollower {
 /// Every chat drops its "Allow for this chat" of the skills `gone` names (a switch off, a delete, a
 /// move: ADR 2026-12-09), beside the keychain entry's revoke. With the agent feature off there are
 /// no chats.
-pub fn drop_chat_allowances<R: Runtime>(
-    app: &AppHandle<R>,
+pub fn drop_chat_allowances(
+    host: &dyn Host,
     gone: &dyn Fn(&crate::plugin_secrets::SkillRun) -> bool,
 ) {
-    if let Some(sessions) =
-        crate::features::state_of::<R, crate::agent::session::AgentSessions>(app, "agent")
-    {
+    let sessions = host
+        .features()
+        .and_then(|f| crate::features::agent_sessions(&f));
+    if let Some(sessions) = sessions {
         sessions.revoke_skill_allowances(gone);
     }
 }
@@ -159,17 +158,17 @@ pub fn under(
     move |r| r.vault == vault && crate::vault_events::moved_key(&r.folder, &rel, &rel).is_some()
 }
 
-pub fn allowances_of<R: Runtime>(app: &AppHandle<R>) -> Arc<dyn Allowances> {
+pub fn allowances_of(host: &Arc<dyn Host>) -> Arc<dyn Allowances> {
     // the manifests beside the keychain entries (`manifests.rs`)
     Arc::new(super::manifests::WithManifests::new(
-        AppAllow(app.clone()),
-        app.path().app_data_dir().ok(),
+        HostStore(Arc::clone(host)),
+        host.app_data_dir(),
     ))
 }
 
 /// The store the commands use.
-pub fn of<R: Runtime>(app: &AppHandle<R>) -> Arc<dyn AgentSecrets> {
-    Arc::new(AppSecrets(app.clone()))
+pub fn of(host: &Arc<dyn Host>) -> Arc<dyn AgentSecrets> {
+    Arc::new(HostStore(Arc::clone(host)))
 }
 
 /// A store in memory that lists the names it is given: for the tests of what a path reaches.

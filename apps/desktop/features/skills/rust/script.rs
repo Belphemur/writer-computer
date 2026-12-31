@@ -46,9 +46,12 @@ fn unusable(skill: &DiskSkill) -> Option<String> {
 /// The answer for `ask`, `None` when the call is no skill's script (it runs as asked). Blocking:
 /// it reads the skill folders. A refusal is the answer; for the same text the rest (the skill's
 /// card, its run) comes back as a future the caller awaits.
-pub(crate) fn answer(data_dir: Option<&Path>, ask: &SkillScriptAsk) -> Option<SkillScriptReply> {
-    let home = crate::plugin_env::home_dir();
-    let skills = match listed(&ask.root, data_dir, home.as_deref()) {
+pub(crate) fn answer(
+    data_dir: Option<&Path>,
+    home: Option<&Path>,
+    ask: &SkillScriptAsk,
+) -> Option<SkillScriptReply> {
+    let skills = match listed(&ask.root, data_dir, home) {
         Ok(s) => s,
         Err(_) => {
             log::warn!("skill-script: the skills could not be listed; the call runs as asked");
@@ -211,6 +214,7 @@ pub(crate) mod tests {
             }
         });
         wire_for_tests(App {
+            home: crate::plugin_env::home_dir(),
             data_dir: Some(s.data.clone()),
             secrets: s.store.clone(),
             allow: s.store.clone(),
@@ -390,7 +394,8 @@ pub(crate) mod tests {
 
     /// The point's answer with its waiting part awaited, as the caller's async side does.
     fn asked(a: &SkillScriptAsk) -> Option<SkillScriptAnswer> {
-        match answer(Some(&shared().data), a)? {
+        let home = crate::plugin_env::home_dir();
+        match answer(Some(&shared().data), home.as_deref(), a)? {
             SkillScriptReply::Done(done) => Some(done),
             SkillScriptReply::Then(rest) => Some(tauri::async_runtime::block_on(rest())),
         }

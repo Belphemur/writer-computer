@@ -134,7 +134,7 @@ const CONTENT: Table = &[
     (
         "the opened folder itself: its form off Unix, and its walk from `/`",
         &[
-            ("open_folder.rs", 17),
+            ("open_folder.rs", 18),
             ("pysandbox/nofollow.rs", 3),
             ("pysandbox/tree_walk.rs", 4),
         ],
@@ -149,12 +149,6 @@ const CONTENT: Table = &[
         "a vault file is hashed or judged to be text; its bytes stay in the function (scripts do not run on a host)",
         &[
             ("pysandbox/writeback.rs", 3),
-        ],
-    ),
-    (
-        "makes a link of the user's skills folder (a desktop setting) in a folder checked right before; the system has no call here that would replace anything",
-        &[
-            ("managed_skills/claude_folder.rs", 1),
         ],
     ),
     (
@@ -288,7 +282,7 @@ const LOOKS: Table = &[
             ("agent/project_context.rs", 10),
             ("agent/session.rs", 2),
             ("agent/shell_gate.rs", 2),
-            ("agent/skills.rs", 13),
+            ("agent/skills.rs", 14),
             ("agent/stdio_transport.rs", 1),
             ("archive.rs", 1),
             ("attachments.rs", 2),
@@ -303,7 +297,6 @@ const LOOKS: Table = &[
             ("device_tabs.rs", 11),
             ("features/agent/rust/commands/mod.rs", 1),
             ("features/agent/rust/commands/projects.rs", 3),
-            ("features/agent/rust/commands/session.rs", 1),
             ("features/agent/rust/commands/skills.rs", 1),
             ("features/charts/rust/cli.rs", 3),
             ("features/charts/rust/commands.rs", 1),

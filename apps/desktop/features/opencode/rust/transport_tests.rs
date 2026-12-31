@@ -46,7 +46,6 @@ pub(super) fn launch(mode: AgentPermissionMode) -> LaunchConfig {
         add_dirs: vec![],
         agents: None,
         cli_dir: None,
-        app_data: None,
         memory_dir: None,
         mcp: None,
         skills: Vec::new(),

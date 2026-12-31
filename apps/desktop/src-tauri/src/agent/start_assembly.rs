@@ -2,6 +2,7 @@
 //! `StartParams` used by both the desktop `agent_start` command and tests, installing the
 //! desktop `ChatPort` on the sessions' ports.
 
+use super::cli_launcher::Launcher;
 use super::events::StartSessionRequest;
 use super::ports::{AgentPorts, ChatPort, CredentialsPort, InjectAgentsMd};
 use super::project_context::SourceIndex;
@@ -16,8 +17,7 @@ pub struct StartInput {
     pub root: PathBuf,
     pub request: StartSessionRequest,
     pub inject_agents_md: InjectAgentsMd,
-    pub cli_dir: Option<PathBuf>,
-    pub app_data: Option<PathBuf>,
+    pub cli_dir: Option<Launcher>,
     pub skills_bundle: Option<Bundle>,
     pub user_skills: Option<UserSkills>,
     pub denied_skills: Vec<String>,
@@ -45,7 +45,6 @@ pub fn assemble_start(
         request: input.request,
         inject_agents_md: input.inject_agents_md,
         cli_dir: input.cli_dir,
-        app_data: input.app_data,
         skills_bundle: input.skills_bundle,
         user_skills: input.user_skills,
         denied_skills: input.denied_skills,
@@ -136,7 +135,6 @@ mod tests {
                 },
                 inject_agents_md: InjectAgentsMd::Auto,
                 cli_dir: None,
-                app_data: None,
                 skills_bundle: None,
                 user_skills: None,
                 denied_skills: Vec::new(),
@@ -201,7 +199,6 @@ mod tests {
                 },
                 inject_agents_md: InjectAgentsMd::Auto,
                 cli_dir: None,
-                app_data: None,
                 skills_bundle: None,
                 user_skills: None,
                 denied_skills: Vec::new(),

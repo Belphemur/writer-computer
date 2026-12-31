@@ -13,8 +13,8 @@
 //! server, the bot, who may write to it) are read by the host alone and stay out, but for the one the
 //! shell gate asks ([`COMMAND_APPROVALS`]); secrets are never settings.
 //!
-//! Beside them it says what the shell gate of a child needs to judge a command as the host does
-//! ([`HostFacts`]): a backend whose plugin asks `writer shell_gate` gets that answer in a child.
+//! Beside them it says whether the host runs scripts, and what the shell gate of a child needs to
+//! judge a command as the host does ([`HostFacts`]): a backend whose plugin asks `writer shell_gate` gets that answer in a child.
 
 use crate::config::{ConfigValue, Settings};
 use crate::features::{HostKind, HOST_ENV};
@@ -32,7 +32,7 @@ const UNREADABLE: &str = "the Writer server's settings cannot be read, so nothin
 /// May a chat with nobody at the screen run a shell command after an approval (`agent::gate_source`)?
 pub const COMMAND_APPROVALS: &str = "gateway.command-approvals";
 
-/// What the host is, for the shell gate of a child.
+/// What the host is, for its children: what their shell gate needs, and whether it runs scripts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostFacts {
@@ -40,6 +40,8 @@ pub struct HostFacts {
     pub data_dir: PathBuf,
     /// Do its agents run as a user of their own (`SpawnIdentity::for_host_data_dir`)?
     pub own_user: bool,
+    /// This host runs no script (`pysandbox::on_host`): its children offer and send to none.
+    pub no_scripts: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -147,6 +149,12 @@ fn current() -> Option<Result<Snapshot, String>> {
         Source::Own => None,
         Source::Host(path) => Some(read(path.as_deref())),
     }
+}
+
+/// Does the host this process is a child of run no script? `None` for a process that is no host's
+/// child; a copy that cannot be read says it runs none.
+pub fn no_scripts() -> Option<bool> {
+    Some(host()?.map_or(true, |h| h.no_scripts))
 }
 
 /// The settings the host published for this process, read again at each call (`writer mcp` lives as

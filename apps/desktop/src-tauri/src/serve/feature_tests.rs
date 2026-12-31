@@ -12,6 +12,7 @@ use crate::features::host::Host as FeatureHost;
 use crate::features::scope::{FeatureScope, Kind, Spawner};
 use crate::features::{lifecycle, HostGuard, HostKind, SHIPPED_HOST_PLAN};
 use crate::managed_skills::Bundle;
+use crate::spawn_identity::SpawnIdentity;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -34,6 +35,7 @@ pub(crate) struct Served {
     _icons: parking_lot::MutexGuard<'static, ()>,
     _device: crate::device::GlobalsGuard,
     _kind: HostGuard,
+    _policy: crate::code_files::TestPolicyGuard,
 }
 
 impl Served {
@@ -44,9 +46,18 @@ impl Served {
     /// A host in the container (with its agents' own identity and folders) or on a bare machine;
     /// `before` prepares the data folder it starts over.
     pub(crate) fn over(container: bool, before: impl FnOnce(&Path)) -> Self {
+        Self::as_identity(before, |identity| container.then_some(identity))
+    }
+
+    /// [`Self::over`] with the identity its agents get made from the current user's.
+    pub(crate) fn as_identity(
+        before: impl FnOnce(&Path),
+        identity: impl FnOnce(SpawnIdentity) -> Option<SpawnIdentity>,
+    ) -> Self {
         let icons = crate::icons::TEST_SWITCH.lock();
         let device = crate::device::GlobalsGuard::new();
         let kind = HostGuard::host();
+        let policy = crate::code_files::test_policy_guard(Default::default());
         let dir = crate::spawn_identity::tests_support::host_test_tempdir();
         let (data, vault) = (dir.path().join("writer"), dir.path().join("vault"));
         std::fs::create_dir_all(&data).unwrap();
@@ -61,18 +72,22 @@ impl Served {
             std::fs::write(vault.join(rel), text).unwrap();
         }
         let root = vault.canonicalize().unwrap();
-        let identity = crate::spawn_identity::tests_support::identity_for_current_user(&data);
-        crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
+        let own = crate::spawn_identity::tests_support::identity_for_current_user(&data);
+        crate::spawn_identity::tests_support::host_identity_dirs(&own).unwrap();
+        let identity = identity(own);
         crate::control::identity::load_or_create(&data).unwrap();
         before(&data);
         let mut settings = Settings::new_with_schema(data.clone(), HostKind::Host).unwrap();
         let boot = crate::features::boot(&data, &mut settings);
+        let secrets = crate::plugin_secrets::PluginSecrets::new(Box::new(
+            crate::serve::secrets::FileBackend::new(data.join(crate::serve::secrets::SECRETS_FILE)),
+        ));
         let host = ServeHost::with_spawn_identity_for_tests(
             data.clone(),
             root.clone(),
             settings,
-            None,
-            container.then_some(identity),
+            Some(secrets),
+            identity,
         )
         .unwrap();
         host.start_features(boot).unwrap();
@@ -90,12 +105,13 @@ impl Served {
             _icons: icons,
             _device: device,
             _kind: kind,
+            _policy: policy,
         }
     }
 
     /// One message to Writer's tools as the agent's own process sends it: the environment and the
     /// link `agent::stdio_transport` makes for a chat.
-    fn message(&self, method: &str, params: Value) -> Value {
+    pub(crate) fn message(&self, method: &str, params: Value) -> Value {
         let link = self.host.app_link_port().unwrap().link(InAppCall {
             chat: CHAT.into(),
             tool_call: None,
@@ -107,7 +123,7 @@ impl Served {
         crate::cli::mcp::handle_in_band(&message, &self.root, &env, &vault).unwrap()
     }
 
-    fn call(&self, tool: &str, args: Value) -> Result<String, String> {
+    pub(crate) fn call(&self, tool: &str, args: Value) -> Result<String, String> {
         let reply = self.message("tools/call", json!({"name":tool,"arguments":args}));
         // a tool that is not served is refused by the protocol, with the reason
         if let Some(why) = reply["error"]["message"].as_str() {
@@ -123,12 +139,12 @@ impl Served {
         }
     }
 
-    fn ok(&self, tool: &str, args: Value) -> String {
+    pub(crate) fn ok(&self, tool: &str, args: Value) -> String {
         self.call(tool, args)
             .unwrap_or_else(|e| panic!("{tool}: {e}"))
     }
 
-    fn tools(&self) -> Vec<String> {
+    pub(crate) fn tools(&self) -> Vec<String> {
         self.message("tools/list", json!({}))["result"]["tools"]
             .as_array()
             .unwrap()
@@ -146,7 +162,7 @@ impl Served {
     }
 
     /// The copy of the settings that environment names.
-    fn published(&self) -> PathBuf {
+    pub(crate) fn published(&self) -> PathBuf {
         let env = self.child_env();
         let named = env
             .iter()
@@ -155,14 +171,14 @@ impl Served {
     }
 
     /// `writer <line>` in the agent's shell: a process with that environment and nothing else.
-    fn shell(&self, line: &[&str]) -> Outcome {
+    pub(crate) fn shell(&self, line: &[&str]) -> Outcome {
         let (env, _settings) = Env::for_child(&self.child_env());
         assert_ne!(env.data_dir().unwrap(), self.data, "the host's is private");
         let argv: Vec<String> = line.iter().map(|s| s.to_string()).collect();
         crate::cli::execute(&argv, &self.root, &env)
     }
 
-    fn info(&self) -> Value {
+    pub(crate) fn info(&self) -> Value {
         let host = Arc::new(ControlHost::new(
             Arc::new(self.host.clone()),
             self.data.clone(),
@@ -206,7 +222,7 @@ impl Served {
         std::fs::read_to_string(self.root.join(rel)).unwrap()
     }
 
-    fn skills(&self) -> Vec<String> {
+    pub(crate) fn skills(&self) -> Vec<String> {
         let home = FeatureHost::skills_bundle_home(&self.host).unwrap();
         Bundle::open(&home).map_or_else(Vec::new, |b| b.skills().to_vec())
     }
@@ -223,14 +239,16 @@ impl Drop for Served {
 }
 
 pub(crate) fn wait_for(what: &str, cond: impl Fn() -> bool) {
-    let end = Instant::now() + Duration::from_secs(20);
+    // long enough for a real sandboxed script on a loaded machine
+    let end = Instant::now() + Duration::from_secs(60);
     while !cond() {
         assert!(Instant::now() < end, "timed out: {what}");
         std::thread::sleep(Duration::from_millis(20));
     }
 }
 
-/// One read of each feature that has commands: its tool, the arguments, and the same call in the
+/// One read of each feature that has commands both routes serve (the ones of `agent` and its
+/// children are for a chat or a project: `agent_host_tests`): its tool, the arguments, and the same call in the
 /// shell. The files they name are made by [`made`].
 fn reads() -> Vec<(&'static str, &'static str, Value, Vec<&'static str>)> {
     let line = |s: &'static str| s.split(' ').collect::<Vec<_>>();
@@ -309,7 +327,6 @@ fn a_host_reports_starts_and_lists_every_feature_of_its_plan() {
         assert!(SHIPPED_HOST_PLAN.contains(&id));
         assert!(tools.iter().any(|t| t == tool), "{tool} is in {tools:?}");
     }
-    assert!(!tools.iter().any(|t| t == "git_log"));
 }
 
 #[test]
@@ -348,7 +365,8 @@ fn an_agent_of_the_host_reads_and_writes_what_each_feature_understands() {
     assert!(s.read("Tasks.md").contains("- [x] Call the printer"));
 }
 
-/// The shell route, and the control case: a feature the host does not run is still refused there.
+/// The shell route, and the control case: a feature the host does not run is still refused there
+/// (whichever those are: `cli::mcp` pins the same for every route).
 #[test]
 fn each_command_runs_in_the_agents_shell_and_one_of_another_feature_does_not() {
     let s = Served::new();
@@ -358,13 +376,22 @@ fn each_command_runs_in_the_agents_shell_and_one_of_another_feature_does_not() {
         assert_eq!(out.code, EXIT_OK, "{tool}: {}", out.stderr);
         assert!(!out.stdout.trim().is_empty(), "{tool}");
     }
-    let refused = "git:log: the git feature does not run on a Writer server";
-    let out = s.shell(&["git:log"]);
-    assert_eq!(
-        (out.code, out.stderr.as_str()),
-        (EXIT_FAIL, format!("writer: {refused}\n").as_str())
-    );
-    assert_eq!(s.call("git_log", json!({})), Err(refused.into()));
+    let not_here = crate::features::registry()
+        .iter()
+        .filter(|f| !f.manifest().unwrap().host)
+        .flat_map(|f| f.cli_commands());
+    for spec in not_here {
+        let (name, id) = (spec.name, spec.feature.unwrap());
+        let refused = format!("{name}: the {id} feature does not run on a Writer server");
+        let out = s.shell(&[name]);
+        assert_eq!(
+            (out.code, out.stderr),
+            (EXIT_FAIL, format!("writer: {refused}\n"))
+        );
+        let tool = crate::cli::mcp::tool_name(spec);
+        assert!(!s.tools().contains(&tool), "{tool}");
+        assert_eq!(s.call(&tool, json!({})), Err(refused));
+    }
 }
 
 #[test]
@@ -794,4 +821,24 @@ fn no_command_of_the_plan_reads_through_a_link_out_of_the_vault() {
         std::fs::read_to_string(&theirs).unwrap(),
         format!("- [ ] {secret}\n")
     );
+}
+
+/// What a host of a test does with the code-files policy is that test's own: the tests that run
+/// beside it read the policy of the process, and another host's settings do not reach this one.
+#[test]
+fn a_hosts_code_files_policy_stays_in_its_test() {
+    let code = || crate::code_files::with_policy(|p| p.code);
+    let s = Served::new();
+    s.switch("code-files", false);
+    assert!(!code());
+    let beside = std::thread::spawn(move || {
+        let before = code();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = Settings::new(dir.path().to_path_buf()).unwrap();
+        crate::features::apply_settings(&settings);
+        (before, code())
+    });
+    assert_eq!(beside.join().unwrap(), (true, true));
+    s.set("files.show-images", ConfigValue::Bool(false));
+    assert!(crate::code_files::with_policy(|p| !p.code && !p.show_images));
 }

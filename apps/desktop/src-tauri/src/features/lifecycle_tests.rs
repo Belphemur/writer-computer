@@ -222,7 +222,7 @@ fn a_feature_started_after_launch_gets_open_workspace_hooks_and_a_stopped_one_no
         fn on_workspace_close(&self, _host: &dyn Host, label: &str) {
             LOG.lock().push(format!("close({label})"));
         }
-        fn stop(&self, _host: &dyn Host) {
+        fn stop(&self, _host: &dyn Host, _: &FeatureScope) {
             LOG.lock().push("stop".into());
         }
     }
@@ -656,7 +656,7 @@ fn a_host_neutral_feature_starts_stops_and_hooks_on_a_test_host() {
         fn on_workspace_open(&self, _host: &dyn Host, label: &str, _root: &Path) {
             OPENED.lock().push(label.to_string());
         }
-        fn stop(&self, host: &dyn Host) {
+        fn stop(&self, host: &dyn Host, _: &FeatureScope) {
             host.emit("ping:stopped", serde_json::json!({}));
         }
     }
@@ -1043,7 +1043,6 @@ fn the_host_plan_never_starts_a_feature_that_cannot_be_live_there() {
     let _policy = crate::code_files::test_policy_guard(crate::code_files::Policy::default());
     let dir = tempfile::tempdir().unwrap();
     let settings = settings_with(dir.path(), &[]);
-    // `python` stays out of the shipped plan under its non-host `agent` parent
     let shipped = Arc::new(Features::new(
         Boot::none(),
         registry().to_vec(),
@@ -1060,7 +1059,6 @@ fn the_host_plan_never_starts_a_feature_that_cannot_be_live_there() {
     for id in SHIPPED_HOST_PLAN {
         assert!(is_live_host(&host, id), "{id}");
     }
-    assert!(!lifecycle::is_started(&shipped, "python"));
 
     // a fixture host child of a non-host parent is skipped; a plain host feature starts and is
     // live; every started feature is live and every planned one is live or failed

@@ -529,6 +529,8 @@ fn run_host(options: &ServeOptions) -> ExitCode {
         };
     // before a vault opens; a start that was refused above changes nothing in this process
     crate::agent::vault_identity::use_data_dir(&options.data_dir);
+    // the temp folders of chats that an earlier start did not get to close
+    crate::pysandbox::chat_tmp::sweep_in_background(&options.data_dir);
     let features = match host.start_features(boot) {
         Ok(features) => features,
         Err(why) => return refuse(options, Some(&host), &why),

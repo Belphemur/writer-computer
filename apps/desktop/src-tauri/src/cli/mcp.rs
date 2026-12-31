@@ -1088,15 +1088,12 @@ mod tests {
             "one gate, both routes"
         );
         // the tools the desktop lists and the host must not, by name
-        let gone: Vec<String> = registry()
+        let not_here: Vec<_> = registry()
             .iter()
             .flat_map(|x: &&'static dyn Feature| x.cli_commands())
             .filter(|c| c.feature.is_some_and(|id| !runs(id)))
-            .map(tool_name)
             .collect();
-        for name in ["git_log", "run_python", "temp_read"] {
-            assert!(gone.iter().any(|g| g == name), "{name} is in {gone:?}");
-        }
+        let gone: Vec<String> = not_here.iter().map(|c| tool_name(c)).collect();
         assert!(!host.iter().any(|n| gone.contains(n)), "{host:?}");
         // nor the ones that need a window, of the features it does run
         let kept: Vec<_> = desktop
@@ -1127,6 +1124,9 @@ mod tests {
             "lint",
             "check",
             "icon_set",
+            "temp_read",
+            "skill_list",
+            "run_python",
         ] {
             assert!(host.iter().any(|n| n == name), "{name} is in {host:?}");
         }
@@ -1134,30 +1134,32 @@ mod tests {
             assert_eq!(
                 feature_off(spec, &shell(HostKind::Host)).is_some(),
                 spec.feature.is_some_and(|id| !runs(id))
-                    || WINDOW_TOOLS.contains(&tool_name(spec).as_str()),
+                    || WINDOW_TOOLS.contains(&tool_name(spec).as_str())
+                    // a tool this machine cannot serve at all (no sandbox) is not there either
+                    || feature_off(spec, &shell(HostKind::Desktop)).is_some(),
                 "{}",
                 spec.name
             );
         }
-        let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
-            "params":{"name":"git_log","arguments":{}}});
-        let reply =
-            handle_in_band(&call, f.vault.path(), &in_band(HostKind::Host), &vault).unwrap();
-        assert_eq!(
-            reply["error"],
-            json!({"code":INVALID_PARAMS,"message":"git:log: the git feature does not run on a Writer server"})
-        );
-        let out = crate::cli::execute(
-            &[format!("vault={vault}"), "git:log".into()],
-            f.vault.path(),
-            &shell(HostKind::Host),
-        );
-        assert_eq!(out.code, crate::cli::EXIT_FAIL);
-        assert!(
-            out.stderr.contains("does not run on a Writer server"),
-            "{}",
-            out.stderr
-        );
+        for spec in not_here {
+            let why = format!(
+                "{}: the {} feature does not run on a Writer server",
+                spec.name,
+                spec.feature.unwrap()
+            );
+            let call = json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
+                "params":{"name":tool_name(spec),"arguments":{}}});
+            let reply =
+                handle_in_band(&call, f.vault.path(), &in_band(HostKind::Host), &vault).unwrap();
+            assert_eq!(reply["error"], json!({"code":INVALID_PARAMS,"message":why}));
+            let out = crate::cli::execute(
+                &[format!("vault={vault}"), spec.name.into()],
+                f.vault.path(),
+                &shell(HostKind::Host),
+            );
+            assert_eq!(out.code, crate::cli::EXIT_FAIL);
+            assert!(out.stderr.contains(&why), "{}", out.stderr);
+        }
         // the process itself knows what it is: an environment built from nothing follows it
         let _host = crate::features::HostGuard::host();
         assert_eq!(Env::system().host, HostKind::Host);

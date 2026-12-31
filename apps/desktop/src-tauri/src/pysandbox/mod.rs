@@ -37,6 +37,7 @@ mod envs;
 pub mod grants;
 mod landlock_sandbox;
 mod layer;
+pub mod on_host;
 mod policy;
 mod run;
 pub mod secrets;

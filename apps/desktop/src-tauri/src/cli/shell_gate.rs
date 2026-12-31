@@ -48,7 +48,9 @@ fn gate(ctx: &Ctx, args: &Args) -> Result<ShellGate, CliError> {
     // read the way `writer mcp` reads them
     let guidance = data_dir
         .as_deref()
-        .map(|dir| crate::features::agent_guidance(dir, &super::mcp::mcp_finder(ctx.env)))
+        .map(|dir| {
+            crate::features::agent_guidance(dir, &super::mcp::mcp_finder(ctx.env), ctx.env.host)
+        })
         .unwrap_or_default()
         .for_agent(ctx.env.cut_off());
     let source: Arc<dyn GateSource> = match crate::settings_snapshot::host() {
@@ -58,7 +60,9 @@ fn gate(ctx: &Ctx, args: &Args) -> Result<ShellGate, CliError> {
             protect_data_dir: false,
         }),
         Some(host) => {
-            let HostFacts { data_dir, own_user } = host.map_err(CliError::Fail)?;
+            let HostFacts {
+                data_dir, own_user, ..
+            } = host.map_err(CliError::Fail)?;
             let identity = own_user.then(|| SpawnIdentity::for_host_data_dir(&data_dir));
             Arc::new(OriginGateSource {
                 inner: Arc::new(DiskGateSource::of_the_host(identity, data_dir)),

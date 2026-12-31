@@ -1,7 +1,6 @@
 //! The `gateway.*` settings as the core reads them (SPECs/server-mode-spec.md §7).
 //! No I/O: the feature glue reads each key through the one host/settings layer and builds this.
 
-use crate::agent::events::AgentPermissionMode;
 use crate::config::ConfigValue;
 use serde::{Deserialize, Serialize};
 
@@ -21,7 +20,7 @@ pub mod keys {
     pub const ENABLED: &str = "features.gateway.enabled";
     /// The host's agent setting the gateway lets the user change (outside the gateway fragment:
     /// its options and default are the agent feature's schema).
-    pub const PERMISSION_MODE: &str = "agent.permission-mode";
+    pub use crate::agent::host_settings::PERMISSION_MODE;
 
     /// Every `gateway.*` key the schema fragment declares.
     #[cfg(test)]
@@ -90,19 +89,6 @@ pub fn approval_timeout_spec() -> ApprovalTimeoutSpec {
 /// Seconds an unanswered approval or question waits before it is denied (the schema default).
 pub fn default_approval_timeout_secs() -> u64 {
     approval_timeout_spec().default_secs
-}
-
-/// The host's `agent.permission-mode` as a session starts with it: the stored value, else (absent
-/// or not a known mode) the agent schema's default. The one reader of the setting on a host.
-pub fn permission_mode(get: impl Fn(&str) -> Option<ConfigValue>) -> AgentPermissionMode {
-    let parse = |v: ConfigValue| {
-        let name = v.as_str()?.trim().to_string();
-        serde_json::from_value(serde_json::Value::String(name)).ok()
-    };
-    get(keys::PERMISSION_MODE)
-        .and_then(parse)
-        .or_else(|| crate::config::schema_default(keys::PERMISSION_MODE).and_then(parse))
-        .unwrap_or(AgentPermissionMode::Manual)
 }
 
 /// The `agent.permission-mode` option `name` means, whatever its case (a phone keyboard
@@ -314,6 +300,8 @@ impl GatewayConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::events::AgentPermissionMode;
+    use crate::agent::host_settings::permission_mode;
     use std::collections::HashMap;
 
     fn lookup(pairs: &[(&str, ConfigValue)]) -> impl Fn(&str) -> Option<ConfigValue> {

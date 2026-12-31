@@ -741,9 +741,11 @@ mod tests {
         let forms = shell_forms(&Env::system());
         // what the features say, as the app collects it (Skills always; Python when it can run)
         let data = tempfile::tempdir().unwrap();
-        let guidance = crate::features::agent_guidance(data.path(), &|_| {
-            Some(std::path::PathBuf::from("/usr/bin/x"))
-        });
+        let guidance = crate::features::agent_guidance(
+            data.path(),
+            &|_| Some(std::path::PathBuf::from("/usr/bin/x")),
+            crate::features::HostKind::Desktop,
+        );
         assert!(
             guidance
                 .text_for(Route::Mcp)
