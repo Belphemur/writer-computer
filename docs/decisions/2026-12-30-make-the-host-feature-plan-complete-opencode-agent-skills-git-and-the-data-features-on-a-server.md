@@ -387,6 +387,7 @@ Only a real server proves (the maintainer's checks):
 
 ## More Information
 
+- **2026-12-31.** What rests on two users no longer holds: Python refused on the image and OpenCode without chat-bound tools ([all of Writer's tools](2026-12-31-give-every-agent-on-a-server-all-of-writers-tools-over-the-desktops-own-route.md)), cards refused ([cards in the room and on the desktop](2026-12-31-show-a-server-chats-cards-in-its-matrix-room-and-on-the-desktop-that-follows-it.md)), and the private repository as something the agent cannot change ([one user under s6-overlay](2026-12-31-run-the-server-image-under-s6-overlay-with-one-user.md), section 5). The repository stays outside the vault.
 - Evidence with file and line: [`.agents/skills/writer-server-mode-campaign/references/host-capability-parity.md`](../../.agents/skills/writer-server-mode-campaign/references/host-capability-parity.md).
 - Issue #124. Onboarding is issue #125 and not in this phase.
 - Nothing here was built or run: it was written from the code.

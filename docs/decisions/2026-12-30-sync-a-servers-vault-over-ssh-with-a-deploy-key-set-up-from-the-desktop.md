@@ -655,6 +655,13 @@ Only a real forge shows (the maintainer's checks):
 
 ## More Information
 
+- **2026-12-31, what one user and `pass` change.** The maintainer: "Git should be able to use ssh deployment key like we decided, record that properly." The decision stands and is lane 4 of [phase 15](../../.agents/skills/writer-server-mode-campaign/references/phase-15-server-parity.md); phase 14 is folded into it. With [one user under s6-overlay](2026-12-31-run-the-server-image-under-s6-overlay-with-one-user.md) and [secrets in `pass`](2026-12-31-keep-a-servers-secrets-in-pass-behind-the-secret-service.md):
+  - "Readable by the host only" becomes **never a readable file**. The private half is in the server's secret store, not in `…/ssh/key`. `key.pub`, `known_hosts` and `scan.json` stay files. The new key that waits for its check is a second entry in the store.
+  - "No `ssh-agent` runs" is reversed. `writer serve` starts one for one `git` call, with its socket in a 0700 folder, gives it the key on standard input (`ssh-add -`), names it to that call only (`IdentityAgent`, with `IdentitiesOnly` and the public half), and ends it with the call. Probed: with the file gone, the key cannot be read from `/proc`, but **any process of the same user that finds the socket can sign with the key** while the agent lives. It cannot take the key away. The gate refuses `ssh-add` and `ssh-agent` to the agent.
+  - **The row "The agent (uid 1000) reads the key"** of the security analysis no longer holds as written: the store answers every process of the user ([secrets in `pass`](2026-12-31-keep-a-servers-secrets-in-pass-behind-the-secret-service.md), section 5), so the shell gate's refusals are what is left.
+  - A mounted key stays behind a root-only folder and is no longer copied to a file of the user's. The root script of the `writer` service opens it on a descriptor; `writer serve` reads it into memory. The user still sees neither the file nor the memory.
+  - One secret is at most 2,048 bytes. A made Ed25519 key fits; a mounted RSA-4096 key is in memory only and does not need to.
+  - `ssh-keygen` writes a file: the key is made in a 0700 folder on a tmpfs, stored, and the file removed.
 - Code that said otherwise, for the reader of the phase ADR: `HOST_NEEDS_HTTPS`, `ONLY_SHOWN`, `Decided::Clone` as `Kind::ReadOnly`, and "Not on a host: … `ssh`" in spec §5.5 are all changed by this decision.
 - Revisit when: GitHub's or Forgejo's API for deploy keys changes; gix has an SSH transport that needs no program; the first request for more than one vault per server.
 - Forge pages were read on 2026-12-30.

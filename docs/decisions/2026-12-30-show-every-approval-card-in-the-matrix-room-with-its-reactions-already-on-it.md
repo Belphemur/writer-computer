@@ -382,6 +382,7 @@ Only a real phone and homeserver can prove (before a release):
 
 ## More Information
 
+- **2026-12-31, amended by [cards in the room and on the desktop](2026-12-31-show-a-server-chats-cards-in-its-matrix-room-and-on-the-desktop-that-follows-it.md).** "Always" is ♾️ and not 🔁, no card ends by time (decision 7's deadline), and a desktop that follows the chat can answer (the third non-goal). Python and skill runs work on the image, so "What is still refused without a card" keeps only its first two points, the first outside auto mode.
 - Not verified: that a homeserver refuses a duplicate reaction, and how clients show a bot's reactions.
 - Read in the source and not run: the behaviour of `matrix-sdk` with reactions and redactions, and the path of a saved shell rule on both backends. The limits of Synapse are from its [configuration manual](https://element-hq.github.io/synapse/latest/usage/configuration/config_documentation.html), read on 2026-12-30.
 - For the maintainer to look at, to be added to the review list in `TODOS.md` when this lands: decision 6 (a lasting approval by one reaction), decision 8 (a value is never typed in the room), and the table of security conflicts.
