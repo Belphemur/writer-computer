@@ -63,6 +63,7 @@ pub mod relocate;
 mod secret_confirm;
 mod secret_consumers;
 mod secret_entry;
+mod secret_export;
 pub mod serve;
 mod settings_snapshot;
 pub mod skills_edit;
@@ -901,6 +902,8 @@ pub fn run() {
             commands::plugins::secrets_approvals,
             commands::plugins::secrets_revoke_approval,
             commands::plugins::secrets_entry_open,
+            commands::plugins::secrets_export_open,
+            commands::plugins::secrets_import_open,
             commands::plugins::secrets_widen_agent,
             commands::plugins::secrets_delete,
             commands::plugins::plugin_store_list,
