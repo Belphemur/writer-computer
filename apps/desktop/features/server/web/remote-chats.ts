@@ -8,6 +8,9 @@ import type {
   AgentRemoteChat,
   AgentRemoteChatContribution,
   RemoteActionReply,
+  RemoteCardAnswer,
+  RemoteCardReply,
+  RemoteCardView,
   RemoteEventEnvelope,
   RemoteFollowCursor,
   RemoteFollowEvent,
@@ -35,6 +38,7 @@ const snapshotOf = (raw: ipc.FollowSnapshot): RemoteFollowSnapshot => ({
     event: e.event as unknown as RemoteFollowEvent,
   })),
   resync: raw.resync,
+  openCards: (raw.openCards as unknown as RemoteFollowEvent[] | null | undefined) ?? null,
 });
 
 const targetFor = (
@@ -113,6 +117,14 @@ const targetFor = (
   async action(chatId: string, action: string, title?: string): Promise<RemoteActionReply> {
     const reply = await ipc.chatAction(host.id, chatId, action, title ?? null);
     return { summary: reply.summary ?? undefined };
+  },
+  async viewCard(chatId: string, cardId: string): Promise<RemoteCardView | null> {
+    return (await ipc.chatCardView(host.id, chatId, cardId)).view ?? null;
+  },
+  answerCard: (chatId: string, cardId: string, reply: RemoteCardReply): Promise<RemoteCardAnswer> =>
+    ipc.chatCardAnswer(host.id, chatId, cardId, reply),
+  async enterSecret(name: string): Promise<void> {
+    await ipc.secretEnter(host.id, name);
   },
   async takeOver(chatId: string, requestId: string): Promise<RemoteTakeoverResult> {
     const reply = await ipc.ownershipTake(host.id, chatId, requestId);

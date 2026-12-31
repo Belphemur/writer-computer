@@ -10,9 +10,13 @@
 //! - sessions die with their window, vault, trust and the app (`kill_window`, `kill_root`,
 //!   `kill_all`) and after 30 idle minutes (resumed on the next message).
 
-use super::api::BACKENDS;
+use super::api::{CardLook, BACKENDS};
 use super::backend::{self, is_uuid, Backend};
 use super::card_note::CardNote;
+use super::cards::{
+    self, CardClaim, CardCx, CardEnd, CardKind, CardPlace, CardReply, CardView, ClosedCard,
+    OpenCard, OpenCards,
+};
 use super::changes::ChangeStore;
 use super::cli_launcher::Launcher;
 use super::config_sync::{self, CliMcpProbe, McpProbe, Msg, Worker};
@@ -115,7 +119,21 @@ struct LogInner {
     published: u64,
     outbox: VecDeque<AgentEventEnvelope>,
     ring: VecDeque<AgentEventEnvelope>,
+    /// The cards that are open as far as the events above say: one lock, so the two always agree.
+    cards: OpenCards,
     closed: bool,
+}
+
+impl LogInner {
+    fn enqueue(&mut self, chat_id: &str, event: AgentEvent) {
+        let seq = self.next_seq;
+        self.next_seq += 1;
+        self.outbox.push_back(AgentEventEnvelope {
+            chat_id: chat_id.to_string(),
+            seq,
+            event,
+        });
+    }
 }
 
 impl FollowTail {
@@ -129,6 +147,19 @@ impl FollowTail {
             stream: None,
         }
     }
+}
+
+/// A secret an open card needs and the host does not have.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct WantedSecret {
+    pub name: String,
+    pub label: String,
+    pub chat_id: String,
+    pub card_id: String,
+    /// The chat's project folder: what the secret is granted for.
+    pub project: String,
+    /// The card asks for the secret itself, so storing it answers it.
+    pub asks: bool,
 }
 
 /// What a follower gets at once: see [`AgentSessions::follow_snapshot`].
@@ -166,6 +197,7 @@ impl EventLog {
                 published: 0,
                 outbox: VecDeque::new(),
                 ring: VecDeque::new(),
+                cards: OpenCards::default(),
                 closed: false,
             }),
             wake: Condvar::new(),
@@ -184,6 +216,10 @@ impl EventLog {
         if g.closed {
             return;
         }
+        let Some(event) = g.cards.observe(event) else {
+            // it closes a card whose answer is being given: it follows that answer
+            return;
+        };
         if let (
             AgentEvent::TextDelta {
                 message_id,
@@ -206,14 +242,45 @@ impl EventLog {
                 return;
             }
         }
-        let seq = g.next_seq;
-        g.next_seq += 1;
-        g.outbox.push_back(AgentEventEnvelope {
-            chat_id: self.chat_id.clone(),
-            seq,
-            event,
-        });
+        g.enqueue(&self.chat_id, event);
         self.wake.notify_one();
+    }
+
+    /// Takes an open card for an answer from `place` ([`super::cards::CardClaim`]).
+    pub(crate) fn claim_card(&self, id: &str, place: CardPlace) -> Result<AgentEvent, String> {
+        self.inner.lock().cards.claim(id, place)
+    }
+
+    /// The end of a claim: how the card ended, or `None` when no answer was given.
+    pub(crate) fn settle_card(&self, id: &str, end: Option<CardEnd>) {
+        let mut g = self.inner.lock();
+        let events = g.cards.settle(id, end);
+        if g.closed {
+            return;
+        }
+        for event in events {
+            g.enqueue(&self.chat_id, event);
+        }
+        self.wake.notify_one();
+    }
+
+    /// The events that opened the cards that are open now, and one of them by its card's id.
+    pub(crate) fn open_cards(&self) -> Vec<AgentEvent> {
+        self.inner.lock().cards.events()
+    }
+
+    /// [`OpenCards::stop`].
+    pub(super) fn stop_cards(&self) -> Vec<String> {
+        self.inner.lock().cards.stop()
+    }
+
+    /// [`OpenCards::forget`].
+    fn forget_card(&self, id: &str) {
+        self.inner.lock().cards.forget(id);
+    }
+
+    pub(crate) fn open_card(&self, id: &str) -> Option<AgentEvent> {
+        self.inner.lock().cards.event(id)
     }
 
     /// No more events after this; the pump delivers what is queued and ends.
@@ -1592,6 +1659,246 @@ impl AgentSessions {
     /// limited to.
     pub fn project_of(&self, label: &str, chat_id: &str) -> Result<PathBuf, Rejected> {
         Ok(self.get(label, chat_id)?.project_dir().to_path_buf())
+    }
+
+    /// The answer to an open card from a place that is not this app's pane (`cards.rs`): the one
+    /// path of a Matrix room and of a desktop that follows a server's chat. The card is taken before
+    /// anything is done, so a second answer hears [`cards::ALREADY_ANSWERED`]. Blocking.
+    pub fn answer_card(
+        &self,
+        label: &str,
+        chat_id: &str,
+        card_id: &str,
+        reply: &CardReply,
+        place: CardPlace,
+    ) -> Result<CardEnd, Rejected> {
+        let session = self.get(label, chat_id)?;
+        let claim = CardClaim::take(Arc::clone(&session.log), card_id, place).map_err(Rejected)?;
+        let cx = CardCx {
+            sessions: self,
+            label,
+            session: &session,
+        };
+        match cards::give(&cx, &claim, reply) {
+            Ok(end) => {
+                claim.answered(end.clone());
+                Ok(end)
+            }
+            Err(why) => {
+                drop(claim);
+                // what the kind's own function says of a card that ended meanwhile is for a log
+                Err(Rejected(if self.card(&session, card_id).is_none() {
+                    cards::ALREADY_ANSWERED.into()
+                } else {
+                    why
+                }))
+            }
+        }
+    }
+
+    /// The card `id` of a chat as it is shown now; `None` when it no longer waits for the user.
+    fn card(&self, session: &Session, id: &str) -> Option<OpenCard> {
+        let event = session.log.open_card(id)?;
+        self.shown(session, &event)
+    }
+
+    fn shown(&self, session: &Session, event: &AgentEvent) -> Option<OpenCard> {
+        let (kind, _) = cards::opening(event)?;
+        let card = (kind.open)(
+            &CardCx {
+                sessions: self,
+                label: &session.label,
+                session,
+            },
+            event,
+        )?;
+        Some(OpenCard {
+            view: card.view.marked(),
+            ..card
+        })
+    }
+
+    /// What an open card shows. Blocking.
+    pub fn card_view(&self, label: &str, chat_id: &str, card_id: &str) -> Option<CardView> {
+        let session = self.get(label, chat_id).ok()?;
+        self.card(&session, card_id).map(|c| c.view)
+    }
+
+    /// The cards of a chat that wait for the user now, each with the event that opened it: what a
+    /// follower that joins late is told. Blocking.
+    pub fn open_cards(&self, label: &str, chat_id: &str) -> Vec<(AgentEvent, OpenCard)> {
+        let Ok(session) = self.get(label, chat_id) else {
+            return Vec::new();
+        };
+        session
+            .log
+            .open_cards()
+            .into_iter()
+            .filter_map(|event| {
+                let (_, id) = cards::opening(&event)?;
+                let card = self.card(&session, id)?;
+                Some((event, card))
+            })
+            .collect()
+    }
+
+    /// The card `event` of a chat opened, for who hears the chat's events.
+    pub fn card_opened(&self, chat_id: &str, event: &AgentEvent) -> Option<OpenCard> {
+        cards::opening(event)?;
+        self.shown(&*self.by_chat(chat_id)?, event)
+    }
+
+    /// The card `event` of a chat closed. A feature's card says nothing itself when its call stops
+    /// waiting: it is looked at again, and stays when it still waits for the user.
+    pub fn card_closed(&self, chat_id: &str, event: &AgentEvent) -> Option<ClosedCard> {
+        if let AgentEvent::CardAnswered {
+            card_id,
+            end,
+            place,
+        } = event
+        {
+            return Some(ClosedCard {
+                id: card_id.clone(),
+                end: end.clone(),
+                place: Some(place.clone()),
+            });
+        }
+        let ended = |id: &str, end| {
+            Some(ClosedCard {
+                id: id.to_string(),
+                end,
+                place: None,
+            })
+        };
+        if let Some((id, end)) = cards::closing(event) {
+            return ended(id, end);
+        }
+        let AgentEvent::CardWaiting {
+            card_id,
+            waiting: false,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        let Some(session) = self.by_chat(chat_id) else {
+            return ended(card_id, CardEnd::Gone);
+        };
+        let opened = session.log.open_card(card_id)?;
+        let look = cards::look(&session, &opened)?;
+        let CardLook::Ended(end) = look else {
+            return None;
+        };
+        session.log.forget_card(card_id);
+        ended(card_id, end)
+    }
+
+    /// The cards that wait for the user now, by chat and id, without those of `skip`. Only a
+    /// feature's card is asked about: its row outlives it. Blocking.
+    pub fn waiting_cards(
+        &self,
+        skip: &std::collections::BTreeSet<(String, String)>,
+    ) -> Vec<(String, String)> {
+        let mut out = Vec::new();
+        for session in self.shared.all() {
+            for event in session.log.open_cards() {
+                let Some((_, id)) = cards::opening(&event) else {
+                    continue;
+                };
+                let key = (session.chat_id.clone(), id.to_string());
+                if skip.contains(&key) {
+                    continue;
+                }
+                if !matches!(cards::look(&session, &event), Some(CardLook::Ended(_))) {
+                    out.push(key);
+                }
+            }
+        }
+        out
+    }
+
+    /// The chats with cards that wait for the user now, each with its cards. Blocking.
+    pub fn waiting_chats(&self) -> Vec<(Arc<Session>, Vec<OpenCard>)> {
+        self.shared
+            .all()
+            .into_iter()
+            .filter_map(|s| {
+                let cards: Vec<OpenCard> = self
+                    .open_cards(&s.label, &s.chat_id)
+                    .into_iter()
+                    .map(|(_, card)| card)
+                    .collect();
+                (!cards.is_empty()).then_some((s, cards))
+            })
+            .collect()
+    }
+
+    /// The secrets that open cards of the host's chats need and do not have (names only), each with
+    /// its chat, its card and the project it is for: what a paired desktop is asked to enter.
+    /// Blocking.
+    pub fn wanted_secrets(&self) -> Vec<WantedSecret> {
+        let mut wanted: Vec<WantedSecret> = self
+            .waiting_chats()
+            .into_iter()
+            .flat_map(|(s, cards)| {
+                let s = &s;
+                cards
+                    .into_iter()
+                    .flat_map(|card| {
+                        let (id, asks) = (card.id, card.kind == CardKind::Secret);
+                        card.view.wants.into_iter().map(move |name| WantedSecret {
+                            name,
+                            label: s.label.clone(),
+                            chat_id: s.chat_id.clone(),
+                            card_id: id.clone(),
+                            project: s.project_dir().to_string_lossy().into_owned(),
+                            asks,
+                        })
+                    })
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        wanted.sort();
+        wanted.dedup();
+        wanted
+    }
+
+    /// The value of `name` is stored for every card that wants it: the requests for it hear so. A
+    /// card that only names it is not answered by that. `false` when no card wants it any more.
+    pub fn secret_entered(&self, name: &str) -> bool {
+        let wanted: Vec<WantedSecret> = self
+            .wanted_secrets()
+            .into_iter()
+            .filter(|w| w.name == name)
+            .collect();
+        for w in wanted.iter().filter(|w| w.asks) {
+            let _ = self.finish_secret_row(
+                &w.label,
+                &w.chat_id,
+                &w.card_id,
+                name,
+                SecretOutcome::Saved,
+            );
+        }
+        !wanted.is_empty()
+    }
+
+    /// "Grant" on a row of an open request whose secret is stored: the agent may use it in this
+    /// chat's project (confirmed by who installed the approvals), and the row is done.
+    pub fn grant_secret_row(
+        &self,
+        label: &str,
+        chat_id: &str,
+        request_id: &str,
+        name: &str,
+    ) -> Result<(), Rejected> {
+        let name = self.grantable_secret_row(label, chat_id, request_id, name)?;
+        let project = self.project_of(label, chat_id)?;
+        self.ports()
+            .approvals()
+            .grant_secret(&project, &name)
+            .map_err(Rejected)?;
+        self.finish_secret_row(label, chat_id, request_id, &name, SecretOutcome::Granted)
     }
 
     /// "Not now" on an open request: every row still open is declined.

@@ -4632,6 +4632,7 @@ pub(super) struct ControlStub {
     unanswered: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
     /// When set, `host.info` answers `unavailable` with this message.
     pub(super) info_error: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
+    replies: std::sync::Arc<std::sync::Mutex<StubReplies>>,
     subscribes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     pub(super) calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     call_args: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
@@ -4639,6 +4640,12 @@ pub(super) struct ControlStub {
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
+
+/// What a command answers instead of the stub's own reply; `None`: the connection is closed.
+type StubReplies = std::collections::HashMap<
+    &'static str,
+    Option<Result<serde_json::Value, crate::control::protocol::ControlError>>,
+>;
 
 impl ControlStub {
     pub(super) fn start(
@@ -4676,6 +4683,8 @@ impl ControlStub {
         let unanswered_thread = std::sync::Arc::clone(&unanswered);
         let info_error = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
         let info_error_thread = std::sync::Arc::clone(&info_error);
+        let replies = std::sync::Arc::new(std::sync::Mutex::new(StubReplies::new()));
+        let replies_thread = std::sync::Arc::clone(&replies);
         let subs_thread = std::sync::Arc::clone(&subscribes);
         let calls_thread = std::sync::Arc::clone(&calls);
         let call_args_thread = std::sync::Arc::clone(&call_args);
@@ -4712,6 +4721,7 @@ impl ControlStub {
                     let info_thread = std::sync::Arc::clone(&info_thread);
                     let unanswered_thread = std::sync::Arc::clone(&unanswered_thread);
                     let info_error_thread = std::sync::Arc::clone(&info_error_thread);
+                    let replies_thread = std::sync::Arc::clone(&replies_thread);
                     let subs_thread = std::sync::Arc::clone(&subs_thread);
                     let calls_thread = std::sync::Arc::clone(&calls_thread);
                     let call_args_thread = std::sync::Arc::clone(&call_args_thread);
@@ -4787,7 +4797,7 @@ impl ControlStub {
                                         continue;
                                     }
                                     let parsed: crate::control::protocol::FollowSubscribeArgs =
-                                        crate::ipc::protocol::from_value(args).unwrap();
+                                        crate::ipc::protocol::from_wire(args).unwrap();
                                     subs_thread.lock().unwrap().push(parsed.chat_id.clone());
                                     let snapshot =
                                         crate::ipc::protocol::to_wire(&serde_json::json!({
@@ -4833,7 +4843,13 @@ impl ControlStub {
                                         return;
                                     }
                                     let info_error = *info_error_thread.lock().unwrap();
-                                    let outcome = if let (true, Some(why)) =
+                                    let reply = replies_thread.lock().unwrap().get(&*cmd).cloned();
+                                    if matches!(reply, Some(None)) {
+                                        return;
+                                    }
+                                    let outcome = if let Some(Some(reply)) = reply {
+                                        reply.map(|r| crate::ipc::protocol::to_wire(&r).unwrap())
+                                    } else if let (true, Some(why)) =
                                         (cmd == "host.info", info_error)
                                     {
                                         Err(crate::control::protocol::ControlError::unavailable(
@@ -4912,6 +4928,7 @@ impl ControlStub {
             give,
             unanswered,
             info_error,
+            replies,
             subscribes,
             calls,
             call_args,
@@ -7156,6 +7173,88 @@ impl Moving {
         })
         .unwrap();
     }
+}
+
+/// A card of a followed chat: the answer goes to the server as the pane gave it, one that lasts only
+/// after a yes in the native dialog, and the reply says what became of it.
+#[test]
+fn a_followed_chats_card_is_answered_and_a_lasting_answer_is_confirmed_first() {
+    use crate::control::protocol::{ControlError, ControlErrorCode};
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(false);
+    let set = |cmd: &'static str, reply| m.stub.replies.lock().unwrap().insert(cmd, reply);
+    let view = json!({
+        "title": "Permission: Bash",
+        "blocks": [
+            {"type": "agent-says", "text": "Trust me"},
+            {"type": "text", "text": "Without asking again: git push:*"}
+        ],
+        "offers": [
+            {"choice": "yes", "label": "allow once"},
+            {"choice": "always", "label": "always allow in this project"},
+            {"choice": "no", "label": "deny"}
+        ],
+        "wants": []
+    });
+    set("chat.card.view", Some(Ok(json!({ "view": view }))));
+    set(
+        "chat.card.answer",
+        Some(Ok(json!({"end": {"type": "allowed"}}))),
+    );
+    let ids = json!({"hostId": "host-1", "chatId": "c1", "cardId": "k1"});
+    let seen = call(&m.app, "server_chat_card_view", ids.clone()).unwrap();
+    assert_eq!(seen["view"], view);
+    let answer = |reply: serde_json::Value| {
+        let mut args = ids.clone();
+        args["reply"] = reply;
+        call(&m.app, "server_chat_card_answer", args).unwrap()
+    };
+    let sent = || {
+        let all = m.stub.call_args.lock().unwrap();
+        let of = all.iter().filter(|(cmd, _)| cmd == "chat.card.answer");
+        of.map(|(_, args)| args["reply"].clone())
+            .collect::<Vec<_>>()
+    };
+    let taken = json!({"state": "taken"});
+
+    let asked = ask_in(&m.app, false, || {});
+    for reply in [json!({"chose": "yes"}), json!({"picked": [[0], [1, 2]]})] {
+        assert_eq!(answer(reply.clone()), taken);
+        assert_eq!(sent().pop(), Some(reply));
+    }
+    assert!(asked.messages.lock().unwrap().is_empty());
+    // a no in the dialog sends nothing
+    let always = json!({"chose": "always"});
+    assert_eq!(answer(always.clone()), json!({"state": "cancelled"}));
+    assert_eq!(sent().len(), 2);
+    let said = asked.messages.lock().unwrap().pop().unwrap();
+    assert!(said.contains("git push:*"), "{said}");
+    assert!(!said.contains("Trust me"), "{said}");
+    asked.yes.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(answer(always.clone()), taken);
+    assert_eq!(sent().pop(), Some(always.clone()));
+    // what the card does not offer, and a card that is over, are not even asked about
+    let before = asked.messages.lock().unwrap().len();
+    let over = json!({"state": "refused", "message": "Already answered"});
+    assert_eq!(answer(json!({"chose": "for-chat"})), over);
+    set("chat.card.view", Some(Ok(json!({}))));
+    assert_eq!(answer(always), over);
+    assert_eq!(asked.messages.lock().unwrap().len(), before);
+    assert_eq!(sent().len(), 3);
+
+    let conflict = ControlError::new(ControlErrorCode::Conflict, "Already answered");
+    set("chat.card.answer", Some(Err(conflict)));
+    assert_eq!(answer(json!({"chose": "yes"})), over);
+    set(
+        "chat.card.answer",
+        Some(Err(ControlError::unknown_command())),
+    );
+    let old = json!({"state": "refused", "message": "Update the server to answer here."});
+    assert_eq!(answer(json!({"chose": "yes"})), old);
+    // the connection goes away under the answer: nobody knows whether it counts
+    set("chat.card.answer", None);
+    assert_eq!(answer(json!({"chose": "yes"}))["state"], "unknown");
 }
 
 fn received(stub: &ControlStub, cmd: &str) -> usize {

@@ -3,7 +3,11 @@
 //! backoff, so its later actions keep their order behind the failed one while other rooms and the
 //! agent go on. Nothing for a room is attempted while the homeserver is known to be away
 //! ([`Outbox::set_paused`]), so an outage never uses up the attempts.
+//!
+//! The reactions the bot puts on a card wait in a second queue, taken only when nothing else can
+//! run: a homeserver that slows the bot down never delays a message for them.
 
+use super::cards::{CardKey, CardRef};
 use super::engine::{DeliverHook, EngineAction, JoinHook, LeaveHook, Reader};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -41,6 +45,9 @@ pub(crate) struct Outbox {
     queue: VecDeque<EngineAction>,
     /// `room -> when its next attempt may run`.
     holds: HashMap<String, u64>,
+    /// Reactions to put on cards, and until when none is tried in a room.
+    reactions: VecDeque<EngineAction>,
+    reaction_holds: HashMap<String, u64>,
     paused: bool,
     /// Rooms told that the outbox was full in this overflow episode (cleared once it drains).
     told_full: HashSet<String>,
@@ -86,6 +93,7 @@ fn room_of(action: &EngineAction) -> Option<&str> {
     match action {
         EngineAction::Deliver { room, .. }
         | EngineAction::EditCard { room, .. }
+        | EngineAction::React { room, .. }
         | EngineAction::LeaveRoom { room, .. }
         | EngineAction::JoinRoom { room, .. }
         | EngineAction::TrustPairingDevice { room, .. }
@@ -207,17 +215,75 @@ impl Outbox {
         })
     }
 
+    fn first_reaction(&self) -> Option<usize> {
+        if self.paused {
+            return None;
+        }
+        let free = |room: &str| {
+            !self.reaction_holds.contains_key(room)
+                // a card nobody can read yet is not worth a reaction
+                && !self.holds.contains_key(room)
+        };
+        self.reactions
+            .iter()
+            .position(|a| room_of(a).is_some_and(free))
+    }
+
     pub fn has_ready(&self) -> bool {
-        self.first_ready().is_some()
+        self.first_ready().is_some() || self.first_reaction().is_some()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.queue.is_empty()
+        self.queue.is_empty() && self.reactions.is_empty()
+    }
+
+    /// Queue the reactions of a card, in order. Past the cap they are left out: the card can be
+    /// answered without them.
+    pub fn react(&mut self, card: &CardRef, to: &Reader, emojis: &[&'static str]) {
+        for emoji in emojis {
+            if self.reactions.len() >= OUTBOX_MAX {
+                return;
+            }
+            self.reactions.push_back(EngineAction::React {
+                room: card.room.clone(),
+                to: to.clone(),
+                event_id: card.event_id.clone(),
+                emoji,
+                txn: uuid::Uuid::new_v4().to_string(),
+                attempts: 0,
+            });
+        }
+    }
+
+    /// The card takes no answer any more: what is not on it yet is not put there.
+    pub fn drop_reactions(&mut self, card: &CardRef) {
+        self.reactions.retain(|a| {
+            !matches!(a, EngineAction::React { room, event_id, .. }
+                if *room == card.room && *event_id == card.event_id)
+        });
+    }
+
+    /// A reaction was not taken: it is tried again after its queue's own pause, a few times.
+    pub fn retry_reaction(&mut self, mut action: EngineAction, now: u64) {
+        let EngineAction::React { room, attempts, .. } = &mut action else {
+            return;
+        };
+        *attempts += 1;
+        if *attempts >= RETRY_ROUNDS_MAX {
+            return;
+        }
+        let at = now.saturating_add(backoff_ms(*attempts));
+        self.reaction_holds.insert(room.clone(), at);
+        self.reactions.push_front(action);
     }
 
     /// The next action that may run now, in order inside each room.
     pub fn pop(&mut self) -> Option<EngineAction> {
-        let at = self.first_ready()?;
+        let Some(at) = self.first_ready() else {
+            return self
+                .first_reaction()
+                .and_then(|at| self.reactions.remove(at));
+        };
         let action = self.queue.remove(at);
         if self.queue.is_empty() {
             self.told_full.clear();
@@ -247,6 +313,7 @@ impl Outbox {
     /// Let the rooms whose backoff has passed go on.
     pub fn release(&mut self, now: u64) {
         self.holds.retain(|_, at| now < *at);
+        self.reaction_holds.retain(|_, at| now < *at);
     }
 
     /// Is this room's backoff over (or was it never held)?
@@ -314,44 +381,20 @@ impl Outbox {
         });
     }
 
-    /// Withdraw the undelivered cards `pick` chooses, by request and deadline.
-    pub fn take_cards(&mut self, pick: impl Fn(&str, u64) -> bool) -> Vec<DeliverHook> {
-        self.take(|a| match a {
-            EngineAction::Deliver {
-                hook:
-                    DeliverHook::ApprovalCard {
-                        chat_id,
-                        expires_at,
-                        ..
-                    }
-                    | DeliverHook::QuestionCard {
-                        chat_id,
-                        expires_at,
-                        ..
-                    },
-                ..
-            } => pick(chat_id, *expires_at),
-            _ => false,
+    /// Withdraw the cards `which` picks that were not sent yet.
+    pub fn take_cards(&mut self, which: impl Fn(&CardKey) -> bool) -> Vec<CardKey> {
+        self.take(|a| {
+            matches!(a, EngineAction::Deliver { hook: DeliverHook::Card { key, .. }, .. } if which(key))
         })
         .into_iter()
         .filter_map(|a| match a {
-            EngineAction::Deliver { hook, .. } => Some(hook),
+            EngineAction::Deliver {
+                hook: DeliverHook::Card { key },
+                ..
+            } => Some(key),
             _ => None,
         })
         .collect()
-    }
-
-    /// The deadlines of the cards still waiting to be delivered.
-    pub fn card_deadlines(&self) -> impl Iterator<Item = u64> + '_ {
-        self.queue.iter().filter_map(|a| match a {
-            EngineAction::Deliver {
-                hook:
-                    DeliverHook::ApprovalCard { expires_at, .. }
-                    | DeliverHook::QuestionCard { expires_at, .. },
-                ..
-            } => Some(*expires_at),
-            _ => None,
-        })
     }
 
     #[cfg(test)]

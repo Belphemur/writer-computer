@@ -1,5 +1,5 @@
 //! The server feature's typed IPC surface: its one command list and the TypeScript exporter.
-use super::{commands, connections, login, remote_setup, update};
+use super::{commands, connections, followed_cards, login, remote_setup, update};
 use tauri::{Runtime, Wry};
 use tauri_specta::{collect_commands, Builder};
 
@@ -55,6 +55,8 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_follow_unsubscribe::<Wry>,
             commands::server_chat_read::<Wry>,
             commands::server_chat_action::<Wry>,
+            followed_cards::server_chat_card_view::<Wry>,
+            followed_cards::server_chat_card_answer::<Wry>,
             commands::server_ownership_take::<Wry>,
             commands::server_ownership_take_cancel::<Wry>,
             commands::server_move_chat_to_host::<Wry>,

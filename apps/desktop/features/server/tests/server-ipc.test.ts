@@ -66,6 +66,14 @@ describeFeatureIpc({
       call: () => ipc.credentialsDelete("h1", "claude"),
       args: { id: "h1", backend: "claude" },
     },
+    server_chat_card_view: {
+      call: () => ipc.chatCardView("h1", "chat-1", "card-1"),
+      args: { hostId: "h1", chatId: "chat-1", cardId: "card-1" },
+    },
+    server_chat_card_answer: {
+      call: () => ipc.chatCardAnswer("h1", "chat-1", "card-1", { chose: "yes" }),
+      args: { hostId: "h1", chatId: "chat-1", cardId: "card-1", reply: { chose: "yes" } },
+    },
     server_secrets_list: { call: () => ipc.secretsList("h1"), args: { id: "h1" } },
     server_secret_enter: {
       call: () => ipc.secretEnter("h1", "JIRA_TOKEN"),
