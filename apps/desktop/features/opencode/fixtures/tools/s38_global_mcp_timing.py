@@ -98,12 +98,6 @@ try:
         R["offered_has_codemode_execute"] = bool(reqs and "execute" in reqs[-1]["tools"])
 finally:
     srv.shutdown(); remote.stop()
-import subprocess
-from oc import BIN
-_home = os.path.join(WORK, "home-c9"); os.makedirs(_home, exist_ok=True)
-_env = {k: v for k, v in os.environ.items() if not k.startswith("OPENCODE_")}
-_env.update(HOME=_home, XDG_CONFIG_HOME=os.path.join(_home, "c"), XDG_DATA_HOME=os.path.join(_home, "d"), XDG_CACHE_HOME=os.path.join(_home, "k"), XDG_STATE_HOME=os.path.join(_home, "s"))
-_v = subprocess.run([BIN, "--version"], env=_env, capture_output=True, text=True, timeout=30)
-R["c9_version"] = {"argv": "opencode --version", "exit": _v.returncode, "stdout": _v.stdout, "stderr_empty": not _v.stderr.strip(), "api_info_version": R.get("api_info_version")}
+R["c9_version"] = {"argv": "opencode --version", "stdout": version(), "api_info_version": R.get("api_info_version")}
 R["first_touch"] = MATRIX
 save("c1-timing", R)

@@ -12,6 +12,7 @@ import {
   buildSpecs,
   groupTitle,
   mcpPrefix,
+  permissionSummary,
   readsFile,
   toolKind,
   toolLabel,
@@ -46,6 +47,36 @@ describe("OpenCode's tools in the web table", () => {
     expect(toolLabel("shell", { command: "ls notes" }, false)).toBe("Ran ls notes");
     expect(toolLabel("read", { path: "/v/a.md" }, true)).toMatch(/^Reading a\.md/);
     expect(groupTitle(["read", "read"], false)).toBe("Read 2 notes");
+  });
+
+  const card = (tool: string, input: unknown) =>
+    permissionSummary({ requestId: "r", tool, input, suggestions: [] } as never);
+
+  it("a web request that is not a page read says its method, on the row and on the card", () => {
+    const url = "https://example.com/a";
+    expect(toolLabel("webfetch", { url }, false)).toBe(`Fetched ${url}`);
+    expect(toolLabel("webfetch", { method: "GET", url }, false)).toBe(`Fetched ${url}`);
+    expect(toolLabel("webfetch", { method: "POST", url }, true)).toBe(`Fetching POST ${url}`);
+    expect(card("webfetch", { method: "GET", url })).toBe(
+      `The agent wants to use webfetch: ${url}`,
+    );
+    expect(card("webfetch", { method: "post", url })).toBe(
+      `The agent wants to use webfetch: POST ${url}`,
+    );
+  });
+
+  it("the card of a worktree, of OpenCode's API and of a move says what it is", () => {
+    // OpenCode names no worktree on the request: the folder is all the input there is
+    expect(card("opencode_worktree_create", { resources: ["."] })).toBe(
+      "The agent wants to create a Git worktree and run the project's start command",
+    );
+    expect(card("opencode_worktree_create", { name: "spike" })).toMatch(/start command: spike$/);
+    expect(card("opencode_api", { method: "POST", url: "/api/session" })).toBe(
+      "The agent wants to call OpenCode's own API: POST /api/session",
+    );
+    expect(card("opencode_session_move", { directory: "/v/other" })).toBe(
+      "The agent wants to move this chat to another folder: /v/other",
+    );
   });
 
   it("classify Writer's own tools through OpenCode's prefix", () => {

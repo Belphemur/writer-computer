@@ -178,6 +178,16 @@ pub trait ToolsAdapter: std::fmt::Debug {
     fn native_chat_bound(&self) -> bool {
         false
     }
+    /// The tool whose scripts reach Writer's tools, when the chat's main agent is not offered them one
+    /// by one (OpenCode): a direct call of a name fails there, so the prompt says how to call them.
+    fn script_tool(&self) -> Option<&'static str> {
+        None
+    }
+    /// The backend's own tools that look through files, which Writer's stand in for: the prompt says
+    /// so. Empty when the installed program has none, whatever its table still knows (Claude).
+    fn own_search(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
     /// How the backend is handed the server.
     fn launch(&self, server: &WriterServer) -> Launch;
     /// The tools that skip the permission prompt, from the registry's tools (Claude: the names its

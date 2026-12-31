@@ -334,6 +334,12 @@ const LOOKS: Table = &[
             ("watcher.rs", 4),
         ],
     ),
+    (
+        "whether a permission request names a folder: a yes, through a link too, only makes Writer ask; a no is confined by `vault_ops` and opens nothing",
+        &[
+            ("features/opencode/rust/modes.rs", 1),
+        ],
+    ),
 ];
 
 const CONTENT_FNS: &str = "read|read_to_string|write|copy|rename|remove_file|remove_dir|remove_dir_all|create_dir|create_dir_all|set_permissions|hard_link|soft_link|symlink|symlink_file|symlink_dir";

@@ -4,7 +4,7 @@
   "title": "opencode HttpApi",
   "version": "0.0.1",
   "description": "Experimental HttpApi surface for selected instance routes.",
-  "x-opencode-version": "2.6.4"
+  "x-opencode-version": "2.7.0"
  },
  "paths": {
   "/api/info": {
@@ -654,6 +654,25 @@
        "$ref": "#/components/schemas/Plugin.ID"
       },
       "required": true
+     },
+     {
+      "name": "include",
+      "in": "query",
+      "schema": {
+       "type": "string",
+       "enum": [
+        "files"
+       ]
+      },
+      "required": false
+     },
+     {
+      "name": "revision",
+      "in": "query",
+      "schema": {
+       "type": "string"
+      },
+      "required": false
      }
     ],
     "security": [],
@@ -719,7 +738,7 @@
       }
      }
     },
-    "description": "Read an active plugin's Psychoscript `./gui-experimental` manifest descriptor (`directory`, `manifest`, `revision`, and `options`). Fails with not found when no active plugin has the id or the plugin exports no supported `./gui-experimental` manifest.",
+    "description": "Read an active plugin's Psychoscript `./gui-experimental` manifest descriptor (`directory`, `manifest`, `revision`, and `options`). Pass `include=files` to also return the folder's UTF-8 source and asset files for web and remote clients. Fails with not found when no active plugin has the id or the plugin exports no supported `./gui-experimental` manifest.",
     "summary": "Read plugin GUI manifest"
    }
   },
@@ -2022,6 +2041,286 @@
      },
      "required": true
     }
+   }
+  },
+  "/api/experimental/session/{sessionID}/side": {
+   "post": {
+    "tags": [
+     "session"
+    ],
+    "operationId": "experimental.session.side.create",
+    "parameters": [
+     {
+      "name": "sessionID",
+      "in": "path",
+      "schema": {
+       "$ref": "#/components/schemas/Session.ID"
+      },
+      "required": true
+     }
+    ],
+    "security": [],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "data": {
+           "$ref": "#/components/schemas/Session.Info"
+          }
+         },
+         "required": [
+          "data"
+         ],
+         "additionalProperties": false
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "InvalidRequestError",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "UnauthorizedError",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "SessionNotFoundError | LocationNotFoundError",
+      "content": {
+       "application/json": {
+        "schema": {
+         "anyOf": [
+          {
+           "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+          },
+          {
+           "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
+          }
+         ]
+        }
+       }
+      }
+     }
+    },
+    "description": "Fork the session's current context into a /btw side thread, titled and prompted with the question. The thread blocks edit tools (shell follows the session's rules), can hand work to the session, and is listed only with its session's side threads. Returns once the question is queued. Experimental: may change without compatibility guarantees.",
+    "summary": "Ask a side question",
+    "requestBody": {
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "question": {
+          "type": "string",
+          "minLength": 1
+         }
+        },
+        "required": [
+         "question"
+        ],
+        "additionalProperties": false
+       }
+      }
+     },
+     "required": true
+    }
+   },
+   "get": {
+    "tags": [
+     "session"
+    ],
+    "operationId": "experimental.session.side.list",
+    "parameters": [
+     {
+      "name": "sessionID",
+      "in": "path",
+      "schema": {
+       "$ref": "#/components/schemas/Session.ID"
+      },
+      "required": true
+     }
+    ],
+    "security": [],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "data": {
+           "type": "array",
+           "items": {
+            "$ref": "#/components/schemas/Session.Info"
+           }
+          }
+         },
+         "required": [
+          "data"
+         ],
+         "additionalProperties": false
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "InvalidRequestError",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "UnauthorizedError",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "SessionNotFoundError",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+        }
+       }
+      }
+     }
+    },
+    "description": "List the session's /btw side threads, newest first. Experimental: may change without compatibility guarantees.",
+    "summary": "List side threads"
+   }
+  },
+  "/api/experimental/session/{sessionID}/side/metadata": {
+   "get": {
+    "tags": [
+     "session"
+    ],
+    "operationId": "experimental.session.side.metadata",
+    "parameters": [
+     {
+      "name": "sessionID",
+      "in": "path",
+      "schema": {
+       "$ref": "#/components/schemas/Session.ID"
+      },
+      "required": true
+     }
+    ],
+    "security": [],
+    "responses": {
+     "200": {
+      "description": "Success",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "data": {
+           "anyOf": [
+            {
+             "type": "object",
+             "properties": {
+              "mainSessionID": {
+               "$ref": "#/components/schemas/Session.ID"
+              },
+              "agent": {
+               "anyOf": [
+                {
+                 "$ref": "#/components/schemas/Agent.ID"
+                },
+                {
+                 "type": "null"
+                }
+               ]
+              },
+              "model": {
+               "anyOf": [
+                {
+                 "$ref": "#/components/schemas/Model.Ref"
+                },
+                {
+                 "type": "null"
+                }
+               ]
+              }
+             },
+             "required": [
+              "mainSessionID"
+             ],
+             "additionalProperties": false
+            },
+            {
+             "type": "null"
+            }
+           ]
+          }
+         },
+         "required": [
+          "data"
+         ],
+         "additionalProperties": false
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "InvalidRequestError",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "UnauthorizedError",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
+        }
+       }
+      }
+     },
+     "404": {
+      "description": "SessionNotFoundError",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/SessionNotFoundErrorEncoded"
+        }
+       }
+      }
+     }
+    },
+    "description": "Return the main session and current selection of a /btw thread, or null for an ordinary session or fork. Experimental: may change without compatibility guarantees.",
+    "summary": "Get side thread metadata"
    }
   },
   "/api/session/{sessionID}/agent": {
@@ -12388,7 +12687,6 @@
           "session.asset.added",
           "session.asset.updated",
           "session.asset.removed",
-          "env_secret.updated",
           "session.status",
           "session.idle",
           "tui.prompt.append",
@@ -12506,7 +12804,6 @@
              "session.asset.added",
              "session.asset.updated",
              "session.asset.removed",
-             "env_secret.updated",
              "session.status",
              "session.idle",
              "tui.prompt.append",
@@ -16594,240 +16891,6 @@
     "summary": "View local artifact"
    }
   },
-  "/api/experimental/secret": {
-   "get": {
-    "tags": [
-     "experimental"
-    ],
-    "operationId": "experimental.secret.list",
-    "parameters": [
-     {
-      "name": "projectID",
-      "in": "query",
-      "schema": {
-       "anyOf": [
-        {
-         "$ref": "#/components/schemas/Project.ID"
-        }
-       ],
-       "description": "Optional project ID to include project-scoped secrets alongside global secrets."
-      },
-      "required": false
-     },
-     {
-      "name": "scope",
-      "in": "query",
-      "schema": {
-       "anyOf": [
-        {
-         "$ref": "#/components/schemas/EnvSecret.Scope"
-        }
-       ],
-       "description": "Optional scope filter: global or project."
-      },
-      "required": false
-     }
-    ],
-    "security": [],
-    "responses": {
-     "200": {
-      "description": "Success",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object",
-         "properties": {
-          "data": {
-           "type": "array",
-           "items": {
-            "$ref": "#/components/schemas/EnvSecret.Summary"
-           }
-          }
-         },
-         "required": [
-          "data"
-         ],
-         "additionalProperties": false
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "InvalidRequestError",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "UnauthorizedError",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "ForbiddenError",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/ForbiddenErrorEncoded"
-        }
-       }
-      }
-     }
-    },
-    "description": "List stored environment secret metadata (names, scopes, timestamps). Secret values are never returned. Experimental: may change without compatibility guarantees.",
-    "summary": "List environment secrets"
-   },
-   "put": {
-    "tags": [
-     "experimental"
-    ],
-    "operationId": "experimental.secret.set",
-    "parameters": [],
-    "security": [],
-    "responses": {
-     "200": {
-      "description": "Success",
-      "content": {
-       "application/json": {
-        "schema": {
-         "type": "object",
-         "properties": {
-          "data": {
-           "$ref": "#/components/schemas/EnvSecret.Summary"
-          }
-         },
-         "required": [
-          "data"
-         ],
-         "additionalProperties": false
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "InvalidRequestError",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "UnauthorizedError",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "ForbiddenError",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/ForbiddenErrorEncoded"
-        }
-       }
-      }
-     }
-    },
-    "description": "Create or rotate a write-only environment secret in global or project scope. Experimental: may change without compatibility guarantees.",
-    "summary": "Set environment secret",
-    "requestBody": {
-     "content": {
-      "application/json": {
-       "schema": {
-        "$ref": "#/components/schemas/EnvSecret.SetInput"
-       }
-      }
-     },
-     "required": true
-    }
-   },
-   "delete": {
-    "tags": [
-     "experimental"
-    ],
-    "operationId": "experimental.secret.remove",
-    "parameters": [
-     {
-      "name": "name",
-      "in": "query",
-      "schema": {
-       "$ref": "#/components/schemas/EnvSecret.Name"
-      },
-      "required": true
-     },
-     {
-      "name": "scope",
-      "in": "query",
-      "schema": {
-       "$ref": "#/components/schemas/EnvSecret.Scope"
-      },
-      "required": true
-     },
-     {
-      "name": "projectID",
-      "in": "query",
-      "schema": {
-       "$ref": "#/components/schemas/Project.ID"
-      },
-      "required": false
-     }
-    ],
-    "security": [],
-    "responses": {
-     "204": {
-      "description": "<No Content>"
-     },
-     "400": {
-      "description": "InvalidRequestError",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "UnauthorizedError",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "ForbiddenError",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/ForbiddenErrorEncoded"
-        }
-       }
-      }
-     }
-    },
-    "description": "Delete a stored environment secret by name and scope. Experimental: may change without compatibility guarantees.",
-    "summary": "Remove environment secret"
-   }
-  },
   "/api/experimental/job": {
    "get": {
     "tags": [
@@ -18644,80 +18707,6 @@
     },
     "description": "Replace the epoch, so every client's saved cursor becomes unusable and its next sync starts from a snapshot. A restored backup brings back its old epoch, and cursors issued after the backup would then get wrong deltas: after restoring one, call this before clients reconnect, and do not serve writes or subscribers until it has run. To follow a space, a client opens /api/event and reads its stream ID from server.connected, syncs with experimental.space.sync until no space has a `next` or is left without a page, then subscribes the stream with the saved cursor through experimental.space.subscribe and applies the stream's events in order. On experimental.space.resync it syncs and subscribes that space again; after a reconnect it subscribes again with its latest cursor. Experimental: may change without compatibility guarantees.",
     "summary": "Reset revisions"
-   }
-  },
-  "/api/experimental/location/scratch": {
-   "post": {
-    "tags": [
-     "experimental"
-    ],
-    "operationId": "experimental.location.scratch",
-    "parameters": [],
-    "security": [],
-    "responses": {
-     "200": {
-      "description": "Location.PublicRef",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/Location.PublicRef"
-        }
-       }
-      }
-     },
-     "400": {
-      "description": "InvalidRequestError",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/InvalidRequestErrorEncoded"
-        }
-       }
-      }
-     },
-     "401": {
-      "description": "UnauthorizedError",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/UnauthorizedErrorEncoded"
-        }
-       }
-      }
-     },
-     "403": {
-      "description": "ForbiddenError",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/ForbiddenErrorEncoded"
-        }
-       }
-      }
-     },
-     "404": {
-      "description": "LocationNotFoundError",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/LocationNotFoundErrorEncoded"
-        }
-       }
-      }
-     },
-     "503": {
-      "description": "ServiceUnavailableError",
-      "content": {
-       "application/json": {
-        "schema": {
-         "$ref": "#/components/schemas/ServiceUnavailableErrorEncoded"
-        }
-       }
-      }
-     }
-    },
-    "description": "Experimental: may change without compatibility guarantees. Create a persistent working directory for a session without a project.",
-    "summary": "Create a scratch location"
    }
   },
   "/api/shell": {
@@ -21586,16 +21575,6 @@
           "type": "null"
          }
         ]
-       },
-       "env_secrets": {
-        "anyOf": [
-         {
-          "type": "boolean"
-         },
-         {
-          "type": "null"
-         }
-        ]
        }
       },
       "additionalProperties": false
@@ -22111,19 +22090,13 @@
        "model_speeds": {
         "type": "boolean"
        },
+       "tool_updates": {
+        "type": "boolean"
+       },
        "full_codemode": {
         "type": "boolean"
        },
-       "codemode_wait": {
-        "type": "boolean"
-       },
-       "subagent_join": {
-        "type": "boolean"
-       },
        "codemode_repl": {
-        "type": "boolean"
-       },
-       "codemode_shell_timeout": {
         "type": "boolean"
        },
        "codemode_agents": {
@@ -22138,15 +22111,6 @@
        "project_overlay": {
         "type": "boolean"
        },
-       "opencode_api": {
-        "type": "boolean"
-       },
-       "idle_compaction": {
-        "type": "boolean"
-       },
-       "compaction_jobs": {
-        "type": "boolean"
-       },
        "sqlite_fts": {
         "type": "boolean"
        },
@@ -22154,9 +22118,6 @@
         "type": "boolean"
        },
        "bifrost": {
-        "type": "boolean"
-       },
-       "identity_status": {
         "type": "boolean"
        },
        "browser_stream_tunnel": {
@@ -22168,13 +22129,10 @@
        "mcp_apps": {
         "type": "boolean"
        },
-       "no_project": {
-        "type": "boolean"
-       },
        "sidebar_multi_select": {
         "type": "boolean"
        },
-       "env_secrets": {
+       "side_threads": {
         "type": "boolean"
        },
        "video_generate": {
@@ -22967,6 +22925,12 @@
      "supportsSystemUpdates": {
       "type": "boolean"
      },
+     "supportsToolUpdates": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Model.ToolUpdate"
+      }
+     },
      "mediaInput": {
       "$ref": "#/components/schemas/Model.MediaInput"
      }
@@ -22979,6 +22943,14 @@
      "assets",
      "state",
      "root"
+    ]
+   },
+   "Model.ToolUpdate": {
+    "type": "string",
+    "enum": [
+     "add",
+     "remove",
+     "replace"
     ]
    },
    "Model.CacheFormat": {
@@ -24526,25 +24498,6 @@
     ],
     "additionalProperties": false
    },
-   "ForbiddenErrorEncoded": {
-    "type": "object",
-    "properties": {
-     "_tag": {
-      "type": "string",
-      "enum": [
-       "ForbiddenError"
-      ]
-     },
-     "message": {
-      "type": "string"
-     }
-    },
-    "required": [
-     "_tag",
-     "message"
-    ],
-    "additionalProperties": false
-   },
    "Space.Name": {
     "type": "string",
     "pattern": "^[A-Za-z0-9._-]{1,128}$",
@@ -25004,6 +24957,25 @@
     "required": [
      "_tag",
      "machine",
+     "message"
+    ],
+    "additionalProperties": false
+   },
+   "ForbiddenErrorEncoded": {
+    "type": "object",
+    "properties": {
+     "_tag": {
+      "type": "string",
+      "enum": [
+       "ForbiddenError"
+      ]
+     },
+     "message": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "_tag",
      "message"
     ],
     "additionalProperties": false
@@ -25757,83 +25729,6 @@
      "video",
      "codemode"
     ]
-   },
-   "EnvSecret.Scope": {
-    "type": "string",
-    "enum": [
-     "global",
-     "project"
-    ]
-   },
-   "EnvSecret.Name": {
-    "type": "string",
-    "minLength": 1,
-    "maxLength": 128,
-    "description": "POSIX-style uppercase environment variable name (e.g. ELEVENLABS_API_KEY)."
-   },
-   "EnvSecret.Summary": {
-    "type": "object",
-    "properties": {
-     "id": {
-      "$ref": "#/components/schemas/EnvSecret.ID"
-     },
-     "name": {
-      "$ref": "#/components/schemas/EnvSecret.Name"
-     },
-     "scope": {
-      "$ref": "#/components/schemas/EnvSecret.Scope"
-     },
-     "projectID": {
-      "$ref": "#/components/schemas/Project.ID"
-     },
-     "timeCreated": {
-      "type": "integer",
-      "minimum": 0,
-      "maximum": 9007199254740991
-     },
-     "timeUpdated": {
-      "type": "integer",
-      "minimum": 0,
-      "maximum": 9007199254740991
-     }
-    },
-    "required": [
-     "id",
-     "name",
-     "scope",
-     "timeCreated",
-     "timeUpdated"
-    ],
-    "additionalProperties": false
-   },
-   "EnvSecret.ID": {
-    "type": "string",
-    "pattern": "^sec_"
-   },
-   "EnvSecret.SetInput": {
-    "type": "object",
-    "properties": {
-     "name": {
-      "$ref": "#/components/schemas/EnvSecret.Name"
-     },
-     "value": {
-      "type": "string",
-      "minLength": 1,
-      "maxLength": 65536
-     },
-     "scope": {
-      "$ref": "#/components/schemas/EnvSecret.Scope"
-     },
-     "projectID": {
-      "$ref": "#/components/schemas/Project.ID"
-     }
-    },
-    "required": [
-     "name",
-     "value",
-     "scope"
-    ],
-    "additionalProperties": false
    },
    "ArtifactNotFoundErrorEncoded": {
     "type": "object",
@@ -26614,7 +26509,7 @@
       "$ref": "#/components/schemas/Automation.Trigger.Event"
      }
     ],
-    "description": "When it runs: { type: \"at\", at: \"in 20 minutes\" | \"2026-10-27T09:00\" }, { type: \"every\", every: \"1 hour\" } or { type: \"cron\", cron: \"0 9 * * 1-5\" }, each with an optional tz. Or { type: \"event\", server, event, args? } for a connected MCP server advertising push delivery."
+    "description": "When it runs: { type: \"at\", at: \"in 20 minutes\" | \"2026-10-27T09:00\" }, { type: \"every\", every: \"1 hour\" } or { type: \"cron\", cron: \"0 9 * * 1-5\" }, each with an optional tz. Or { type: \"event\", server, event, args? } for an event from a connected MCP server."
    },
    "Automation.CreatePayload": {
     "type": "object",
@@ -27929,9 +27824,6 @@
       "$ref": "#/components/schemas/session.asset.removed"
      },
      {
-      "$ref": "#/components/schemas/env_secret.updated"
-     },
-     {
       "$ref": "#/components/schemas/SessionStatusUpdated"
      },
      {
@@ -28945,55 +28837,6 @@
       "additionalProperties": false
      }
     ]
-   },
-   "env_secret.updated": {
-    "type": "object",
-    "properties": {
-     "id": {
-      "$ref": "#/components/schemas/Event.ID"
-     },
-     "created": {
-      "type": "number"
-     },
-     "metadata": {
-      "type": "object"
-     },
-     "type": {
-      "type": "string",
-      "enum": [
-       "env_secret.updated"
-      ]
-     },
-     "location": {
-      "$ref": "#/components/schemas/Location.Ref"
-     },
-     "data": {
-      "type": "object",
-      "properties": {
-       "name": {
-        "$ref": "#/components/schemas/EnvSecret.Name"
-       },
-       "scope": {
-        "$ref": "#/components/schemas/EnvSecret.Scope"
-       },
-       "projectID": {
-        "$ref": "#/components/schemas/Project.ID"
-       }
-      },
-      "required": [
-       "name",
-       "scope"
-      ],
-      "additionalProperties": false
-     }
-    },
-    "required": [
-     "id",
-     "created",
-     "type",
-     "data"
-    ],
-    "additionalProperties": false
    },
    "session.asset.removed": {
     "type": "object",
@@ -38476,19 +38319,8 @@
       "type": "string"
      },
      "expiresAt": {
-      "anyOf": [
-       {
-        "type": "number"
-       },
-       {
-        "type": "string",
-        "enum": [
-         "Infinity",
-         "-Infinity",
-         "NaN"
-        ]
-       }
-      ]
+      "type": "number",
+      "description": "When the token expires, in Unix seconds."
      }
     },
     "required": [
@@ -43966,6 +43798,15 @@
      },
      "options": {
       "type": "object"
+     },
+     "files": {
+      "type": "array",
+      "items": {
+       "$ref": "#/components/schemas/Plugin.GuiFile"
+      }
+     },
+     "filesError": {
+      "type": "string"
      }
     },
     "required": [
@@ -43973,6 +43814,22 @@
      "manifest",
      "revision",
      "options"
+    ],
+    "additionalProperties": false
+   },
+   "Plugin.GuiFile": {
+    "type": "object",
+    "properties": {
+     "path": {
+      "type": "string"
+     },
+     "content": {
+      "type": "string"
+     }
+    },
+    "required": [
+     "path",
+     "content"
     ],
     "additionalProperties": false
    },

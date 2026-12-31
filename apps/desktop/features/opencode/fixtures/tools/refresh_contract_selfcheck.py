@@ -6,7 +6,7 @@ field Writer reads, a retyped one, a removed enum value, a newly required reques
 Also: the private server is isolated (HOME and every XDG home inside the work folder), and a flagged change
 writes nothing without --accept.
 """
-import copy, json, os, sys, tempfile, unittest
+import contextlib, copy, io, json, os, sys, tempfile, unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -185,7 +185,17 @@ class Compare(unittest.TestCase):
         self.assertTrue(any("missing in the new contract" in x for x in self.check(new)))
 
 
-class Decide(unittest.TestCase):
+class Differences(unittest.TestCase):
+    def test_the_reading_list_names_additions_removals_and_changed_values_with_their_place(self):
+        old = {"a": 1, "gone": True, "enum": ["x", "y"], "list": [{"k": 1}]}
+        new = {"a": 2, "enum": ["x", "z"], "list": [{"k": 1, "came": 3}]}
+        self.assertEqual(rc.differences(old, new), [
+            ".a: 1 -> 2", '.enum: added ["z"]; removed ["y"]', ".gone: removed", ".list[0].came: added 3"])
+        self.assertEqual(rc.differences(old, old), [])
+
+
+class Pinned(unittest.TestCase):
+    """A pinned contract in a folder of its own."""
     def setUp(self):
         self.dir = tempfile.mkdtemp(prefix="oc-selfcheck-out-")
         json.dump(BASE, open(os.path.join(self.dir, "openapi.json"), "w"))
@@ -198,6 +208,8 @@ class Decide(unittest.TestCase):
     def tearDown(self):
         rc.HERE = self._used
 
+
+class Decide(Pinned):
     def test_a_clean_change_is_written_and_exits_0(self):
         new = copy.deepcopy(BASE)
         model(new)["properties"]["extra"] = {"type": "string"}
@@ -211,6 +223,62 @@ class Decide(unittest.TestCase):
         self.assertIn("context", json.dumps(json.load(open(os.path.join(self.dir, "openapi.json")))))
         self.assertEqual(rc.decide(new, "2.0.0", self.dir, "", True), 0)
         self.assertEqual(open(os.path.join(self.dir, "VERSION")).read().strip(), "2.0.0")
+
+
+class Published(Pinned):
+    """`--published`: a look ahead. The network is stubbed."""
+    def ask(self, doc, *more):
+        asked, real, pinned = [], rc.published, rc.PINNED
+        rc.published, rc.PINNED = (lambda v: asked.append(v) or doc), os.path.join(self.dir, "openapi.json")
+        before = {f: open(os.path.join(self.dir, f)).read() for f in os.listdir(self.dir)}
+        out = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out):
+                code = rc.main(["--published", "1.1.0", *more])
+        finally:
+            rc.published, rc.PINNED = real, pinned
+        self.assertEqual(asked, ["1.1.0"])
+        self.assertEqual({f: open(os.path.join(self.dir, f)).read() for f in os.listdir(self.dir)}, before, "nothing is written")
+        return code, out.getvalue()
+
+    def test_it_reports_against_the_pinned_contract_and_writes_nothing(self):
+        new = edit(lambda d: model(d)["properties"].update(extra={"type": "string"}))
+        code, out = self.ask(new)
+        self.assertEqual(code, 0)
+        self.assertIn("changed route GET /api/model", out)
+        self.assertIn("nothing written", out)
+
+    def test_a_breaking_line_is_exit_1_and_an_out_folder_is_not_written_either(self):
+        new = edit(lambda d: model(d)["properties"]["limit"]["properties"].pop("context"))
+        to = os.path.join(self.dir, "scratch")
+        code, out = self.ask(new, "--out", to, "--accept")
+        self.assertEqual(code, 1)
+        self.assertIn("BREAKING", out)
+        self.assertFalse(os.path.exists(to))
+
+    def test_only_a_release_number_is_asked_for(self):
+        for bad in ("latest", "2.7", "v2.7.0", "2.7.0/../../x"):
+            with self.assertRaises(SystemExit):
+                rc.published(bad)
+
+    def test_a_missing_previous_is_an_error(self):
+        self.assertEqual(self.ask(copy.deepcopy(BASE), "--previous", os.path.join(self.dir, "nope.json"))[0], 2)
+
+
+class Version(unittest.TestCase):
+    """`gc_helpers.version()` never gives an empty version. No program is started."""
+    def test_a_program_that_fails_or_says_nothing_is_an_error(self):
+        import gc_helpers as g
+        real = g.subprocess.run
+        try:
+            for code, said, ok in ((0, "2.7.0\n", True), (1, "2.7.0\n", False), (0, " \n", False)):
+                g.subprocess.run = lambda *a, **k: g.subprocess.CompletedProcess(a, code, said, "why")
+                if ok:
+                    self.assertEqual(g.version(), "2.7.0")
+                else:
+                    self.assertRaises(RuntimeError, g.version)
+        finally:
+            g.subprocess.run = real
 
 
 class Previous(unittest.TestCase):

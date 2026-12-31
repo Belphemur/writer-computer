@@ -6,7 +6,7 @@ Writer's agent pane can chat with [OpenCode](https://opencode.ai) as well as Cla
 
 ## Requirements
 
-- `opencode` 2.6.4 or newer, installed. Writer follows the latest OpenCode release and asks you to update an older one. Writer looks on your `PATH`, your login shell's `PATH` and the usual install folders. If it isn't found, the card in the pane has **Choose binary…**.
+- `opencode` 2.7.0 or newer, installed. Writer follows the latest OpenCode release and asks you to update an older one. Writer looks on your `PATH`, your login shell's `PATH` and the usual install folders. If it isn't found, the card in the pane has **Choose binary…**.
 - A provider you signed in to once in a terminal: run `opencode auth login`. Writer never reads your credentials. With no login, a send fails with "Connect a provider".
 
 With OpenCode missing or switched off, Writer looks and works as before.
@@ -36,17 +36,19 @@ Three tier models set what sub-agents and automatic chat titles use. Blank means
 
 ## Permission modes
 
-- **Ask before edit**: every edit, shell command and web fetch asks first. Reading is free.
+- **Ask before edit**: every edit, shell command and web request asks first. Reading is free.
 - **Auto-edit files**: edits in the chat's own session go through; shell commands still ask.
-- **Plan only**: read-only. The agent can read, search, look things up on the web and ask you questions. It writes nothing and runs no shell.
+- **Plan only**: read-only. The agent can read, search your vault and the web, and ask you questions. Each web page it opens asks first. It writes nothing in your vault and runs no shell.
+- **Auto**: accepts everything the agent asks for, like OpenCode's own auto: edits, commands, web requests and deletes included. You are still asked when it creates or changes a skill, runs a skill that changed, or runs Python online or with one of your secrets.
+- **Don't ask**: works like Ask before edit.
 
-**Auto** works like Auto-edit files. **Don't ask** works like Ask before edit.
+A web request that sends something says so on its card (`POST https://…`). A page can redirect: the card shows the address the agent asked for. Creating a Git worktree runs your project's start command, so outside Auto it always has its own card.
 
-"Always allow" on a card saves an OpenCode rule for the vault's project. The same list is in Settings > Agent > OpenCode, where you can remove a rule.
+"Always allow" on a card saves an OpenCode rule for the vault's project. For a web request it covers the whole site. The same list is in Settings > Agent > OpenCode, where you can remove a rule.
 
 ## Limits
 
-- A sub-agent's edits ask in Ask before edit. In Auto-edit files only a worker's edits inside the vault go through; any other request asks.
+- A sub-agent's edits ask in Ask before edit. In Auto-edit files only a worker's edits inside the vault go through; any other request asks. In Auto they all go through.
 - A shell command you approve runs with your full account rights and can reach OpenCode's local server and its password. Read each command.
 - Rejecting a request ends the turn.
 - Your own `agent.allowed-tools` and `agent.disallowed-tools` apply to Claude only.
