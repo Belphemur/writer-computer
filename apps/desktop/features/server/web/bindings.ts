@@ -72,6 +72,15 @@ export const commands = {
 	serverMcpSend: (id: string, backend: string, servers: string[], options?: InvokeOptions) => __TAURI_INVOKE<McpSetup | null>("plugin:server|server_mcp_send", { id, backend, servers }, options),
 	/** The step is closed: what it read and what was typed is forgotten. */
 	serverMcpClose: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_mcp_close", { id }, options),
+	/** Starts a sign-in and opens its page. One that is there already goes on, and nothing else is done. */
+	serverMcpSignIn: (id: string, backend: string, server: string, options?: InvokeOptions) => __TAURI_INVOKE<McpSetup>("plugin:server|server_mcp_sign_in", { id, backend, server }, options),
+	/**
+	 * Takes `address`, where the browser ended, when it could not be caught. An error is about the address,
+	 * and the sign-in waits on.
+	 */
+	serverMcpSignInAnswer: (id: string, backend: string, server: string, address: string, options?: InvokeOptions) => __TAURI_INVOKE<McpSetup>("plugin:server|server_mcp_sign_in_answer", { id, backend, server, address }, options),
+	/** Ends one. The server is told later: nobody waits for that. */
+	serverMcpSignInCancel: (id: string, backend: string, server: string, options?: InvokeOptions) => __TAURI_INVOKE<McpSetup>("plugin:server|server_mcp_sign_in_cancel", { id, backend, server }, options),
 	/**
 	 * Run the desktop's non-interactive OpenCode export CLI and forward its output to the host's
 	 * credential store (`credentials.put`) only: no desktop keychain copy is kept (only
@@ -1312,6 +1321,25 @@ export type McpSetupServer = {
 	asks: McpAsk[],
 	/**  `None`: the server does not have it. */
 	there?: McpThere | null,
+	/**  `None`: there is no sign-in to make. */
+	signIn?: McpSignIn | null,
+	/**  Why the last one came to nothing. */
+	signInError?: string | null,
+};
+
+/**  What can be done about the sign-in of a server, or how far it is. */
+export type McpSignIn = { step: "offer" } | 
+/**  It works: one can be made in place of what it has. */
+{ step: "again" } | { step: "starting" } | 
+/**
+ *  For the page in the browser. `url`: it could not be opened, or where it ends could not be
+ *  listened on: the person opens it, and pastes the address the browser ends on.
+ */
+{ step: "waiting"; url?: string | null } | { step: "checking" };
+
+export type McpSignInChanged = {
+	id: string,
+	backend: string,
 };
 
 /**

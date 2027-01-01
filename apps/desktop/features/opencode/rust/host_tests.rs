@@ -300,6 +300,61 @@ fn it_starts_with_the_servers_a_desktop_gave_the_host() {
     wait_for("the process with the old values ends", || !program.runs());
 }
 
+/// A sign-in through the server of the vault, as OpenCode answered it: the port it chose, the address
+/// of another sign-in, the right one, and the state after it. The process goes on, and so do its chats.
+#[test]
+fn a_desktop_signs_in_to_a_server_of_it() {
+    let (s, program) = served(true);
+    crate::control::devices::add(&s.data, "desk-1", "Desk", "a-token", 1).unwrap();
+    crate::logging::test_logger();
+    let server = |name: &str| json!({"name": name, "transport": "http", "address": "http://127.0.0.1:42000", "enabled": true});
+    let args = json!({"backend": "opencode", "servers": [server("fake"), server("pinned")]});
+    s.control("mcp.set", args).unwrap();
+    let (_env, oc) = started(&s, &program);
+    super::mcp_signin::tests::replay(&oc);
+    let state = || {
+        let args = json!({"backend": "opencode", "refresh": true});
+        s.control("mcp.list", args).unwrap()["servers"][0]["state"].clone()
+    };
+    assert_eq!(state(), "needs-auth");
+    let start = |name: &str| {
+        // the port a desktop offers is not for a program that chooses its own
+        let args = json!({"backend": "opencode", "server": name, "port": 5});
+        s.control("mcp.auth.start", args)
+    };
+    let begun = start("fake").unwrap();
+    let redirect = json!({"host": "127.0.0.1", "port": 41999, "path": "/callback"});
+    assert_eq!(
+        (&begun["redirect"], &begun["expires"]),
+        (&redirect, &json!(600))
+    );
+    let finish = |state: &str| {
+        let callback = format!("http://127.0.0.1:41999/callback?code=code-1&state={state}");
+        let args = json!({"attempt": begun["attempt"], "callback": callback});
+        s.control("mcp.auth.finish", args)
+    };
+    let other = finish("another").unwrap_err();
+    assert_eq!(other.message, "this is not the address the sign-in ends on");
+    assert_eq!(finish("state-1").unwrap(), json!({"state": "connected"}));
+    assert_eq!(state(), "connected");
+
+    let again = start("fake").unwrap();
+    let args = json!({"attempt": again["attempt"]});
+    s.control("mcp.auth.cancel", args).unwrap();
+    assert_eq!(oc.find("DELETE", "con_attempt2").len(), 1);
+    let refused = start("pinned").unwrap_err();
+    assert!(
+        refused.message.contains("port is in use"),
+        "{}",
+        refused.message
+    );
+    assert!(program.runs(), "nothing of it was restarted");
+    let said = crate::logging::test_records();
+    for hidden in ["code-1", "state-1", "/authorize?"] {
+        assert!(!said.iter().any(|l| l.contains(hidden)), "{hidden}");
+    }
+}
+
 /// A check that fails says so, and no state from before stands for the answer.
 #[test]
 fn a_check_that_fails_says_why_and_shows_no_old_state() {

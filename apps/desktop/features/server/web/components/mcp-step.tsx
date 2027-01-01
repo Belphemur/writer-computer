@@ -3,14 +3,17 @@
 // One component for the setup dialog and for the "MCP servers" action of a server's row. This page
 // never holds a value: what an agent hides is typed in the secret-entry window, and Rust keeps it until
 // the list is sent or the step is closed.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { useSecretEntryDone } from "@/hooks/use-secret-entry-done";
+import { errorMessage } from "@/lib/error-message";
+import { logger } from "@/lib/logger";
 import { mcpStateWord } from "@/lib/mcp-state";
 import { newestQuestion } from "@/lib/newest";
 import { secretErrorText, sentSecretErrorText } from "@/lib/secrets-client";
 import * as ipc from "../ipc";
 import { backendLabel } from "../lib/host-summary";
 import { BUTTON, DANGER, LINK, MUTED } from "../lib/ui";
+import { McpSignIn } from "./mcp-sign-in";
 
 /** What is known of a server there. That nobody said how it does is no state of it. */
 function stateThere({ state, reason }: ipc.McpThere): string {
@@ -139,6 +142,18 @@ function AgentServers({ host, backend }: { host: ipc.HostRecord; backend: string
   }, [isRead, host.id, backend]);
   useSecretEntryDone(view);
 
+  // a sign-in goes on by itself, in the browser
+  const onSignIn = useEffectEvent((changed: { id: string; backend: string }) => {
+    if (changed.id === host.id && changed.backend === backend) void view();
+  });
+  useEffect(() => {
+    const listening = ipc.listenMcpSignIn((changed) => onSignIn(changed));
+    void listening.catch((e) =>
+      logger.warn("server", `mcp-sign-in is not heard: ${errorMessage(e)}`),
+    );
+    return () => void listening.then((off) => off()).catch(() => {});
+  }, []);
+
   const goes = (server: ipc.McpSetupServer) =>
     canGo(server) && (ticked[server.name] ?? server.enabled);
   const servers = setup?.servers ?? [];
@@ -248,6 +263,15 @@ function AgentServers({ host, backend }: { host: ipc.HostRecord; backend: string
                     </button>
                   );
                 })}
+              {(server.signIn || server.signInError) && (
+                <McpSignIn
+                  host={host}
+                  backend={backend}
+                  server={server}
+                  held={held}
+                  onSetup={setSetup}
+                />
+              )}
             </li>
           ))}
         </ul>

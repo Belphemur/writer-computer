@@ -26,6 +26,8 @@ pub(crate) mod feature_tests;
 #[cfg(test)]
 mod git_tests;
 #[cfg(all(test, unix))]
+mod mcp_auth_tests;
+#[cfg(all(test, unix))]
 mod mcp_tests;
 #[cfg(test)]
 mod secrets_import_tests;

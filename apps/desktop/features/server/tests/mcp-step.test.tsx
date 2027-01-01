@@ -15,6 +15,10 @@ const ipc = vi.hoisted(() => ({
   mcpEnter: vi.fn(),
   mcpSend: vi.fn(),
   mcpClose: vi.fn(),
+  mcpSignIn: vi.fn(),
+  mcpSignInAnswer: vi.fn(),
+  mcpSignInCancel: vi.fn(),
+  listenMcpSignIn: vi.fn(),
 }));
 vi.mock("../web/ipc", () => ipc);
 
@@ -62,11 +66,18 @@ const there = (
 let container: HTMLDivElement;
 let root: Root;
 let entryDone: () => void = () => {};
+let signInChanged: (p: { id: string; backend: string }) => void = () => {};
+const unlisten = vi.fn();
 const leave = vi.fn();
 beforeEach(() => {
   for (const f of Object.values(ipc)) f.mockReset();
   leave.mockReset();
   ipc.mcpClose.mockResolvedValue(null);
+  unlisten.mockReset();
+  ipc.listenMcpSignIn.mockImplementation(async (fn: typeof signInChanged) => {
+    signInChanged = fn;
+    return unlisten;
+  });
   setSecretsClient({
     ...tauriSecretsClient,
     onEntryDone: async (cb) => {
@@ -281,5 +292,104 @@ describe("the MCP servers of a server", () => {
     expect(ipc.mcpClose).not.toHaveBeenCalled();
     await act(async () => root.render(null));
     expect(ipc.mcpClose.mock.calls).toEqual([["h1"]]);
+  });
+});
+
+describe("signing in to one", () => {
+  type SignIn = NonNullable<McpSetupServer["signIn"]>;
+  const notes = (signIn: SignIn | null, more: Partial<McpSetupServer> = {}) =>
+    server("notes", { there: there("needs-auth"), signIn, ...more });
+  const inRow = (text: string) =>
+    [...row("notes").querySelectorAll("button")].find((b) => b.textContent === text);
+  const says = () => row("notes").querySelector("[role=status]")?.textContent ?? null;
+  const why = () => row("notes").querySelector("[role=alert]")?.textContent ?? null;
+  const held = () => {
+    let answer: (v: McpSetup) => void = () => {};
+    return [new Promise<McpSetup>((r) => (answer = r)), (v: McpSetup) => answer(v)] as const;
+  };
+  const waiting = setup([notes({ step: "waiting", url: null })]);
+
+  it("waits for the browser after one click, and shows what came of it", async () => {
+    const [started, start] = held();
+    ipc.mcpSignIn.mockReturnValue(started);
+    await mount([notes({ step: "offer" }), server("other", { there: there("failed") })]);
+    expect(row("other").querySelector("[data-test=mcp-sign-in]")).toBeNull();
+    const button = inRow("Sign in")!;
+    await act(async () => {
+      button.click();
+      button.click();
+    });
+    expect(says()).toBe("Starting…");
+    expect(ipc.mcpSignIn.mock.calls).toEqual([["h1", "claude", "notes"]]);
+    await act(async () => start(waiting));
+    expect(says()).toBe("Waiting for the browser…");
+    expect(inRow("Sign in")).toBeUndefined();
+    expect(at("[data-test=mcp-sign-in-url]")).toBeNull();
+
+    // the event of another list changes nothing
+    ipc.mcpView.mockResolvedValue(setup([notes({ step: "checking" })]));
+    await act(async () => signInChanged({ id: "h1", backend: "opencode" }));
+    expect(ipc.mcpView).not.toHaveBeenCalled();
+    await act(async () => signInChanged({ id: "h1", backend: "claude" }));
+    expect(says()).toBe("Checking…");
+    ipc.mcpView.mockResolvedValue(setup([notes({ step: "again" }, { there: there("connected") })]));
+    await act(async () => signInChanged({ id: "h1", backend: "claude" }));
+    expect([state("notes"), says()]).toEqual(["Connected", null]);
+    expect(inRow("Sign in again")).toBeDefined();
+  });
+
+  it("can be cancelled at once, while the server still starts it", async () => {
+    const [started, start] = held();
+    ipc.mcpSignIn.mockReturnValue(started);
+    const offer = setup([notes({ step: "offer" })]);
+    ipc.mcpSignInCancel.mockResolvedValue(offer);
+    await mount(offer.servers);
+    await press(inRow("Sign in"));
+    await press(inRow("Cancel"));
+    expect(ipc.mcpSignInCancel.mock.calls).toEqual([["h1", "claude", "notes"]]);
+    expect(says()).toBeNull();
+    // the late answer of the one that was given up
+    await act(async () => start(waiting));
+    expect(inRow("Sign in")!.disabled).toBe(false);
+  });
+
+  it("takes the address when it could not be caught, and says what is wrong with it", async () => {
+    const url = "https://login.example.test/authorize?state=s";
+    await mount([notes({ step: "waiting", url })]);
+    expect(at("[data-test=mcp-sign-in-url]")!.textContent).toBe(url);
+    const field = at<HTMLInputElement>("[aria-label='Address the browser ends on']")!;
+    const go = () => inRow("Continue")!;
+    expect(go().disabled).toBe(true);
+    const type = (text: string) =>
+      act(async () => {
+        const set = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+        set.call(field, text);
+        field.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    ipc.mcpSignInAnswer.mockRejectedValueOnce("this is not the address the sign-in ends on");
+    await type("http://localhost/?code=c");
+    await press(go());
+    expect(why()).toBe("this is not the address the sign-in ends on");
+    expect([field.value, says()]).toEqual(["http://localhost/?code=c", "Waiting for the browser…"]);
+    const done = setup([notes({ step: "again" }, { there: there("connected") })]);
+    ipc.mcpSignInAnswer.mockResolvedValueOnce(done);
+    await press(go());
+    expect(ipc.mcpSignInAnswer).toHaveBeenLastCalledWith(
+      "h1",
+      "claude",
+      "notes",
+      "http://localhost/?code=c",
+    );
+    expect([state("notes"), why()]).toEqual(["Connected", null]);
+  });
+
+  it("says why one came to nothing, and stops listening with the step", async () => {
+    await mount([notes({ step: "offer" }, { signInError: "this server needs a client id" })]);
+    expect(why()).toBe("this server needs a client id");
+    expect(inRow("Sign in")).toBeDefined();
+    expect(unlisten).not.toHaveBeenCalled();
+    await act(async () => root.render(null));
+    expect(unlisten).toHaveBeenCalledTimes(1);
+    expect(ipc.mcpSignInCancel).not.toHaveBeenCalled();
   });
 });

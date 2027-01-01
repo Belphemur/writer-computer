@@ -39,9 +39,9 @@ esac
     )
 }
 
-struct Rig {
-    app: tauri::App<MockRuntime>,
-    host: Served,
+pub(in crate::features::server) struct Rig {
+    pub(in crate::features::server) app: tauri::App<MockRuntime>,
+    pub(in crate::features::server) host: Served,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     _dir: tempfile::TempDir,
@@ -57,8 +57,14 @@ impl Drop for Rig {
 }
 
 fn rig() -> Rig {
+    rig_on(|| Some(Served::new())).unwrap()
+}
+
+/// `host` is made under the lock: a host holds locks of its own, and two tests that took them the other
+/// way round would wait for each other.
+pub(in crate::features::server) fn rig_on(host: impl FnOnce() -> Option<Served>) -> Option<Rig> {
     let one = app_lock();
-    let host = Served::new();
+    let host = host()?;
     let app = server_app_with(&[&crate::features::agent::Agent]);
     let dir = tempfile::tempdir().unwrap();
     let claude = dir.path().join("claude");
@@ -89,14 +95,14 @@ fn rig() -> Rig {
     );
     let (address, stop, thread) = listen(control, &identity);
     put_host(&app, &address, &identity.host_id, &token, &identity.pin).unwrap();
-    Rig {
+    Some(Rig {
         app,
         host,
         stop: Some(stop),
         thread: Some(thread),
         _dir: dir,
         _one: one,
-    }
+    })
 }
 
 fn args(more: Value) -> Value {
@@ -107,16 +113,16 @@ fn args(more: Value) -> Value {
 }
 
 impl Rig {
-    fn read(&self) -> Value {
+    pub(in crate::features::server) fn read(&self) -> Value {
         call(&self.app, "server_mcp_read", args(json!({}))).unwrap()["servers"].clone()
     }
 
-    fn send(&self, servers: &[&str]) -> Result<Value, String> {
+    pub(in crate::features::server) fn send(&self, servers: &[&str]) -> Result<Value, String> {
         let args = args(json!({"servers": servers}));
         call(&self.app, "server_mcp_send", args)
     }
 
-    fn close(&self) {
+    pub(in crate::features::server) fn close(&self) {
         call(&self.app, "server_mcp_close", json!({"id": "host-1"})).unwrap();
     }
 
@@ -159,7 +165,7 @@ fn the_desktops_servers_go_to_the_host_with_the_values_it_was_given() {
     crate::logging::test_logger();
     let servers = r.read();
     let asks = |known: bool| json!([{"name": "header.Authorization", "label": "Authorization", "known": known, "check": false}]);
-    let row = |name: &str, target: &str, enabled: bool, reason: Value, asks: Value| json!({"name": name, "target": target, "here": true, "enabled": enabled, "reason": reason, "asks": asks, "there": null});
+    let row = |name: &str, target: &str, enabled: bool, reason: Value, asks: Value| json!({"name": name, "target": target, "here": true, "enabled": enabled, "reason": reason, "asks": asks, "there": null, "signIn": null, "signInError": null});
     let notes = row("notes", "mcp.example.test", true, Value::Null, asks(false));
     let off = row("off one", "off.example.test", false, Value::Null, json!([]));
     let mail = row(

@@ -1117,6 +1117,77 @@ pub fn encode_set_permission_mode(request_id: &str, mode: AgentPermissionMode) -
     .to_string()
 }
 
+/// What Claude is asked about the MCP servers it has (`fixtures/k-k11-mcp-sign-in.json`).
+pub enum McpRequest<'a> {
+    Status,
+    /// Answers `authUrl`; the browser comes back to `redirect`. Claude listens nowhere for it.
+    Authenticate {
+        server: &'a str,
+        redirect: &'a str,
+    },
+    /// `url`: the whole address the browser came back to.
+    Callback {
+        server: &'a str,
+        url: &'a str,
+    },
+    Reconnect {
+        server: &'a str,
+    },
+}
+
+pub fn encode_mcp_request(request_id: &str, request: &McpRequest<'_>) -> String {
+    let request = match request {
+        McpRequest::Status => json!({"subtype":"mcp_status"}),
+        McpRequest::Authenticate { server, redirect } => {
+            json!({"subtype":"mcp_authenticate","serverName":server,"redirectUri":redirect})
+        }
+        McpRequest::Callback { server, url } => {
+            json!({"subtype":"mcp_oauth_callback_url","serverName":server,"callbackUrl":url})
+        }
+        McpRequest::Reconnect { server } => json!({"subtype":"mcp_reconnect","serverName":server}),
+    };
+    json!({"type":"control_request","request_id":request_id,"request":request}).to_string()
+}
+
+/// The answer to a control request. An error is its code, empty without one: its text can hold an
+/// address and is dropped here.
+#[derive(Clone, PartialEq)]
+pub struct ControlAnswer {
+    pub request_id: String,
+    pub result: Result<Value, String>,
+}
+
+/// `None` for any other line.
+pub fn parse_control_answer(line: &str) -> Option<ControlAnswer> {
+    let mut v: Value = serde_json::from_str(line).ok()?;
+    if v["type"] != "control_response" {
+        return None;
+    }
+    let answer = &mut v["response"];
+    let result = if answer["subtype"] == "success" {
+        Ok(answer["response"].take())
+    } else {
+        Err(str_of(answer, "error_code").unwrap_or_default().to_string())
+    };
+    Some(ControlAnswer {
+        request_id: str_of(answer, "request_id")?.to_string(),
+        result,
+    })
+}
+
+/// The servers of a [`McpRequest::Status`] answer: names and states only.
+pub fn parse_mcp_status(answer: &Value) -> Vec<McpServerStatus> {
+    let servers = answer["mcpServers"].as_array().into_iter().flatten();
+    let status = |s: &Value| {
+        Some(McpServerStatus {
+            name: str_of(s, "name")?.to_string(),
+            status: McpState::parse(str_of(s, "status")?),
+            in_process: false,
+        })
+    };
+    servers.filter_map(status).collect()
+}
+
 /// `set_model` control request. `None` asks for the CLI's default (verified: the CLI answers
 /// `success` with `response.model` set to the resolved id; a refused model is an `error` response
 /// carrying `error_code` and the model it kept).
@@ -1392,8 +1463,8 @@ pub(super) fn is_safe_value(s: &str) -> bool {
     !s.is_empty() && !s.starts_with('-') && !s.contains('\0') && !s.contains('\n')
 }
 
-/// The flags of every one-shot `claude -p` call (the chat title, the model list): nothing saved to
-/// the CLI's session history, no tools, no setting files, no skills and no MCP servers loaded. One
+/// The flags of every `claude -p` call that is no chat (the title, the model list, the MCP servers of a
+/// Writer server): nothing saved to the CLI's session history, no tools, no setting files, no skills and no MCP servers loaded. One
 /// list so a call can never be missing one.
 const ONE_SHOT_HYGIENE: [&str; 7] = [
     "--no-session-persistence",
@@ -1438,6 +1509,12 @@ const MODELS_REQUEST_ID: &str = "models";
 /// session history and no setting files, skills or MCP servers loaded. No user message is ever
 /// written, so there is no turn and no token spent. Verified against claude 2.1.353.
 pub fn build_models_args() -> Vec<String> {
+    build_control_args()
+}
+
+/// A process that is only asked control requests. The MCP servers it is given after these arguments
+/// are the only ones it has (`claude_signin`).
+pub fn build_control_args() -> Vec<String> {
     [
         "-p",
         "--input-format",

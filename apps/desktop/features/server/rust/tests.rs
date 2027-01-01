@@ -1282,6 +1282,9 @@ fn desktop_control_budgets_match_the_host_command_descriptors() {
         ("secrets.import", control::SECRETS_IMPORT),
         ("mcp.list", control::MCP_LIST),
         ("mcp.set", control::MCP_SET),
+        ("mcp.auth.start", control::MCP_AUTH),
+        ("mcp.auth.finish", control::MCP_AUTH),
+        ("mcp.auth.cancel", control::MCP_AUTH_CANCEL),
     ];
     for (cmd, budget) in budgets {
         let host = crate::control::commands::find(cmd)

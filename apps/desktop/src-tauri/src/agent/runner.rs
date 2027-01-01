@@ -20,7 +20,6 @@ use super::chat_store::{self, id8};
 use super::config_sync::{self, Decision, McpWatch, Msg, Reason, StaleView};
 use super::events::*;
 use super::files::Outgoing;
-use super::mcp_menu::Switches;
 use super::permission_update::{allow_rules, updated_permissions};
 use super::ports::{AgentPorts, ChatSessionInfo, FreshStart};
 use super::route_memory;
@@ -1057,6 +1056,13 @@ impl Session {
         self.live.load(Ordering::SeqCst)
     }
 
+    /// Someone signed in to `server`, an MCP server of this chat's backend ([`Transport::reconnect_mcp`]).
+    pub(crate) fn reconnect_mcp(&self, server: &str) {
+        if self.is_live() {
+            self.transport.reconnect_mcp(server);
+        }
+    }
+
     /// The chat runs a process of its own, counted against the window's limit
     /// (`Transport::holds_own_process`).
     pub(crate) fn holds_own_process(&self) -> bool {
@@ -1578,11 +1584,9 @@ impl Session {
         launch: &'a LaunchConfig,
         shared: &Shared,
     ) -> std::borrow::Cow<'a, LaunchConfig> {
-        let Some(spec) = self.backend.ops().mcp_switches() else {
+        let Some(switches) = shared.mcp_switches(&self.label, &self.backend) else {
             return std::borrow::Cow::Borrowed(launch);
         };
-        let switched = shared.ports.settings().list(&self.label, spec.setting);
-        let switches = Switches::new(&spec, switched);
         let denied = switches.denied();
         let port = shared.ports.mcp_servers();
         let given = port.launch(&self.backend, &|name| switches.on(name));

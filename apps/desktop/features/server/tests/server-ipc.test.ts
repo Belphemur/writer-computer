@@ -131,6 +131,29 @@ describeFeatureIpc({
       call: () => ipc.mcpSend("h1", "claude", ["notes"]),
       args: { id: "h1", backend: "claude", servers: ["notes"] },
     },
+    ...Object.fromEntries(
+      (
+        [
+          ["server_mcp_sign_in", ipc.mcpSignIn],
+          ["server_mcp_sign_in_cancel", ipc.mcpSignInCancel],
+        ] as const
+      ).map(([command, call]) => [
+        command,
+        {
+          call: () => call("h1", "claude", "notes"),
+          args: { id: "h1", backend: "claude", server: "notes" },
+        },
+      ]),
+    ),
+    server_mcp_sign_in_answer: {
+      call: () => ipc.mcpSignInAnswer("h1", "claude", "notes", "http://localhost/?code=c"),
+      args: {
+        id: "h1",
+        backend: "claude",
+        server: "notes",
+        address: "http://localhost/?code=c",
+      },
+    },
     server_mcp_close: { call: () => ipc.mcpClose("h1"), args: { id: "h1" } },
     server_credentials_put: {
       call: () => ipc.credentialsPut("h1", "claude", "oauth-token", "secret1"),

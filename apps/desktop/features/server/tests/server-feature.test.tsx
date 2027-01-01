@@ -25,6 +25,7 @@ const ipc = vi.hoisted(() => ({
   mcpEnter: vi.fn(),
   mcpSend: vi.fn(),
   mcpClose: vi.fn(),
+  listenMcpSignIn: vi.fn(),
   testConnection: vi.fn(),
   hostInfo: vi.fn(),
   pair: vi.fn(),
@@ -157,6 +158,7 @@ beforeEach(() => {
     unchecked: null,
   });
   ipc.mcpClose.mockResolvedValue(null);
+  ipc.listenMcpSignIn.mockResolvedValue(() => {});
   ipc.hostsList.mockResolvedValue([]);
   ipc.setups.mockResolvedValue([]);
   ipc.dockerInfo.mockResolvedValue({ found: false, contexts: [] });

@@ -1,0 +1,301 @@
+{
+ "note": "claude 2.1.358, `-p --input-format stream-json --output-format stream-json --verbose`, the one-shot hygiene flags and --mcp-config, against a local fake OAuth provider; sandboxed, temporary home, no login of a user. Ids, codes, states and ports are made up; the answer of initialize is emptied. Recorded 2027-01-01.",
+ "exchanges": [
+  {
+   "ask": {
+    "type": "control_request",
+    "request_id": "q1",
+    "request": {
+     "subtype": "initialize"
+    }
+   },
+   "answer": {
+    "type": "control_response",
+    "response": {
+     "subtype": "success",
+     "request_id": "q1",
+     "response": {},
+     "pending_permission_requests": [],
+     "pending_user_dialog_requests": []
+    }
+   }
+  },
+  {
+   "ask": {
+    "type": "control_request",
+    "request_id": "q2",
+    "request": {
+     "subtype": "mcp_status"
+    }
+   },
+   "answer": {
+    "type": "control_response",
+    "response": {
+     "subtype": "success",
+     "request_id": "q2",
+     "response": {
+      "mcpServers": [
+       {
+        "name": "fake",
+        "status": "pending",
+        "config": {
+         "type": "http",
+         "url": "http://127.0.0.1:42000/mcp"
+        },
+        "transport": "http",
+        "scope": "dynamic",
+        "source": "dynamic"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "ask": {
+    "type": "control_request",
+    "request_id": "q3",
+    "request": {
+     "subtype": "mcp_status"
+    }
+   },
+   "answer": {
+    "type": "control_response",
+    "response": {
+     "subtype": "success",
+     "request_id": "q3",
+     "response": {
+      "mcpServers": [
+       {
+        "name": "fake",
+        "status": "needs-auth",
+        "config": {
+         "type": "http",
+         "url": "http://127.0.0.1:42000/mcp"
+        },
+        "transport": "http",
+        "scope": "dynamic",
+        "source": "dynamic"
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "ask": {
+    "type": "control_request",
+    "request_id": "q4",
+    "request": {
+     "subtype": "mcp_authenticate",
+     "serverName": "fake",
+     "redirectUri": "http://localhost:41999/callback"
+    }
+   },
+   "answer": {
+    "type": "control_response",
+    "response": {
+     "subtype": "success",
+     "request_id": "q4",
+     "response": {
+      "authUrl": "http://127.0.0.1:42000/authorize?response_type=code&client_id=client-id-1&code_challenge=<redacted>&code_challenge_method=S256&redirect_uri=http%3A%2F%2Flocalhost%3A41999%2Fcallback&state=state-1&scope=tools&resource=http%3A%2F%2F127.0.0.1%3A42000%2Fmcp",
+      "requiresUserAction": true,
+      "callbackExpected": true,
+      "redirectScheme": "custom",
+      "state": "state-1"
+     }
+    }
+   }
+  },
+  {
+   "ask": {
+    "type": "control_request",
+    "request_id": "q5",
+    "request": {
+     "subtype": "mcp_oauth_callback_url",
+     "serverName": "fake",
+     "callbackUrl": "http://localhost:41999/callback?code=code-1&state=another"
+    }
+   },
+   "answer": {
+    "type": "control_response",
+    "response": {
+     "subtype": "error",
+     "request_id": "q5",
+     "error": "Callback URL not accepted: it belongs to a different sign-in attempt (OAuth state mismatch) or carries no authorization code. The sign-in in progress is still waiting; submit the redirect URL from its own browser page."
+    }
+   }
+  },
+  {
+   "ask": {
+    "type": "control_request",
+    "request_id": "q6",
+    "request": {
+     "subtype": "mcp_oauth_callback_url",
+     "serverName": "fake",
+     "callbackUrl": "http://localhost:41999/callback?code=code-1&state=state-1"
+    }
+   },
+   "answer": {
+    "type": "control_response",
+    "response": {
+     "subtype": "success",
+     "request_id": "q6"
+    }
+   }
+  },
+  {
+   "ask": {
+    "type": "control_request",
+    "request_id": "q7",
+    "request": {
+     "subtype": "mcp_reconnect",
+     "serverName": "fake"
+    }
+   },
+   "answer": {
+    "type": "control_response",
+    "response": {
+     "subtype": "success",
+     "request_id": "q7"
+    }
+   }
+  },
+  {
+   "ask": {
+    "type": "control_request",
+    "request_id": "q8",
+    "request": {
+     "subtype": "mcp_status"
+    }
+   },
+   "answer": {
+    "type": "control_response",
+    "response": {
+     "subtype": "success",
+     "request_id": "q8",
+     "response": {
+      "mcpServers": [
+       {
+        "name": "fake",
+        "status": "connected",
+        "serverInfo": {
+         "name": "fake",
+         "version": "1"
+        },
+        "config": {
+         "type": "http",
+         "url": "http://127.0.0.1:42000/mcp"
+        },
+        "transport": "http",
+        "scope": "dynamic",
+        "source": "dynamic",
+        "tools": [
+         {
+          "name": "ping",
+          "annotations": {}
+         }
+        ]
+       }
+      ]
+     }
+    }
+   }
+  },
+  {
+   "ask": {
+    "type": "control_request",
+    "request_id": "q9",
+    "request": {
+     "subtype": "mcp_oauth_callback_url",
+     "serverName": "fake",
+     "callbackUrl": "http://localhost:41999/callback?code=code-1&state=state-1"
+    }
+   },
+   "answer": {
+    "type": "control_response",
+    "response": {
+     "subtype": "error",
+     "request_id": "q9",
+     "error": "No active OAuth flow for server: fake"
+    }
+   }
+  },
+  {
+   "ask": {
+    "type": "control_request",
+    "request_id": "q10",
+    "request": {
+     "subtype": "mcp_authenticate",
+     "serverName": "not there"
+    }
+   },
+   "answer": {
+    "type": "control_response",
+    "response": {
+     "subtype": "error",
+     "request_id": "q10",
+     "error": "Server not found: not there"
+    }
+   }
+  },
+  {
+   "ask": {
+    "type": "control_request",
+    "request_id": "q11",
+    "request": {
+     "subtype": "mcp_reconnect",
+     "serverName": "not there"
+    }
+   },
+   "answer": {
+    "type": "control_response",
+    "response": {
+     "subtype": "error",
+     "request_id": "q11",
+     "error": "Server not found: not there"
+    }
+   }
+  },
+  {
+   "ask": {
+    "type": "control_request",
+    "request_id": "q12",
+    "request": {
+     "subtype": "no_such_request"
+    }
+   },
+   "answer": {
+    "type": "control_response",
+    "response": {
+     "subtype": "error",
+     "request_id": "q12",
+     "error": "Unsupported control request subtype: no_such_request",
+     "error_code": "unsupported_request"
+    }
+   }
+  }
+ ],
+ "no client id, no registration": [
+  {
+   "ask": {
+    "type": "control_request",
+    "request_id": "q4",
+    "request": {
+     "subtype": "mcp_authenticate",
+     "serverName": "fake",
+     "redirectUri": "http://localhost:41999/callback"
+    }
+   },
+   "answer": {
+    "type": "control_response",
+    "response": {
+     "subtype": "error",
+     "request_id": "q4",
+     "error": "SDK auth failed: Incompatible auth server: does not support dynamic client registration",
+     "error_code": "mcp_client_registration_unavailable"
+    }
+   }
+  }
+ ]
+}

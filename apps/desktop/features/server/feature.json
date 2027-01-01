@@ -37,6 +37,9 @@
       "server_mcp_enter",
       "server_mcp_send",
       "server_mcp_close",
+      "server_mcp_sign_in",
+      "server_mcp_sign_in_answer",
+      "server_mcp_sign_in_cancel",
       "server_forward_login",
       "server_login_stop",
       "server_login_input",
@@ -95,7 +98,8 @@
       "server:remote-progress",
       "server:chat-moved",
       "server:chat-returned",
-      "server:hosts-changed"
+      "server:hosts-changed",
+      "server:mcp-sign-in"
     ],
     "hooks": ["start", "onWorkspaceClose"]
   },

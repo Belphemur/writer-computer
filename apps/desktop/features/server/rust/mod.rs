@@ -14,7 +14,9 @@ mod followed_cards;
 mod followed_send;
 mod git_setup;
 mod login;
+mod loopback;
 mod mcp_setup;
+pub(crate) mod mcp_signin;
 mod questions;
 mod remote_setup;
 mod secret_send;
@@ -69,7 +71,9 @@ fn start_in<R: Runtime>(app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), 
     });
     scope.manage(remote_setup::RemoteChecks::new(scope.spawner()));
     scope.manage(followed_send::Sends::default());
-    let drafts = scope.manage(mcp_setup::Drafts::default());
+    let browser = std::sync::Arc::new(crate::system_open::open_url);
+    let signs = mcp_signin::SignIns::new(scope.spawner(), browser);
+    let drafts = scope.manage(mcp_setup::Drafts::new(signs));
     let weak_drafts = std::sync::Arc::downgrade(&drafts);
     scope.on_stop(move || {
         if let Some(drafts) = weak_drafts.upgrade() {

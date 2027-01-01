@@ -244,7 +244,10 @@ fn a_list_is_what_it_says_it_is() {
             .unwrap()
     };
     std::fs::write(h.served.data.join(FILE), "{").unwrap();
-    assert_eq!(ask(&h), json!({"servers": [], "damaged": true}));
+    assert_eq!(
+        ask(&h),
+        json!({"servers": [], "can_check": true, "damaged": true})
+    );
     set(&h, given(&program)).unwrap();
     assert_eq!(ask(&h).get("damaged"), None);
 

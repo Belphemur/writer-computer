@@ -245,6 +245,22 @@ pub fn send_mcp_servers(
     confirm.confirm("Writer servers", &message, yes)
 }
 
+/// A new sign-in of `agent` to the MCP server `name` on the paired server `(its name, its address)`,
+/// which works with the one it has: its program gives that up before it asks for another.
+pub fn sign_in_again(
+    confirm: &dyn Confirm,
+    (server, address): (&str, &str),
+    agent: &str,
+    name: &str,
+) -> bool {
+    let message = format!(
+        "{} is connected for {agent} on {} at {address}. Its sign-in is lost now, also when you do not finish the new one.",
+        listed(&[name]),
+        quoted(server)
+    );
+    confirm.confirm("Writer servers", &message, "Sign in again")
+}
+
 /// The "Grant" of a request card for a secret that already exists, for the chat's `project`.
 pub fn grant_from_card(
     store: &PluginSecrets,
@@ -669,6 +685,18 @@ mod tests {
         assert!(!many.contains(&long));
         let no = fake(false);
         assert!(!send_mcp_servers(&no, to, "OpenCode", (&["a"], 0), &[]));
+    }
+
+    #[test]
+    fn signing_in_again_says_what_is_lost() {
+        let (yes, no) = (fake(true), fake(false));
+        let to = ("Box", "box:8443");
+        assert!(sign_in_again(&yes, to, "Claude Code", "a\n\"b"));
+        assert_eq!(
+            yes.asked.lock()[0],
+            r#""a \"b" is connected for Claude Code on "Box" at box:8443. Its sign-in is lost now, also when you do not finish the new one."#
+        );
+        assert!(!sign_in_again(&no, to, "Claude Code", "a"));
     }
 
     #[test]

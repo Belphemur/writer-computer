@@ -346,7 +346,7 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 42] = [
+static TABLE: [&'static dyn Endpoint; 45] = [
     &HOST_INFO,
     &HOST_ACCEPT,
     &VAULT_INFO,
@@ -359,6 +359,9 @@ static TABLE: [&'static dyn Endpoint; 42] = [
     &super::secrets_import::SECRETS_IMPORT,
     &super::mcp::MCP_LIST,
     &super::mcp::MCP_SET,
+    &super::mcp::MCP_AUTH_START,
+    &super::mcp::MCP_AUTH_FINISH,
+    &super::mcp::MCP_AUTH_CANCEL,
     &CREDENTIALS_PUT,
     &CREDENTIALS_STATUS,
     &CREDENTIALS_DELETE,

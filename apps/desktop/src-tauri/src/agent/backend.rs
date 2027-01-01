@@ -17,6 +17,7 @@ use super::claude_stream::{build_models_args, encode_models_request, parse_model
 use super::config_sync::{McpProbe, ProbeTarget, MCP_LIST_TIMEOUT};
 use super::env;
 use super::events::McpServerStatus;
+use super::mcp_auth::{Begun, Failure, GivenNow, SignInAsk};
 use super::mcp_menu::{Applies, SwitchSpec};
 use super::mcp_servers::ReadServer;
 use super::mcp_wiring::ToolsAdapter;
@@ -265,10 +266,26 @@ pub trait BackendOps: Send + Sync {
         Err("it does not say what its MCP servers are".into())
     }
 
-    /// Are the servers a desktop gave this server in [`BackendOps::mcp_list`]? Not where they are an
-    /// argument of each chat.
-    fn mcp_list_has_given(&self) -> bool {
+    /// Can the program say how the servers a desktop gave this server do ([`BackendOps::mcp_check`])?
+    fn mcp_can_check(&self) -> bool {
         false
+    }
+
+    /// How those do, asked now: where they are an argument of each chat, with the same one (`given`).
+    /// Blocking, and starts them.
+    fn mcp_check(
+        &self,
+        ctx: &HelperCtx<'_>,
+        _given: GivenNow<'_>,
+        probe: &dyn McpProbe,
+    ) -> Result<Vec<McpServerStatus>, String> {
+        self.mcp_list(ctx, probe)
+    }
+
+    /// Starts signing in to one of those servers; the answer is given to what comes back
+    /// (`mcp_auth::SignIn`). The program keeps the sign-in, where every chat of it finds it. Blocking.
+    fn mcp_auth_start(&self, _ctx: &HelperCtx<'_>, _ask: &SignInAsk<'_>) -> Result<Begun, Failure> {
+        Err(Failure::Unsupported)
     }
 
     /// The servers a desktop gave this server were replaced, and their values with them. For a
@@ -474,6 +491,24 @@ impl BackendOps for ClaudeOps {
     ) -> Result<Vec<ReadServer>, String> {
         let marks = ClaudeAdapter.reference_marks();
         super::claude_mcp::definitions(marks, &mcp_target(ctx), ctx.spawner, probe)
+    }
+
+    fn mcp_can_check(&self) -> bool {
+        true
+    }
+
+    /// Its own `mcp list` knows its config files only: the servers of a desktop are arguments.
+    fn mcp_check(
+        &self,
+        ctx: &HelperCtx<'_>,
+        given: GivenNow<'_>,
+        _probe: &dyn McpProbe,
+    ) -> Result<Vec<McpServerStatus>, String> {
+        super::claude_signin::check(ctx, given)
+    }
+
+    fn mcp_auth_start(&self, ctx: &HelperCtx<'_>, ask: &SignInAsk<'_>) -> Result<Begun, Failure> {
+        super::claude_signin::start(ctx, ask)
     }
 
     fn connect(&self, init: TransportInit) -> Result<Arc<dyn Transport>, String> {

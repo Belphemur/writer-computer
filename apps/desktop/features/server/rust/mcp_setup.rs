@@ -11,10 +11,11 @@
 use super::commands::Target;
 use super::connections::app_sessions;
 use super::control::{MCP_LIST, MCP_SET};
+use super::mcp_signin::{McpSignIn, SignIns};
 use super::secret_send::said;
 use crate::agent::backend::{with_ctx, Backend};
 use crate::agent::mcp_menu::Switches;
-use crate::agent::mcp_servers::{check_value, ReadServer, SecretRef, SentValue};
+use crate::agent::mcp_servers::{check_value, McpTransport, ReadServer, SecretRef, SentValue};
 use crate::agent::session::AgentSessions;
 use crate::commands::blocking;
 use crate::commands::confirm::ConfirmPort;
@@ -67,6 +68,10 @@ pub struct McpSetupServer {
     pub asks: Vec<McpAsk>,
     /// `None`: the server does not have it.
     pub there: Option<McpThere>,
+    /// `None`: there is no sign-in to make.
+    pub sign_in: Option<McpSignIn>,
+    /// Why the last one came to nothing.
+    pub sign_in_error: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, specta::Type)]
@@ -84,10 +89,10 @@ pub struct McpSetup {
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
-struct Key {
-    window: String,
-    host: String,
-    backend: String,
+pub(super) struct Key {
+    pub(super) window: String,
+    pub(super) host: String,
+    pub(super) backend: String,
 }
 
 struct Draft {
@@ -104,20 +109,29 @@ struct Draft {
 }
 
 /// The answer to anything about a step that was closed, or opened again since.
-fn gone() -> AppError {
+pub(super) fn gone() -> AppError {
     AppError::Refused("This list was closed. Nothing was sent.".into())
 }
 
-#[derive(Default)]
 pub(super) struct Drafts {
     open: Mutex<HashMap<Key, Draft>>,
     serials: std::sync::atomic::AtomicU64,
     /// One read of an agent's program at a time: a step that is opened again and again starts no
     /// second row of its processes.
     reading: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    pub(super) signs: SignIns,
 }
 
 impl Drafts {
+    pub(super) fn new(signs: SignIns) -> Self {
+        Self {
+            open: Mutex::default(),
+            serials: Default::default(),
+            reading: Mutex::default(),
+            signs,
+        }
+    }
+
     fn begin(&self, key: &Key) -> u64 {
         use std::sync::atomic::Ordering;
         let serial = self.serials.fetch_add(1, Ordering::SeqCst);
@@ -146,6 +160,48 @@ impl Drafts {
         draft.map(work).ok_or_else(gone)
     }
 
+    /// What the page shows of it once `work` was done, with the sign-ins that are under way.
+    fn show(
+        &self,
+        key: &Key,
+        serial: Option<u64>,
+        work: impl FnOnce(&mut Draft),
+    ) -> Result<McpSetup, AppError> {
+        let setup = self.with(key, serial, |draft| {
+            work(draft);
+            draft.view()
+        })?;
+        Ok(self.signs.show(key, setup))
+    }
+
+    pub(super) fn view(&self, key: &Key) -> Result<McpSetup, AppError> {
+        self.show(key, None, |_| ())
+    }
+
+    /// The server the step was opened for. `None`: it is being read.
+    pub(super) fn target(&self, key: &Key) -> Result<Option<Target>, AppError> {
+        self.with(key, None, |draft| draft.target.clone())
+    }
+
+    /// `(host, backend, server)` is in `state` now, wherever it is shown.
+    pub(super) fn set_state(
+        &self,
+        (host, backend, server): (&str, &str, &str),
+        state: McpServerState,
+    ) {
+        let mut open = self.open.lock();
+        let of_it = open
+            .iter_mut()
+            .filter(|(key, _)| key.host == host && key.backend == backend);
+        for (_, draft) in of_it {
+            let listed = draft.there.servers.iter_mut();
+            for listed in listed.filter(|l| l.name == server) {
+                listed.state = state;
+                listed.reason = None;
+            }
+        }
+    }
+
     fn turn(&self, backend: &str) -> Arc<Mutex<()>> {
         let mut reading = self.reading.lock();
         Arc::clone(reading.entry(backend.to_string()).or_default())
@@ -154,12 +210,30 @@ impl Drafts {
     /// The feature stops: whatever was typed is forgotten.
     pub(super) fn clear(&self) {
         self.open.lock().clear();
+        self.signs.clear();
     }
 
-    /// Forgets what the steps of `window` hold, or those of one server.
+    /// Forgets what the steps of `window` hold, or those of one server. A sign-in goes on without its
+    /// step, and not without its window.
     pub(super) fn close(&self, window: &str, host: Option<&str>) {
         let of_it = |key: &Key| key.window == window && host.is_none_or(|h| h == key.host);
         self.open.lock().retain(|key, _| !of_it(key));
+        match host {
+            Some(host) => self.signs.forget(host),
+            None => self.signs.close_window(window),
+        }
+    }
+}
+
+/// What to do about the sign-in of a server of the list. One that works with a key of its own has none
+/// to make again.
+fn sign_in_of(listed: &McpListedServer) -> Option<McpSignIn> {
+    let own_key = |value: &SecretRef| value.as_str().eq_ignore_ascii_case("header.Authorization");
+    match listed.state {
+        _ if listed.transport == McpTransport::Stdio => None,
+        McpServerState::NeedsAuth => Some(McpSignIn::Offer),
+        McpServerState::Connected if !listed.stored.iter().any(own_key) => Some(McpSignIn::Again),
+        _ => None,
     }
 }
 
@@ -178,12 +252,10 @@ impl Draft {
     }
 
     fn view(&self) -> McpSetup {
-        let there = |name: &str| {
-            let listed = self.there.servers.iter().find(|l| l.name == name)?;
-            Some(McpThere {
-                state: listed.state,
-                reason: listed.reason.clone(),
-            })
+        let listed = |name: &str| self.there.servers.iter().find(|l| l.name == name);
+        let there = |listed: &McpListedServer| McpThere {
+            state: listed.state,
+            reason: listed.reason.clone(),
         };
         let here = self.here.iter().map(|(server, hidden)| {
             let (hides, kept) = (server.hidden(), self.kept(server));
@@ -200,7 +272,9 @@ impl Draft {
                 enabled: server.def.enabled,
                 reason: server.not_sent.clone(),
                 asks: asks.collect(),
-                there: there(&server.def.name),
+                there: listed(&server.def.name).map(there),
+                sign_in: listed(&server.def.name).and_then(sign_in_of),
+                sign_in_error: None,
             }
         });
         let is_here = |name: &str| self.here.iter().any(|(s, _)| s.def.name == name);
@@ -212,7 +286,9 @@ impl Draft {
             enabled: false,
             reason: None,
             asks: Vec::new(),
-            there: there(&l.name),
+            there: Some(there(l)),
+            sign_in: sign_in_of(l),
+            sign_in_error: None,
         });
         McpSetup {
             servers: here.chain(only_there).collect(),
@@ -252,12 +328,12 @@ impl Draft {
     }
 }
 
-fn drafts_of<R: Runtime>(app: &AppHandle<R>) -> Result<Arc<Drafts>, AppError> {
+pub(super) fn drafts_of<R: Runtime>(app: &AppHandle<R>) -> Result<Arc<Drafts>, AppError> {
     crate::features::state_of::<R, Drafts>(app, "server")
         .ok_or_else(|| AppError::Refused("the server feature is not running".into()))
 }
 
-fn agent_of<R: Runtime>(
+pub(super) fn agent_of<R: Runtime>(
     app: &AppHandle<R>,
     id: &str,
 ) -> Result<(Arc<AgentSessions>, Arc<Backend>), AppError> {
@@ -329,18 +405,17 @@ fn read<R: Runtime>(app: &AppHandle<R>, key: &Key, serial: u64) -> Result<McpSet
         Ok(here) => (here, None),
         Err(why) => (Vec::new(), Some(why.to_string())),
     };
-    drafts.with(key, Some(serial), |draft| {
+    drafts.show(key, Some(serial), |draft| {
         draft.unread = unread;
         let with_hidden = |server: ReadServer| {
             let hidden = server.hidden();
             (server, hidden)
         };
         draft.here = here.into_iter().map(with_hidden).collect();
-        draft.view()
     })
 }
 
-fn key_of<R: Runtime>(webview: &Webview<R>, host: String, backend: String) -> Key {
+pub(super) fn key_of<R: Runtime>(webview: &Webview<R>, host: String, backend: String) -> Key {
     Key {
         window: webview.label().to_string(),
         host,
@@ -370,7 +445,7 @@ pub async fn server_mcp_view<R: Runtime>(
     webview: Webview<R>,
     app: AppHandle<R>,
 ) -> Result<McpSetup, AppError> {
-    drafts_of(&app)?.with(&key_of(&webview, id, backend), None, |d| d.view())
+    drafts_of(&app)?.view(&key_of(&webview, id, backend))
 }
 
 /// Asks the server how each does now: its agent may start them for it.
@@ -386,10 +461,7 @@ pub async fn server_mcp_check<R: Runtime>(
         let drafts = drafts_of(&app)?;
         let (serial, target) = drafts.with(&key, None, |d| (d.serial, d.target.clone()))?;
         let there = list(&app, &target.ok_or_else(gone)?, &key.backend, true)?;
-        drafts.with(&key, Some(serial), |draft| {
-            draft.there = there;
-            draft.view()
-        })
+        drafts.show(&key, Some(serial), |draft| draft.there = there)
     })
     .await
 }
@@ -543,14 +615,14 @@ fn deliver<R: Runtime>(
     let reply = now.call_typed::<McpListReply, _>(MCP_SET, "mcp.set", Some(args));
     let reply = reply.map_err(|e| AppError::Refused(said(e, true)))?;
     log::info!(target: "server", "mcp servers sent (servers={}, values={})", goes.0.len(), goes.1);
+    drafts.signs.replaced(&key.host, &key.backend);
     drafts
-        .with(key, Some(serial), |draft| {
+        .show(key, Some(serial), |draft| {
             draft.there = reply;
             // "Kept until you press Send": what was typed is on the server now
             for (server, hidden) in &mut draft.here {
                 hidden.iter().for_each(|name| server.forget(name));
             }
-            draft.view()
         })
         .map(Some)
 }
@@ -586,4 +658,4 @@ pub async fn server_mcp_close<R: Runtime>(
 
 #[cfg(test)]
 #[path = "mcp_setup_tests.rs"]
-mod tests;
+pub(super) mod tests;
