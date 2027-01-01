@@ -1821,8 +1821,9 @@ pub fn flush_host_chat(
     Ok(())
 }
 
-/// Notify whichever live host feature owns `chat_id` that a control-channel chat action changed
-/// its note (archive/delete, marked as Writer's own write). No feature names are read here.
+/// Notify whichever live host feature owns `chat_id` that a control command changed its note
+/// (archive, delete, a chat given to this host; marked as Writer's own write). No feature names are
+/// read here.
 pub fn host_chat_changed(host: &dyn Host, chat_id: &str) {
     let Some(features) = host.features() else {
         return;

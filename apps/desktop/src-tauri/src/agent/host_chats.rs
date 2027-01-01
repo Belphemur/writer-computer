@@ -192,13 +192,14 @@ pub enum ChatNews<'a> {
     /// An event of the chat, after its note took it.
     Event { event: &'a AgentEvent },
     /// A message was taken for the chat: the agent has it, or it waits for the running turn. `origin`
-    /// says by which door it came, `files` how many pictures and PDFs go with it. Told once it is
-    /// certain, so an event of its turn can be heard just before.
+    /// says by which door it came, `files` what goes with it, one kind for each. Told once it is
+    /// certain, so an event of its turn can be heard just before, and once for a message however often
+    /// it is sent again ([`HostChats::send`]).
     Sent {
         origin: SessionOrigin,
         message_id: &'a str,
         text: &'a str,
-        files: usize,
+        files: &'a [FileKind],
     },
     /// The chat is not being saved (`Some`, said once), or it is again.
     Saving(Option<&'a ChatStoreError>),
@@ -592,9 +593,27 @@ impl HostChats {
         }));
     }
 
-    /// `sink` hears the chat from now on, also when somebody else sends its messages.
+    /// `sink` hears the chat from now on, whoever sends its messages and whether it runs yet, until
+    /// the chat ends here. The one place a listener comes in.
     pub fn set_sink(&self, chat_id: &str, sink: ChatSink) {
-        self.told.sinks.lock().insert(chat_id.to_string(), sink);
+        let before = self.told.sinks.lock().insert(chat_id.to_string(), sink);
+        // the first to listen may have missed that it is not being saved (a model chosen before the
+        // first message); one that takes over from another has been told
+        if before.is_none() {
+            if let Some(writer) = self.existing_writer() {
+                writer.repeat_unsaved(chat_id);
+            }
+        }
+    }
+
+    /// Nobody hears the chat any more; it goes on.
+    pub fn drop_sink(&self, chat_id: &str) {
+        self.told.sinks.lock().remove(chat_id);
+    }
+
+    /// Whether somebody hears the chat.
+    pub fn is_heard(&self, chat_id: &str) -> bool {
+        self.told.sinks.lock().contains_key(chat_id)
     }
 
     /// Write what the chat's note still waits for, now: who reads the note next sees a finished turn
@@ -848,7 +867,10 @@ impl HostChats {
         let ready = self
             .refuse_handed_over(chat)
             .and_then(|()| self.ready(chat, message));
-        let files = ready.as_ref().map_or(0, |message| message.parts.len());
+        let files: Vec<FileKind> = ready
+            .iter()
+            .flat_map(|message| message.parts.iter().map(|part| part.kind))
+            .collect();
         let sent = ready.and_then(|message| {
             #[cfg(test)]
             run(&self.ready_hook);
@@ -861,7 +883,7 @@ impl HostChats {
                 origin,
                 message_id: &id,
                 text: &text,
-                files,
+                files: &files,
             };
             self.told.tell(&chat.chat_id, news);
         }
@@ -887,12 +909,7 @@ impl HostChats {
             return Err(SendRefused::Ended);
         }
         if let Some(sink) = sink {
-            let before = self.told.sinks.lock().insert(chat.chat_id.clone(), sink);
-            // the first to listen may have missed it (a model chosen before the first message); one
-            // that takes over from another has been told
-            if before.is_none() {
-                self.writer(&chat.root).repeat_unsaved(chat_id);
-            }
+            self.set_sink(chat_id, sink);
         }
         let writer = self.open_note(chat);
         self.told_unsent(chat_id);
