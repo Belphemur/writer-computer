@@ -47,6 +47,12 @@ pub enum Media {
     Unsized(Vec<u8>),
     /// A first byte, and then nothing until the client goes.
     Stalled,
+    /// These, with no word of how many they are, and then nothing until the client goes.
+    Endless(Vec<u8>),
+    /// One byte, said to be this many.
+    Says(u64),
+    /// Each answer once, in order; the last one again and again.
+    Turns(Vec<Media>),
 }
 
 pub struct TestApi {
@@ -288,7 +294,11 @@ fn download(
     let media = {
         let mut s = state.lock();
         s.requests.push(format!("GET {path}"));
-        s.media.get(path.rsplit('/').next().unwrap_or("")).cloned()
+        match s.media.get_mut(path.rsplit('/').next().unwrap_or("")) {
+            Some(Media::Turns(turns)) if turns.len() > 1 => Some(turns.remove(0)),
+            Some(Media::Turns(turns)) => turns.first().cloned(),
+            other => other.cloned(),
+        }
     };
     let head = "HTTP/1.1 200 X\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n";
     match media {
@@ -302,11 +312,15 @@ fn download(
         }
         Some(Media::Stalled) => {
             write!(stream, "{head}Content-Length: 1000\r\n\r\nx")?;
-            stream.flush()?;
-            // until the client hangs up
-            let _ = reader.read(&mut [0; 1]);
-            Ok(())
+            until_it_goes(stream, reader)
         }
+        Some(Media::Endless(bytes)) => {
+            write!(stream, "{head}\r\n")?;
+            stream.write_all(&bytes)?;
+            until_it_goes(stream, reader)
+        }
+        Some(Media::Says(size)) => write!(stream, "{head}Content-Length: {size}\r\n\r\nx"),
+        Some(Media::Turns(_)) => unreachable!("no turns in turns"),
         None => {
             let text = r#"{"errcode":"M_NOT_FOUND","error":"no such file"}"#;
             write!(
@@ -317,6 +331,12 @@ fn download(
             )
         }
     }
+}
+
+fn until_it_goes(mut stream: TcpStream, reader: &mut BufReader<TcpStream>) -> std::io::Result<()> {
+    stream.flush()?;
+    let _ = reader.read(&mut [0; 1]);
+    Ok(())
 }
 
 fn reply(

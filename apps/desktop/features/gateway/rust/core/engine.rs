@@ -5,13 +5,13 @@
 //! fake transport and fake agent.
 
 use super::agent::{
-    self, AgentNotification, AgentOpen, AgentPort, AgentSink, ModelAsk, NotAnswered,
+    self, AgentNotification, AgentOpen, AgentPort, AgentSink, ModelAsk, NotAnswered, NotSent,
     OwnershipRequestResult, OWNERSHIP_ASK_TIMEOUT,
 };
 use super::cards::{is_word, refusal, CardKey, CardRef, Effect, RoomCards, Typed};
 use super::commands::{self, Command, Parsed};
 use super::config::{self, keys, GatewayConfig, SettingsWriter};
-use super::incoming::{self, Due, Fetch, Incoming, NotFetched};
+use super::incoming::{self, Due, Fetch, Incoming, Message, NotFetched};
 use super::outbox::{Outbox, Retry};
 use super::policy::{
     self, WindowCounter, PAIRING_ROOM_MAX_MS, PAIR_ATTEMPTS_MAX, PAIR_ATTEMPT_WINDOW_MS,
@@ -31,7 +31,7 @@ use crate::agent::chat_store::{
     self, ChatMeta, ChatStoreError, ExpectedWriter, ListOptions, ListScope, Whereabouts,
     WindowWrites,
 };
-use crate::agent::events::TurnFinishReason;
+use crate::agent::events::{ContextRef, TurnFinishReason};
 use crate::agent::files::{self, FileKind, NewFile};
 use crate::control::protocol::OwnershipRefusal;
 pub use crate::control::protocol::{GatewayStatusData, SasInfo};
@@ -73,6 +73,9 @@ const LOOKS_SECRET_LINE: &str = "Not sent to the agent: that looks like a secret
 const NOT_READ_LINE: &str = "Only text, images and PDFs work here.";
 /// A picture in the control room, where no agent reads it.
 const WRONG_ROOM_LINE: &str = "Send pictures in a chat's room.";
+const TOO_MANY_LINE: &str = "Too many messages; wait a minute.";
+/// The chat has [`incoming::QUEUE_MAX`] messages that wait.
+const QUEUE_FULL_LINE: &str = "Too many messages wait here. Send it again in a moment.";
 /// How a chat or model with nothing chosen reads in a `Current:` line.
 const AGENT_DEFAULT: &str = "agent default";
 
@@ -403,9 +406,16 @@ pub(crate) enum EngineAction {
         /// The event's own ([`incoming::message_id`]): the agent takes each once.
         message_id: String,
         text: String,
-        /// Taken out when it is sent.
-        files: Vec<NewFile>,
+        sender: String,
+        /// The device it came from, when it waited since: whether it is still verified is asked again.
+        waited_from: Option<String>,
         error_room: String,
+    },
+    /// The turn of a message with files has come ([`Incoming::take_message`]). It is sent off the pump:
+    /// each picture is decoded and made smaller first.
+    SendFiles {
+        chat_id: String,
+        job: u64,
     },
     CloseChat {
         chat_id: String,
@@ -482,7 +492,7 @@ pub(crate) enum ActionResult {
     Edit(Result<(), TransportError>),
     Leave(Result<(), TransportError>),
     Agent(Result<(), String>),
-    Sent(Result<(), agent::SendRefused>),
+    Sent(Result<(), NotSent>),
     Card(Result<(), NotAnswered>),
     React(Result<(), TransportError>),
     Setting(Result<(), String>),
@@ -497,9 +507,7 @@ pub(crate) enum ActionResult {
 }
 
 impl EngineIo {
-    /// `action` is as it was afterwards, but for the files of a message: they may be large, and go to
-    /// the agent without a copy.
-    pub(crate) fn execute(&self, action: &mut EngineAction) -> ActionResult {
+    pub(crate) fn execute(&self, action: &EngineAction) -> ActionResult {
         match action {
             EngineAction::Deliver {
                 room, parts, txn, ..
@@ -561,16 +569,20 @@ impl EngineIo {
                 chat_id,
                 message_id,
                 text,
-                files,
+                sender,
+                waited_from,
                 ..
             } => {
                 let message = agent::HostMessage {
                     id: message_id.clone(),
-                    files: std::mem::take(files),
                     ..agent::HostMessage::text(text.as_str())
                 };
-                ActionResult::Sent(self.agent.send(chat_id, message))
+                let sent = still_verified(&*self.transport, sender, waited_from.iter())
+                    .and_then(|()| self.agent.send(chat_id, message).map_err(NotSent::Refused));
+                ActionResult::Sent(sent.map(drop))
             }
+            // see `apply_action`
+            EngineAction::SendFiles { .. } => ActionResult::Unit,
             EngineAction::CloseChat { chat_id } => {
                 self.agent.close_chat(chat_id);
                 ActionResult::Unit
@@ -630,6 +642,28 @@ impl EngineIo {
             ),
         }
     }
+}
+
+/// A message that waited is sent only while every device it came from is verified.
+fn still_verified<'a>(
+    transport: &dyn GatewayTransport,
+    user: &str,
+    devices: impl Iterator<Item = &'a String>,
+) -> Result<(), NotSent> {
+    for device in devices {
+        match transport.device_verified(user, device) {
+            Ok(true) => {}
+            Ok(false) => {
+                log::warn!(target: "gateway", "gateway: a message that waited is from a device no more verified");
+                return Err(NotSent::Dropped);
+            }
+            Err(e) => {
+                let why = agent::SendRefused::Failed(e.kind.class().to_string());
+                return Err(NotSent::Refused(why));
+            }
+        }
+    }
+    Ok(())
 }
 
 const ATTACHMENT_LINE_WINDOW_MS: u64 = 10_000;
@@ -1328,6 +1362,7 @@ impl Engine {
             },
             EngineAction::CreateRoom { invite: user, .. }
             | EngineAction::CheckJoined { user, .. }
+            | EngineAction::SendAgent { sender: user, .. }
             | EngineAction::TrustPairingDevice { user, .. }
             | EngineAction::JoinRoom {
                 hook: JoinHook::Control { sender: user, .. },
@@ -1343,7 +1378,8 @@ impl Engine {
             | EngineAction::SetRoomTag { .. }
             | EngineAction::AnswerCard { .. }
             | EngineAction::CancelAgent { .. }
-            | EngineAction::SendAgent { .. }
+            // whose it is is asked when its message is taken
+            | EngineAction::SendFiles { .. }
             | EngineAction::CloseChat { .. }
             | EngineAction::SetModel { .. }
             | EngineAction::SettingString { .. }
@@ -1387,8 +1423,8 @@ impl Engine {
     #[cfg(test)]
     pub fn pump_local(&mut self, now: u64) {
         let io = self.io();
-        while let Some(mut action) = self.pop_action() {
-            let result = io.execute(&mut action);
+        while let Some(action) = self.pop_action() {
+            let result = io.execute(&action);
             self.apply_action(action, result, now);
         }
     }
@@ -1836,17 +1872,10 @@ impl Engine {
                     self.set_running(&chat_id, true);
                     self.refresh_typing();
                 }
-                Err(agent::SendRefused::File(why)) => {
-                    log::warn!(target: "gateway", "gateway: files not sent ({})", why.class());
-                    self.queue_deliver(&error_room, &incoming::refusal(&why));
-                }
-                Err(e) => {
-                    let failure = agent::SendFailure::of(&e.to_string());
-                    log::warn!(target: "gateway", "gateway: message not sent ({})", failure.class());
-                    self.queue_deliver(&error_room, failure.line());
-                }
+                Err(why) => self.tell_not_sent(&error_room, why),
             },
             (EngineAction::SendAgent { .. }, _) => {}
+            (EngineAction::SendFiles { chat_id, job }, _) => self.start_send(&chat_id, job, now),
             (EngineAction::CloseChat { .. }, _) => {}
             (EngineAction::SetModel { room, ok_text, .. }, ActionResult::Agent(result)) => {
                 match result {
@@ -2285,6 +2314,7 @@ impl Engine {
                         // again there
                         let cards = self.close_chat_cards(&chat_id);
                         self.state.bind_chat(&chat_id, &room, user);
+                        self.incoming.moved(&chat_id, &room);
                         self.save_state();
                         self.ensure_agent_open(&chat_id, &meta);
                         for card in cards {
@@ -2674,6 +2704,7 @@ impl Engine {
             self.settings_error = None;
         }
         self.clear_error();
+        self.incoming.forget_ways();
         self.synced = false;
         self.sync_down = false;
         self.sync_mode(now);
@@ -2973,7 +3004,12 @@ impl Engine {
                 let taken = self
                     .card_user(&room_id, &sender)
                     .is_some_and(|chat| self.cards.removed(&chat, &room_id, &removed_event_id));
-                if !taken {
+                // whoever may delete it there: what is gone from the room is not for the agent
+                let waited = self.incoming.removed(&room_id, &removed_event_id);
+                if waited {
+                    self.run_incoming(now);
+                }
+                if !taken && !waited {
                     self.counters.ignored += 1;
                 }
             }
@@ -3064,12 +3100,7 @@ impl Engine {
             (Some(_), None) => WRONG_ROOM_LINE,
             (None, _) => NOT_READ_LINE,
         };
-        if self
-            .attachment_lines
-            .allow(&m.room_id, now, 1, ATTACHMENT_LINE_WINDOW_MS)
-        {
-            self.deliver(&m.room_id, line);
-        }
+        self.tell_once(&m.room_id, line, now);
     }
 
     /// A picture or PDF for the agent of a chat. Its caption is what the user says to the agent,
@@ -3079,8 +3110,39 @@ impl Engine {
             self.deliver(&m.room_id, LOOKS_SECRET_LINE);
             return;
         }
+        if let Err(line) = self.may_wait(chat_id, &m, now) {
+            self.tell_once(&m.room_id, line, now);
+            return;
+        }
         self.incoming.add_file(chat_id, m, file, now);
         self.run_incoming(now);
+    }
+
+    /// An album is an event each: its room is told once.
+    fn tell_once(&mut self, room_id: &str, line: &str, now: u64) {
+        if self
+            .attachment_lines
+            .allow(room_id, now, 1, ATTACHMENT_LINE_WINDOW_MS)
+        {
+            self.deliver(room_id, line);
+        }
+    }
+
+    /// May `m` be a message for the agent? Asked when it comes, whatever it then waits for: one of its
+    /// sender's messages of this minute is used up. What belongs to files that are still coming is no
+    /// message of its own. Why not is for the room.
+    fn may_wait(&mut self, chat_id: &str, m: &MessageEvent, now: u64) -> Result<(), &'static str> {
+        if self.incoming.joins(chat_id, m, now) {
+            return Ok(());
+        }
+        if self.incoming.is_full(chat_id) {
+            self.counters.rate_limited += 1;
+            return Err(QUEUE_FULL_LINE);
+        }
+        if !self.turn_rate_ok(m, now) {
+            return Err(TOO_MANY_LINE);
+        }
+        Ok(())
     }
 
     /// Do what is due for the files on their way and the texts behind them.
@@ -3089,25 +3151,26 @@ impl Engine {
             match due {
                 Due::Text(m) => {
                     if let Some(room) = self.still_wanted(&chat_id, &m) {
-                        self.send_text(&chat_id, &room, m, now);
+                        let from = m.sender_device.clone();
+                        self.send_text(&chat_id, &room, m, from, now);
                     }
                 }
-                Due::Check {
-                    batch,
-                    first,
-                    files,
-                } => {
+                Due::Check { job, first, files } => {
                     if self.may_fetch(&chat_id, &first, &files, now) {
-                        self.incoming.pass(&chat_id, batch);
+                        self.incoming.pass(&chat_id, job);
                     } else {
-                        self.incoming.refuse(&chat_id, batch);
+                        self.incoming.refuse(&chat_id, job);
                     }
                 }
                 Due::Fetch(fetch) => self.start_fetch(&chat_id, fetch, now),
-                Due::Send(batch) => {
-                    let (first, text, files) = batch.into_message();
-                    if let Some(room) = self.still_wanted(&chat_id, &first) {
-                        self.send_to_agent(&chat_id, &room, &first, text, files, now);
+                Due::Send { job } => {
+                    // behind the texts that are on their way to the agent already
+                    let action = EngineAction::SendFiles {
+                        chat_id: chat_id.clone(),
+                        job,
+                    };
+                    if !self.outbox.push(action) {
+                        self.incoming.refuse(&chat_id, job);
                     }
                 }
             }
@@ -3153,7 +3216,7 @@ impl Engine {
             self.deliver(&room, &line);
             return false;
         }
-        self.turn_allowed(&room, first, now) && self.ready_agent(chat_id, &room, now)
+        self.ready_agent(chat_id, &room, now)
     }
 
     /// Fetch one file off the pump, as it can take a minute: the answer comes back as
@@ -3161,7 +3224,6 @@ impl Engine {
     fn start_fetch(&mut self, chat_id: &str, fetch: Fetch, now: u64) {
         let (transport, agent) = (self.transport(), Arc::clone(&self.agent));
         let notify = Arc::clone(&self.notify);
-        let within = self.incoming.fetch_time;
         let what = match fetch.file.kind {
             FileKind::Image => "photo",
             FileKind::Document => "document",
@@ -3170,32 +3232,38 @@ impl Engine {
         let day = crate::local_time::local_day(now as i64);
         let name = format!("{what}-{day}-{}", fetch.number);
         let chat = chat_id.to_string();
-        let batch = fetch.batch;
+        let job = fetch.job;
         let spawned = self.spawner.spawn("gateway-file", move |token| {
             let cancel = CancelToken::child_of(&[&token, &fetch.cancel]);
-            let file = incoming::fetch(&*transport, &agent, &chat, &fetch, name, within, &cancel);
-            notify(chat, AgentNotification::FileFetched { batch, file });
+            let file = incoming::fetch(&*transport, &agent, &chat, &fetch, name, &cancel);
+            notify(chat, AgentNotification::FileFetched { job, file });
         });
         if let Err(e) = spawned {
             log::warn!(target: "gateway", "gateway: a file could not be fetched ({})", e.kind());
             let failed = NotFetched::Failed(TransportErrorKind::Internal);
-            self.file_fetched(chat_id, batch, Err(failed));
+            self.file_fetched(chat_id, job, Err(failed), now);
         }
     }
 
     /// A file is here, or its message does not go.
-    fn file_fetched(&mut self, chat_id: &str, batch: u64, file: Result<NewFile, NotFetched>) {
+    fn file_fetched(
+        &mut self,
+        chat_id: &str,
+        job: u64,
+        file: Result<NewFile, NotFetched>,
+        now: u64,
+    ) {
         let (why, several) = match file {
             Ok(file) => {
                 log::info!(target: "gateway", "gateway: a file came, {} bytes", file.bytes.len());
-                match self.incoming.fetched(chat_id, batch, file) {
+                match self.incoming.fetched(chat_id, job, file, now) {
                     Ok(()) => return,
                     Err(why) => (NotFetched::Refused(why), false),
                 }
             }
             Err(why) => (why, true),
         };
-        let Some(refused) = self.incoming.refuse(chat_id, batch) else {
+        let Some(refused) = self.incoming.refuse(chat_id, job) else {
             return;
         };
         let class = match &why {
@@ -3213,19 +3281,105 @@ impl Engine {
         self.deliver(&room.unwrap_or(refused.room_id), &line);
     }
 
+    /// Give the agent a message with files off the pump, as its pictures are decoded for that: the
+    /// answer comes back as [`AgentNotification::FilesSent`].
+    fn start_send(&mut self, chat_id: &str, job: u64, now: u64) {
+        let Some(message) = self.incoming.take_message(chat_id, job) else {
+            return;
+        };
+        let room = self.still_wanted(chat_id, &message.first);
+        if !room.is_some_and(|room| self.ready_agent(chat_id, &room, now)) {
+            self.incoming.refuse(chat_id, job);
+            return;
+        }
+        // flush any finished turn waiting for its changes before starting a new one
+        self.flush_turn(chat_id);
+        let (transport, agent) = (self.transport(), Arc::clone(&self.agent));
+        let notify = Arc::clone(&self.notify);
+        let chat = chat_id.to_string();
+        let spawned = self.spawner.spawn("gateway-send", move |token| {
+            let Message {
+                first,
+                devices,
+                text,
+                context,
+                files,
+                cancel,
+            } = message;
+            let result = match CancelToken::child_of(&[&token, &cancel]).is_cancelled() {
+                true => Err(NotSent::Dropped),
+                false => {
+                    still_verified(&*transport, &first.sender, devices.iter()).and_then(|()| {
+                        let message = agent::HostMessage {
+                            id: incoming::message_id(&first.room_id, &first.event_id),
+                            context,
+                            files,
+                            ..agent::HostMessage::text(text)
+                        };
+                        agent.send(&chat, message).map_err(NotSent::Refused)
+                    })
+                }
+            };
+            notify(chat, AgentNotification::FilesSent { job, result });
+        });
+        if let Err(e) = spawned {
+            log::warn!(target: "gateway", "gateway: files could not be sent ({})", e.kind());
+            let failed = agent::SendRefused::Failed(e.kind().to_string());
+            self.files_sent(chat_id, job, Err(NotSent::Refused(failed)));
+        }
+    }
+
+    /// The agent has the files, or did not take them.
+    fn files_sent(&mut self, chat_id: &str, job: u64, result: Result<Vec<ContextRef>, NotSent>) {
+        let (saved, refused) = match result {
+            Ok(saved) => (saved, None),
+            Err(why) => (Vec::new(), Some(why)),
+        };
+        let wanted = self.incoming.sent(chat_id, job, saved);
+        match refused {
+            Some(why) => {
+                let room = self.state.active_room_of(chat_id).map(str::to_string);
+                if let Some(room) = room.filter(|_| wanted) {
+                    self.tell_not_sent(&room, why);
+                }
+            }
+            // its turn may be over already
+            None if wanted => {
+                let turn = self.agent.turn_state(chat_id);
+                self.set_running(chat_id, turn.running || turn.waiting);
+                self.refresh_typing();
+            }
+            // the stop found nothing to stop yet
+            None => {
+                self.outbox.push(EngineAction::CancelAgent {
+                    chat_id: chat_id.to_string(),
+                    reply: None,
+                    dropped: false,
+                });
+            }
+        }
+    }
+
+    /// A message the agent did not take, and why, as the room reads it.
+    fn tell_not_sent(&mut self, room: &str, why: NotSent) {
+        let why = match why {
+            NotSent::Dropped => return,
+            NotSent::Refused(why) => why,
+        };
+        if let agent::SendRefused::File(why) = &why {
+            log::warn!(target: "gateway", "gateway: files not sent ({})", why.class());
+            self.queue_deliver(room, &incoming::refusal(why));
+            return;
+        }
+        let failure = agent::SendFailure::of(&why.to_string());
+        log::warn!(target: "gateway", "gateway: message not sent ({})", failure.class());
+        self.queue_deliver(room, failure.line());
+    }
+
     /// Is this what a card asks for, a secret's value? It stays out of the chat.
     fn looks_secret(&self, chat_id: &str, text: &str) -> bool {
         let wanted = self.cards.wanted(chat_id);
         !wanted.is_empty() && !is_word(text) && holds_secret(text, &wanted)
-    }
-
-    /// Does the sender still have a message left this minute? The room is told when not.
-    fn turn_allowed(&mut self, room: &str, m: &MessageEvent, now: u64) -> bool {
-        let allowed = self.turn_rate_ok(m, now);
-        if !allowed {
-            self.deliver(room, "Too many messages; wait a minute.");
-        }
-        allowed
     }
 
     /// The chat is this host's to drive and its agent can take a message; the room is told when not.
@@ -3237,21 +3391,13 @@ impl Engine {
         true
     }
 
-    fn send_text(&mut self, chat_id: &str, room: &str, m: MessageEvent, now: u64) {
-        if self.turn_allowed(room, &m, now) {
-            let text = m.body.clone();
-            self.send_to_agent(chat_id, room, &m, text, Vec::new(), now);
-        }
-    }
-
-    /// The one way a room's message goes to the agent. `first` is the event it is known by.
-    fn send_to_agent(
+    /// Send a text to the agent. `waited_from`: its device, when it did not go at once.
+    fn send_text(
         &mut self,
         chat_id: &str,
         room: &str,
-        first: &MessageEvent,
-        text: String,
-        files: Vec<NewFile>,
+        m: MessageEvent,
+        waited_from: Option<String>,
         now: u64,
     ) {
         if !self.ready_agent(chat_id, room, now) {
@@ -3261,9 +3407,10 @@ impl Engine {
         self.flush_turn(chat_id);
         self.outbox.push(EngineAction::SendAgent {
             chat_id: chat_id.to_string(),
-            message_id: incoming::message_id(&first.room_id, &first.event_id),
-            text,
-            files,
+            message_id: incoming::message_id(&m.room_id, &m.event_id),
+            text: m.body,
+            sender: m.sender,
+            waited_from,
             error_room: room.to_string(),
         });
     }
@@ -3771,11 +3918,15 @@ impl Engine {
                 self.carry_out(effects, None);
                 return;
             }
+            if let Err(line) = self.may_wait(chat_id, m, now) {
+                self.deliver(&m.room_id, line);
+                return;
+            }
             // it stays behind the pictures sent before it, or goes with them
             match self.incoming.add_text(chat_id, m.clone(), now) {
                 Some(m) => {
                     let room = m.room_id.clone();
-                    self.send_text(chat_id, &room, m, now);
+                    self.send_text(chat_id, &room, m, None, now);
                 }
                 None => self.run_incoming(now),
             }
@@ -4711,6 +4862,7 @@ impl Engine {
             AgentNotification::OwnershipAnswered { .. }
                 | AgentNotification::ModelsListed { .. }
                 | AgentNotification::FileFetched { .. }
+                | AgentNotification::FilesSent { .. }
                 | AgentNotification::Saving { .. }
         ) {
             if !self.opened.contains_key(chat_id) {
@@ -4960,8 +5112,12 @@ impl Engine {
                     self.deliver(&room, &text);
                 }
             }
-            AgentNotification::FileFetched { batch, file } => {
-                self.file_fetched(chat_id, batch, file);
+            AgentNotification::FileFetched { job, file } => {
+                self.file_fetched(chat_id, job, file, now);
+                self.run_incoming(now);
+            }
+            AgentNotification::FilesSent { job, result } => {
+                self.files_sent(chat_id, job, result);
                 self.run_incoming(now);
             }
             AgentNotification::Received => self.set_running(chat_id, true),
@@ -5094,6 +5250,11 @@ impl Engine {
             || !self.pending_turns.is_empty()
             || !self.pending_notices.is_empty()
             || !self.incoming.is_empty()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn incoming(&self) -> &Incoming {
+        &self.incoming
     }
 
     /// How long one file may take to come, for a test that waits for it.

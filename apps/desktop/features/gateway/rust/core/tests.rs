@@ -5739,8 +5739,8 @@ fn a_retried_part_keeps_its_place_and_its_transaction() {
     h.transport.lose_next_answers(1);
     h.engine.tick(T + 5 + super::engine::TURN_FLUSH_MS);
     let io = h.engine.io();
-    let mut first = h.engine.pop_action().unwrap();
-    let result = io.execute(&mut first);
+    let first = h.engine.pop_action().unwrap();
+    let result = io.execute(&first);
     h.engine.apply_action(first, result, T + 200);
     h.transport.fail_next_sends(5);
     let mut now = T + 200;
@@ -6152,12 +6152,12 @@ fn another_users_open_tells_the_first_room_before_it_is_left() {
         .handle_transport_event(Harness::bound_message("!bob", BOB, &open), T + 2);
     let mut told_before_leaving = false;
     let io = h.engine.io();
-    while let Some(mut action) = h.engine.pop_action() {
+    while let Some(action) = h.engine.pop_action() {
         if matches!(&action, super::engine::EngineAction::LeaveRoom { .. }) {
             told_before_leaving =
                 sent_in(&h, &room).contains(&"This chat moved to a new room.".to_string());
         }
-        let result = io.execute(&mut action);
+        let result = io.execute(&action);
         h.engine.apply_action(action, result, T + 2);
     }
     assert!(told_before_leaving);
@@ -6550,8 +6550,8 @@ fn angle_brackets_in_replies_stay_visible() {
 /// thread does while an action is under way.
 fn act_during(h: &mut Harness, now: u64, between: impl FnOnce(&mut Harness)) {
     let io = h.engine.io();
-    let mut action = h.engine.pop_action().expect("an action is queued");
-    let result = io.execute(&mut action);
+    let action = h.engine.pop_action().expect("an action is queued");
+    let result = io.execute(&action);
     between(h);
     h.engine.apply_action(action, result, now);
 }

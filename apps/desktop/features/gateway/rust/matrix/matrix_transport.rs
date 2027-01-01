@@ -14,12 +14,12 @@ use super::gate::{
     invite_encrypted, invite_is_direct, invite_sender, joined_gate, require_encrypted,
 };
 use super::sas::sas_info;
-use crate::agent::files::{native_type, FileKind};
+use crate::agent::files::{claimed_kind, FileKind};
 use crate::features::gateway::core::store::write_private;
 use crate::features::gateway::core::transport::{
-    ConnectionMode, EventId, FetchFailed, GatewayTransport, InviteEvent, JoinedRoom, LoginInfo,
-    LoginRequest, MembershipEvent, MessageEvent, ReactionEvent, RoomFile, RoomId, SasInfo,
-    TransportError, TransportErrorKind, TransportEvent, TransportStatus, FILES_KEPT,
+    ConnectionMode, EventId, FetchFailed, FileHandle, GatewayTransport, InviteEvent, JoinedRoom,
+    LoginInfo, LoginRequest, MembershipEvent, MessageEvent, ReactionEvent, RoomFile, RoomId,
+    SasInfo, TransportError, TransportErrorKind, TransportEvent, TransportStatus,
 };
 use crate::features::scope::CancelToken;
 use crate::host_secret::{HostSecret, MATRIX_SESSION};
@@ -31,10 +31,13 @@ use matrix_sdk::encryption::verification::{
 };
 use matrix_sdk::encryption::LocalTrust;
 use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
+use matrix_sdk::ruma::api::auth_scheme::SendAccessToken;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{
     Request as CreateRoomRequest, RoomPreset,
 };
+use matrix_sdk::ruma::api::client::{authenticated_media, media};
 use matrix_sdk::ruma::api::error::ErrorKind as RumaErrorKind;
+use matrix_sdk::ruma::api::{Metadata as _, OutgoingRequestExt as _};
 use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::relation::Annotation;
 use matrix_sdk::ruma::events::room::member::{MembershipState, OriginalSyncRoomMemberEvent};
@@ -51,8 +54,8 @@ use matrix_sdk::ruma::{
 };
 use matrix_sdk::{Client, EncryptionState, Room, RoomMemberships, RoomState};
 use parking_lot::{Mutex, RwLock};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::future::IntoFuture as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -458,61 +461,98 @@ fn clear_session_state(inner: &Inner) {
     *inner.verification.lock() = VerificationState::default();
     *inner.pairing_room.lock() = None;
     inner.invite_ok.lock().clear();
-    inner.files.lock().rooms.clear();
     *inner.creates.lock() = CreateWatch::default();
 }
 
-/// Where the files of the rooms are, by their events, with the keys that decrypt them: never
-/// `Debug`. The newest [`FILES_KEPT`] of each room, until the host stops.
-#[derive(Default)]
-struct RoomFiles {
-    rooms: HashMap<RoomId, VecDeque<(EventId, MediaSource)>>,
-}
-
-impl RoomFiles {
-    fn keep(&mut self, room_id: &str, event_id: &str, source: MediaSource) {
-        let kept = self.rooms.entry(room_id.to_string()).or_default();
-        if kept.len() == FILES_KEPT {
-            kept.pop_front();
+/// How much the homeserver has of the file at `source`, without keeping any of it: too much is a
+/// refusal, whether it says so or not. What the SDK reads has no limit that could be set, and its
+/// progress must not be observed: it then reserves as many bytes as the `Content-Length` says before the
+/// first one is here, and a wrong one ends the process.
+///
+/// What this leaves: the file is asked for again, by the SDK, and a homeserver that answers that
+/// differently can send without end until the time of the file is over. Closing that needs the SDK's
+/// `AttachmentDecryptor`, which `matrix-sdk` 0.21 does not export (`matrix-sdk-base` does): what is
+/// counted here could then be decrypted here, and not be asked for twice.
+///
+/// An answer that is no file is not looked at: the SDK's own request says what is wrong.
+async fn measure(client: &Client, source: &MediaSource, limit: u64) -> Result<(), FetchFailed> {
+    let failed = |e: matrix_sdk::Error| FetchFailed::Failed(map_sdk(&e));
+    let bad = || FetchFailed::Failed(err(TransportErrorKind::Rejected, "no address of a file"));
+    let uri = match source {
+        MediaSource::Plain(uri) => uri,
+        MediaSource::Encrypted(file) => &file.url,
+    };
+    // the request the SDK makes (`media::DefaultMediaFetcher`)
+    let versions = client
+        .supported_versions()
+        .await
+        .map_err(|e| failed(e.into()))?;
+    let (server, token) = (client.homeserver(), client.access_token());
+    let token = SendAccessToken::IfRequired(token.as_deref().unwrap_or_default());
+    let by = || Cow::Borrowed(&versions);
+    type Authenticated = authenticated_media::get_content::v1::Request;
+    let request = if Authenticated::PATH_BUILDER.is_supported(&versions) {
+        let request = Authenticated::from_uri(uri).map_err(|_| bad())?;
+        request.try_into_http_request::<Vec<u8>>(server.as_str(), token, by())
+    } else {
+        #[allow(deprecated)]
+        let request = media::get_content::v3::Request::from_url(uri).map_err(|_| bad())?;
+        request.try_into_http_request::<Vec<u8>>(server.as_str(), token, by())
+    };
+    let request = matrix_sdk::reqwest::Request::try_from(request.map_err(|_| bad())?);
+    let network = |_| FetchFailed::Failed(err(TransportErrorKind::Network, "network"));
+    let answer = client
+        .http_client()
+        .raw()
+        .execute(request.map_err(|_| bad())?);
+    let mut answer = answer.await.map_err(network)?;
+    if !answer.status().is_success() {
+        return Ok(());
+    }
+    match answer.content_length() {
+        Some(said) if said > limit => return Err(FetchFailed::TooLarge),
+        // no more than it said can come
+        Some(_) => return Ok(()),
+        None => {}
+    }
+    let mut came = 0;
+    while let Some(part) = answer.chunk().await.map_err(network)? {
+        came += part.len() as u64;
+        if came > limit {
+            return Err(FetchFailed::TooLarge);
         }
-        kept.push_back((event_id.to_string(), source));
     }
-
-    fn get(&self, room_id: &str, event_id: &str) -> Option<MediaSource> {
-        let kept = self.rooms.get(room_id)?;
-        let found = kept.iter().rev().find(|(at, _)| at == event_id);
-        found.map(|(_, source)| source.clone())
-    }
+    Ok(())
 }
 
-/// Download and decrypt the file at `source`. The SDK checks the hash of an encrypted one and keeps
-/// no copy (`use_cache` is off). It has no limit of its own: `stop` and what has come so far are looked
-/// at while it runs, and leaving drops the connection.
+/// Download and decrypt the file at `source`, which is [`measure`]d first. The SDK checks the hash of an
+/// encrypted one and keeps no copy (`use_cache` is off). `stop` is looked at while it runs, and leaving
+/// drops the connection.
 async fn download(
     client: &Client,
     source: MediaSource,
     limit: u64,
     stop: impl Fn() -> bool,
 ) -> Result<Vec<u8>, FetchFailed> {
-    let request = MediaRequestParameters {
-        source,
-        format: MediaFormat::File,
+    let bytes = async {
+        measure(client, &source, limit).await?;
+        let request = MediaRequestParameters {
+            source,
+            format: MediaFormat::File,
+        };
+        let media = client.media();
+        let bytes = media.get_media_content(&request, false).await;
+        let bytes = bytes.map_err(|e| FetchFailed::Failed(map_sdk(&e)))?;
+        match bytes.len() as u64 > limit {
+            true => Err(FetchFailed::TooLarge),
+            false => Ok(bytes),
+        }
     };
-    let media = client.media();
-    let mut content = media.get_media_content(&request, false);
-    let mut progress = content.subscribe_to_recv_progress();
-    let mut content = content.into_future();
+    tokio::pin!(bytes);
     loop {
         tokio::select! {
-            done = &mut content => {
-                return done.map_err(|e| FetchFailed::Failed(map_sdk(&e)));
-            }
-            Some(_) = progress.next() => {}
+            done = &mut bytes => return done,
             () = tokio::time::sleep(FETCH_LOOK) => {}
-        }
-        let at = progress.get();
-        if at.current.max(at.total) as u64 > limit {
-            return Err(FetchFailed::TooLarge);
         }
         if stop() {
             let stopped = err(TransportErrorKind::Network, "the download was stopped");
@@ -604,7 +644,6 @@ struct Inner {
     replay: Mutex<ReplaySet>,
     login_backup: Mutex<Option<LoginBackup>>,
     creates: Mutex<CreateWatch>,
-    files: Mutex<RoomFiles>,
     lifecycle: Arc<Lifecycle>,
     handlers: Arc<HandlerTracker>,
 }
@@ -836,6 +875,15 @@ fn attribution_fields(
     (info.sender.clone(), info.sender_device.clone(), key)
 }
 
+async fn is_verified(
+    client: &Client,
+    user: &UserId,
+    device: &DeviceId,
+) -> Result<bool, matrix_sdk::encryption::CryptoStoreError> {
+    let device = client.encryption().get_device(user, device).await?;
+    Ok(device.is_some_and(|d| d.is_verified()))
+}
+
 async fn attribution(
     client: &Client,
     fallback_sender: &UserId,
@@ -843,13 +891,7 @@ async fn attribution(
 ) -> (String, Option<String>, Option<String>, bool) {
     let (sender, device, key) = attribution_fields(fallback_sender, info);
     let verified = match &device {
-        Some(device) => client
-            .encryption()
-            .get_device(&sender, device)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|d| d.is_verified()),
+        Some(device) => is_verified(client, &sender, device).await.unwrap_or(false),
         None => false,
     };
     let device = device.map(|d| d.to_string());
@@ -917,18 +959,6 @@ enum Incoming {
         source: MediaSource,
     },
     Attachment,
-}
-
-/// What a file that was sent as one is said to be, by its type or its name. It decides only whether
-/// it is fetched: what it is, its bytes say (`agent::files`).
-fn claimed_kind(mimetype: Option<&str>, name: &str) -> Option<FileKind> {
-    let (class, subtype) = mimetype.and_then(|m| m.split_once('/')).unwrap_or_default();
-    if class == "image" {
-        return Some(FileKind::Image);
-    }
-    native_type(name)
-        .or_else(|| native_type(&format!("file.{subtype}")))
-        .map(|(kind, _)| kind)
 }
 
 fn incoming_kind(msgtype: &MessageType) -> Option<Incoming> {
@@ -1111,8 +1141,6 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                     }
                     let (room_id, event_id) =
                         (room.room_id().to_string(), original.event_id.to_string());
-                    // nobody else's file is ever fetched, so no place is kept for one
-                    let may_send = user_allowed(&inner.allowlist.lock(), &sender);
                     let reply_to = match &original.content.relates_to {
                         Some(Relation::Reply(reply)) => {
                             Some(reply.in_reply_to.event_id.to_string())
@@ -1138,20 +1166,16 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                             kind,
                             size,
                             source,
-                        } => {
-                            if may_send {
-                                inner.files.lock().keep(&room_id, &event_id, source);
-                            }
-                            TransportEvent::Attachment {
-                                message: event(caption),
-                                file: Some(RoomFile {
-                                    room_id: room_id.clone(),
-                                    event_id: event_id.clone(),
-                                    kind,
-                                    size,
-                                }),
-                            }
-                        }
+                        } => TransportEvent::Attachment {
+                            message: event(caption),
+                            file: Some(RoomFile {
+                                room_id: room_id.clone(),
+                                event_id: event_id.clone(),
+                                kind,
+                                size,
+                                handle: FileHandle::new(source),
+                            }),
+                        },
                         Incoming::Attachment => TransportEvent::Attachment {
                             message: event(String::new()),
                             file: None,
@@ -1731,7 +1755,6 @@ impl MatrixTransport {
             replay: Mutex::new(replay),
             login_backup: Mutex::new(None),
             creates: Mutex::new(CreateWatch::default()),
-            files: Mutex::new(RoomFiles::default()),
             lifecycle: Arc::new(Lifecycle::default()),
             handlers: Arc::new(HandlerTracker::default()),
         });
@@ -2278,6 +2301,19 @@ impl GatewayTransport for MatrixTransport {
         })
     }
 
+    fn device_verified(&self, user_id: &str, device_id: &str) -> Result<bool, TransportError> {
+        let inner = Arc::clone(&self.inner);
+        self.bounded(async move {
+            let client = ensure_client(&inner).await?;
+            let user: OwnedUserId = user_id
+                .parse()
+                .map_err(|_| err(TransportErrorKind::Refused, "invalid user id"))?;
+            is_verified(&client, &user, device_id.into())
+                .await
+                .map_err(|_| err(TransportErrorKind::Internal, "device store"))
+        })
+    }
+
     fn join_room(
         &self,
         room_id: &str,
@@ -2471,7 +2507,7 @@ impl GatewayTransport for MatrixTransport {
             return Err(failed(TransportErrorKind::Network, "a login is under way"));
         }
         let _operation = inner.lifecycle.gate.read();
-        let source = inner.files.lock().get(&file.room_id, &file.event_id);
+        let source = file.handle.get::<MediaSource>().cloned();
         let source = source.ok_or_else(|| failed(TransportErrorKind::Rejected, "unknown file"))?;
         let client = inner.client.lock().clone();
         let client =
@@ -2745,6 +2781,14 @@ mod tests {
             (
                 json!({"msgtype": "m.file", "body": "a.zip", "info": {"mimetype": "application/zip"}}),
                 None,
+            ),
+            (
+                json!({"msgtype": "m.file", "body": "a.png", "info": {"mimetype": "application/pdf"}}),
+                Some((pdf, "", None)),
+            ),
+            (
+                json!({"msgtype": "m.file", "body": "IMG.HEIC"}),
+                Some((image, "", None)),
             ),
         ] {
             let said = expected.map(|(kind, caption, size)| (kind, caption.to_string(), size));
@@ -3037,10 +3081,10 @@ mod tests {
                 assert!(!seen.contains(marker) && !seen.contains("mxc"), "{seen}");
                 assert_eq!(dm.downloads(), before, "nothing comes by itself");
                 assert_eq!(dm.fetch(&file, 1_000).unwrap(), bytes);
-                assert_eq!(dm.downloads(), before + 1);
+                assert_eq!(dm.downloads(), before + 2, "how much it is, then the file");
                 // and again, as nothing of it is kept
                 assert_eq!(dm.fetch(&file, 1_000).unwrap(), bytes);
-                assert_eq!(dm.downloads(), before + 2);
+                assert_eq!(dm.downloads(), before + 4);
             }
         });
         let lines = serde_json::json!(lines).to_string();
@@ -3087,7 +3131,6 @@ mod tests {
             matches!(&events[..], [TransportEvent::Ignored]),
             "{events:?}"
         );
-        assert!(dm.t.inner.files.lock().get(DM, "$open").is_none());
         assert_eq!(dm.downloads(), 0);
     }
 
@@ -3111,6 +3154,8 @@ mod tests {
         );
     }
 
+    /// The first look takes no more than the limit, whatever the homeserver says of the size, and what
+    /// is too large is not asked for again.
     #[test]
     fn a_download_is_cut_at_the_limit_whatever_the_homeserver_says_of_its_size() {
         let dm = Dm::new();
@@ -3119,22 +3164,36 @@ mod tests {
         assert_eq!(dm.fetch(&whole, 3_000_000).unwrap().len(), large.len());
         for (id, media) in [
             ("said", Media::Bytes(large.clone())),
-            ("unsaid", Media::Unsized(large)),
+            ("unsaid", Media::Unsized(large.clone())),
+            ("lie", Media::Says(1_000_000_000_000_000)),
+            // it never ends: only who counts what came leaves
+            ("endless", Media::Endless(vec![7; 2_000])),
         ] {
-            let file = dm.plain(id, media);
-            match dm.fetch(&file, 1_000) {
-                Err(FetchFailed::TooLarge) => {}
-                // it was all here before anyone looked: the engine checks what it gets
-                Ok(bytes) => assert!(bytes.len() > 1_000),
-                Err(e) => panic!("{id}: {e:?}"),
-            }
+            let (file, before) = (dm.plain(id, media), dm.downloads());
+            let got = dm.fetch(&file, 1_000);
+            assert!(matches!(got, Err(FetchFailed::TooLarge)), "{id}");
+            assert_eq!(dm.downloads(), before + 1, "{id}");
         }
-        // far more than comes between two looks is not read to its end
-        let endless = dm.plain("endless", Media::Stalled);
-        assert!(matches!(dm.fetch(&endless, 10), Err(FetchFailed::TooLarge)));
         let gone = dm.plain("gone", Media::Stalled);
         dm.api.forget_media("gone");
+        // the body that says so is longer than the limit, and it is no file
         assert_ne!(failed(dm.fetch(&gone, 10)), TransportErrorKind::Auth);
+    }
+
+    /// A homeserver that says something else the second time: no header of it reserves memory. Were the
+    /// SDK's progress observed, this would end the test process.
+    #[test]
+    fn a_size_that_is_a_lie_the_second_time_ends_nothing() {
+        let dm = Dm::new();
+        let lie = Media::Turns(vec![
+            Media::Bytes(b"x".to_vec()),
+            Media::Says(1_000_000_000_000_000),
+        ]);
+        let file = dm.plain("lie", lie);
+        assert_eq!(failed(dm.fetch(&file, 1_000)), TransportErrorKind::Network);
+        let larger = Media::Turns(vec![Media::Bytes(vec![7]), Media::Bytes(vec![7; 2_000])]);
+        let file = dm.plain("larger", larger);
+        assert!(matches!(dm.fetch(&file, 1_000), Err(FetchFailed::TooLarge)));
     }
 
     /// One that never ends stops at its time, when its chat ends, and when a login needs the client;
@@ -3155,7 +3214,7 @@ mod tests {
         let long = crate::test_script::PATIENCE * 10;
         std::thread::scope(|scope| {
             let fetching = scope.spawn(|| failed(dm.t.fetch_file(&file, 5_000, long, &cancel)));
-            running(started + 1);
+            running(started + 2);
             let said = dm.say(serde_json::json!({"msgtype": "m.text", "body": "meanwhile"}));
             assert!(
                 matches!(&said[..], [TransportEvent::Message(m)] if m.body == "meanwhile"),
@@ -3170,33 +3229,52 @@ mod tests {
                 let (dm, file) = (&dm, &file);
                 move || failed(dm.t.fetch_file(file, 5_000, long, &open))
             });
-            running(started + 2);
+            running(started + 4);
             dm.t.login(login_request(&dm.api, None)).unwrap();
             assert_eq!(fetching.join().unwrap(), TransportErrorKind::Network);
         });
-        // the handles went with the login they belong to
-        let kind = failed(dm.fetch(&file, 5_000));
-        assert_eq!(kind, TransportErrorKind::Rejected);
-        assert_eq!(dm.downloads(), started + 2);
+        assert_eq!(dm.downloads(), started + 4);
+    }
+
+    /// The adapter keeps no way to a file: the key is in the handle alone, and a handle to nothing is
+    /// not asked for.
+    #[test]
+    fn the_way_to_a_file_goes_with_who_holds_it() {
+        let dm = Dm::new();
+        let mut file = dm.plain("one", Media::Bytes(b"x".to_vec()));
+        let held = file.handle.clone();
+        assert_eq!(dm.fetch(&file, 10).unwrap(), b"x");
+        file.handle = FileHandle::default();
+        assert_ne!(held, file.handle);
+        let before = dm.downloads();
+        assert_eq!(failed(dm.fetch(&file, 10)), TransportErrorKind::Rejected);
+        assert_eq!(dm.downloads(), before);
     }
 
     #[test]
-    fn no_way_to_a_file_is_kept_for_a_stranger_and_few_for_a_room() {
+    fn a_device_is_asked_again_whether_it_is_verified() {
         let dm = Dm::new();
-        dm.t.set_allowlist(&["@bob:m.example".to_string()]);
-        let file = dm.plain("theirs", Media::Bytes(b"x".to_vec()));
-        assert_eq!(failed(dm.fetch(&file, 10)), TransportErrorKind::Rejected);
-        assert_eq!(dm.downloads(), 0);
-
-        let mut files = RoomFiles::default();
-        let source = || MediaSource::Plain("mxc://m.example/x".into());
-        for i in 0..=FILES_KEPT {
-            files.keep("!a", &format!("${i}"), source());
-        }
-        files.keep("!b", "$b", source());
-        assert!(files.get("!a", "$0").is_none());
-        assert!(files.get("!a", "$1").is_some());
-        assert!(files.get("!a", "$b").is_none(), "an event of another room");
+        let alice: OwnedUserId = ALICE.parse().unwrap();
+        assert!(!dm.t.device_verified(ALICE, "PHONE").unwrap());
+        assert!(!dm.t.device_verified(ALICE, "GHOST").unwrap());
+        assert!(dm.t.device_verified("nobody", "PHONE").is_err());
+        let bot = dm.t.inner.client.lock().clone().unwrap();
+        let trust = |trust| {
+            dm.t.rt.block_on(async {
+                let encryption = bot.encryption();
+                let phone = encryption.get_device(&alice, "PHONE".into()).await;
+                phone
+                    .unwrap()
+                    .unwrap()
+                    .set_local_trust(trust)
+                    .await
+                    .unwrap();
+            });
+        };
+        trust(LocalTrust::Verified);
+        assert!(dm.t.device_verified(ALICE, "PHONE").unwrap());
+        trust(LocalTrust::BlackListed);
+        assert!(!dm.t.device_verified(ALICE, "PHONE").unwrap());
     }
 
     #[test]

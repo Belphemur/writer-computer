@@ -8,16 +8,16 @@ use super::agent::{
 use super::config::{self, GatewayConfig, SettingsWriter};
 use super::engine::Engine;
 use super::transport::{
-    ConnectionMode, EmojiEntry, EventId, FetchFailed, GatewayTransport, InviteEvent, JoinedRoom,
-    LoginInfo, LoginRequest, MessageEvent, ReactionEvent, RoomFile, SasInfo, TransportError,
-    TransportErrorKind, TransportEvent, TransportStatus,
+    ConnectionMode, EmojiEntry, EventId, FetchFailed, FileHandle, GatewayTransport, InviteEvent,
+    JoinedRoom, LoginInfo, LoginRequest, MessageEvent, ReactionEvent, RoomFile, SasInfo,
+    TransportError, TransportErrorKind, TransportEvent, TransportStatus,
 };
 use crate::agent::backend::AgentModel;
 use crate::agent::cards::{
     self, CardBlock, CardChoice, CardEnd, CardKind, CardOffer, CardPlace, CardReply, CardView,
     ClosedCard, OpenCard,
 };
-use crate::agent::events::Question;
+use crate::agent::events::{ContextRef, Question};
 use crate::agent::files::{FileKind, FileRefused, NewFile};
 use crate::config::ConfigValue;
 use crate::features::scope::CancelToken;
@@ -107,6 +107,10 @@ struct FakeTransportState {
     fetches: Vec<(EventId, u64)>,
     /// How many run now, and the most that ever did.
     fetching: (usize, usize),
+    /// How long the last fetch was given.
+    within: Duration,
+    /// Devices that are not verified any more.
+    unverified: HashSet<String>,
     /// Test-controlled membership answers for `is_joined`: absent means joined (the default
     /// state right after `/new` binds the room).
     members: HashMap<(String, String), bool>,
@@ -148,10 +152,19 @@ impl SyncGate {
             *g = true;
             self.entered.1.notify_all();
         }
-        let mut g = self.release.0.lock().unwrap();
-        while !*g {
-            g = self.release.1.wait(g).unwrap();
-        }
+        let (released, told) = &self.release;
+        let wait = told.wait_timeout_while(
+            released.lock().unwrap(),
+            crate::test_script::PATIENCE,
+            |released| !*released,
+        );
+        // whoever should let it go may be the one that is parked here
+        assert!(*wait.unwrap().0, "nobody released the gate");
+    }
+
+    /// Has someone reached the barrier?
+    pub fn is_entered(&self) -> bool {
+        *self.entered.0.lock().unwrap()
     }
 
     /// Wait until `sync_once` reached the barrier.
@@ -437,6 +450,16 @@ impl FakeTransport {
         self.inner.lock().fetching
     }
 
+    /// How long the last fetch was given.
+    pub fn within(&self) -> Duration {
+        self.inner.lock().within
+    }
+
+    /// The device is not verified any more.
+    pub fn distrust(&self, device: &str) {
+        self.inner.lock().unverified.insert(device.to_string());
+    }
+
     pub fn verification(&self) -> (u32, u32) {
         let g = self.inner.lock();
         (g.verification_accepted, g.verification_rejected)
@@ -630,6 +653,10 @@ impl GatewayTransport for FakeTransport {
         Ok(())
     }
 
+    fn device_verified(&self, _user_id: &str, device_id: &str) -> Result<bool, TransportError> {
+        Ok(!self.inner.lock().unverified.contains(device_id))
+    }
+
     fn send_message(
         &self,
         room_id: &str,
@@ -718,12 +745,17 @@ impl GatewayTransport for FakeTransport {
         {
             let mut g = self.inner.lock();
             g.fetches.push((file.event_id.clone(), limit));
+            g.within = within;
             g.fetching.0 += 1;
             g.fetching.1 = g.fetching.1.max(g.fetching.0);
         }
         let failed = |kind| Err(FetchFailed::Failed(TransportError::new(kind, "fetch")));
         let end = std::time::Instant::now() + within;
+        let lost = file.handle.get::<()>().is_some();
         let answer = loop {
+            if lost {
+                break failed(TransportErrorKind::Rejected);
+            }
             let now = self.inner.lock().files.get(&file.event_id).cloned();
             match now {
                 Some(FakeFile::Bytes(bytes)) if bytes.len() as u64 > limit => {
@@ -819,6 +851,10 @@ struct FakeAgentState {
     sends: Vec<(String, String)>,
     /// The id and the files of each of `sends`.
     sent_files: Vec<(String, Vec<NewFile>)>,
+    /// What each of `sends` names in the vault.
+    sent_context: Vec<Vec<ContextRef>>,
+    /// Where a send with files waits until it is let go.
+    send_gate: Option<Arc<SyncGate>>,
     /// What [`AgentPort::takes_files`] says, and what a send with files is refused for.
     takes_files: Option<FileRefused>,
     refuse_files: Option<FileRefused>,
@@ -982,6 +1018,23 @@ impl FakeAgent {
         self.inner.lock().sent_files.clone()
     }
 
+    /// What each of [`Self::sends`] names in the vault.
+    pub fn sent_context(&self) -> Vec<Vec<ContextRef>> {
+        self.inner.lock().sent_context.clone()
+    }
+
+    /// Park every send with files on a barrier until the returned gate is released.
+    pub fn block_files(&self) -> Arc<SyncGate> {
+        let gate = Arc::new(SyncGate::new());
+        self.inner.lock().send_gate = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// The chat's turn is over, and nobody has heard of it yet.
+    pub fn cancel_quietly(&self, chat_id: &str) {
+        self.inner.lock().running.remove(chat_id);
+    }
+
     /// The model is known to read no such file.
     pub fn set_takes_files(&self, refused: Option<FileRefused>) {
         self.inner.lock().takes_files = refused;
@@ -1122,7 +1175,11 @@ impl AgentPort for FakeAgent {
         g.takes_files.clone().map_or(Ok(()), Err)
     }
 
-    fn send(&self, chat_id: &str, message: HostMessage) -> Result<(), SendRefused> {
+    fn send(&self, chat_id: &str, message: HostMessage) -> Result<Vec<ContextRef>, SendRefused> {
+        let gate = self.inner.lock().send_gate.clone();
+        if let Some(gate) = gate.filter(|_| !message.files.is_empty()) {
+            gate.park();
+        }
         let mut g = self.inner.lock();
         if !g.open_slots.contains(chat_id) {
             return Err(SendRefused::Failed("chat is not open".into()));
@@ -1133,10 +1190,13 @@ impl AgentPort for FakeAgent {
         if let Some(why) = g.refuse_files.clone().filter(|_| !message.files.is_empty()) {
             return Err(SendRefused::File(why));
         }
+        let at = |file: &NewFile| FileKind::Image.context_ref(format!("assets/{}", file.name));
+        let saved = message.files.iter().map(at).collect();
         g.sends.push((chat_id.to_string(), message.text));
         g.sent_files.push((message.id, message.files));
+        g.sent_context.push(message.context);
         g.running.insert(chat_id.to_string());
-        Ok(())
+        Ok(saved)
     }
 
     fn cancel(&self, chat_id: &str) -> Result<bool, String> {
@@ -1518,6 +1578,7 @@ impl Harness {
                 event_id: event_id.into(),
                 kind,
                 size: None,
+                handle: FileHandle::new(event_id.to_string()),
             }),
         }
     }

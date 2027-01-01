@@ -128,13 +128,25 @@ fn a_rooms_picture_is_saved_and_named_in_the_note_once() {
         id: first.id.clone(),
         ..message()
     };
-    agent.send(&chat.chat_id, first).unwrap();
-    agent.send(&chat.chat_id, again).unwrap();
-    let note = h.written(&chat, "FAKE-CLAUDE-REPLY: what is this?");
     let path = ".writer/chats/assets/photo-2026-12-31-1.png";
+    let saved = [FileKind::Image.context_ref(path.into())];
+    assert_eq!(agent.send(&chat.chat_id, first).unwrap(), saved);
+    assert_eq!(agent.send(&chat.chat_id, again).unwrap(), saved);
+    let note = h.written(&chat, "FAKE-CLAUDE-REPLY: what is this?");
     assert_eq!(note.matches(&format!("![[{path}]]")).count(), 1, "{note}");
     assert_eq!(note.matches("## user").count(), 1, "{note}");
     assert_eq!(std::fs::read(h.served.root.join(path)).unwrap(), bytes);
+
+    // named again by what the send answered: nothing more is saved
+    let reply = HostMessage {
+        context: saved.to_vec(),
+        ..HostMessage::text("and its colour?")
+    };
+    assert_eq!(agent.send(&chat.chat_id, reply).unwrap(), []);
+    let note = h.written(&chat, "and its colour?");
+    assert!(note.contains(&format!("![[{path}]]\n\nand its colour?")));
+    let assets = h.served.root.join(".writer/chats/assets");
+    assert_eq!(std::fs::read_dir(assets).unwrap().count(), 1);
 
     let chat = h.chat();
     agent.open(chat.clone(), room().0);

@@ -2,13 +2,17 @@
 //! transport and the fake agent: nothing here reaches a network or starts a program.
 
 use super::super::agent::AgentNotification;
+use super::super::config::GatewayConfig;
 use super::super::test_support::{ask, closed, FakeFile, Harness};
 use super::super::tests::{new_chat, pair_and_ready, sent_in};
-use super::super::transport::{TransportErrorKind, TransportEvent};
-use super::{message_id, QUIET_MS};
+use super::super::transport::{FileHandle, TransportErrorKind, TransportEvent};
+use super::{message_id, Incoming, FILES_KEPT, QUEUE_MAX, QUIET_MS};
 use crate::agent::cards::CardEnd;
 use crate::agent::files::{FileKind, FileRefused};
+use crate::features::scope::FeatureScope;
 use crate::features::HostGuard;
+use crate::test_script::PATIENCE;
+use std::sync::Arc;
 use std::time::Duration;
 
 const ALICE: &str = "@alice:m.example";
@@ -32,6 +36,35 @@ fn picture(room: &str, caption: &str, id: &str) -> TransportEvent {
 
 fn text(room: &str, body: &str) -> TransportEvent {
     Harness::bound_message(room, ALICE, body)
+}
+
+/// The same event, sent at `at`.
+fn sent_at(mut event: TransportEvent, at: u64) -> TransportEvent {
+    if let TransportEvent::Attachment { message, .. } | TransportEvent::Message(message) =
+        &mut event
+    {
+        message.sent_at = Some(at);
+    }
+    event
+}
+
+/// A text that is a reply to `to`.
+fn reply(room: &str, body: &str, to: &str) -> TransportEvent {
+    let TransportEvent::Message(mut m) = text(room, body) else {
+        unreachable!()
+    };
+    m.reply_to = Some(to.into());
+    TransportEvent::Message(m)
+}
+
+/// Alice is taken off the allowlist; nothing that is queued runs.
+fn remove_alice(h: &mut Harness, now: u64) {
+    let config = GatewayConfig {
+        allowlist: Vec::new(),
+        ..h.engine.config().clone()
+    };
+    h.settings.set_allowlist(&config.allowlist);
+    h.engine.set_config(config, now);
 }
 
 /// The same file, said to be of this size.
@@ -81,7 +114,7 @@ fn a_picture_and_a_pdf_go_to_the_agent_with_their_words_as_one_message() {
     assert!(h.transport.fetches().is_empty(), "more may come");
     // the text goes with them, and they do not wait any longer
     h.push(text(&room, "and compare"), T + 3);
-    h.drain_until(T + 3, |h| !h.agent.sends().is_empty());
+    h.drain_until(T + 3, |h| !h.engine.has_live_state());
     assert_eq!(sent(&h), one("look at this\n\nand compare", 2));
     let (id, files) = h.agent.sent_files().remove(0);
     assert_eq!(id, message_id(&room, "$one"), "the event names the message");
@@ -479,10 +512,7 @@ fn a_chat_that_ends_while_a_picture_comes_gets_nothing_of_it() {
         (
             "removed",
             |h, _, _, now| {
-                let mut config = h.engine.config().clone();
-                config.allowlist.clear();
-                h.settings.set_allowlist(&config.allowlist);
-                h.engine.set_config(config, now);
+                remove_alice(h, now);
                 h.drain(now);
             },
             &[],
@@ -544,27 +574,439 @@ fn a_chat_fetches_one_file_at_a_time_and_the_server_two() {
     assert_eq!(h.transport.fetching(), (0, 2), "never more than two");
 }
 
+/// It is in the vault since the first time: it is neither fetched nor saved again.
 #[test]
-fn a_reply_to_a_picture_brings_it_again() {
+fn a_reply_to_a_picture_brings_it_again_from_the_vault() {
     let (mut h, _, room) = with_chat();
     h.transport.put_file("$a", FakeFile::Bytes(png()));
     h.push(picture(&room, "look", "$a"), T);
     h.tick(T + QUIET_MS);
     h.drain_until(T + QUIET_MS, |h| !h.agent.sends().is_empty());
-    let reply = |body: &str, to: &str| {
-        let TransportEvent::Message(mut m) = text(&room, body) else {
-            unreachable!()
-        };
-        m.reply_to = Some(to.into());
-        TransportEvent::Message(m)
-    };
-    let now = T + 10_000;
-    h.push(reply("the left one", "$a"), now);
-    h.drain_until(now, |h| h.agent.sends().len() == 2);
-    assert_eq!(sent(&h)[1], ("the left one".to_string(), 1));
+    let saved = format!("assets/{}", h.agent.sent_files()[0].1[0].name);
+    for i in 1..=5 {
+        let now = T + 20_000 * i;
+        h.push(reply(&room, &format!("question {i}"), "$a"), now);
+        h.drain_until(now, |h| h.agent.sends().len() == 1 + i as usize);
+    }
+    let files: usize = h.agent.sent_files().iter().map(|(_, f)| f.len()).sum();
+    assert_eq!((files, h.transport.fetches().len()), (1, 1));
+    let context = h.agent.sent_context();
+    assert!(context[0].is_empty());
+    let named = FileKind::Image.context_ref(saved);
+    assert!(
+        context[1..].iter().all(|c| *c == [named.clone()]),
+        "{context:?}"
+    );
     // a message that is no picture, or one from before the server started
-    h.push(reply("and this", "$old"), now + 1);
-    assert_eq!(sent(&h)[2], ("and this".to_string(), 0));
+    let now = T + 200_000;
+    h.push(reply(&room, "and this", "$old"), now);
+    assert_eq!(sent(&h)[6], ("and this".to_string(), 0));
+    assert!(h.agent.sent_context()[6].is_empty());
+    // the user took it out of the vault
+    let gone = FileRefused::Missing {
+        path: format!("assets/{MARKER}.png"),
+    };
+    assert_eq!(
+        super::refusal(&gone),
+        "That file is no longer in the vault. Send it again."
+    );
+}
+
+#[test]
+fn what_is_sent_later_is_another_message_however_long_the_first_one_takes() {
+    let (mut h, _, room) = with_chat();
+    h.transport.put_file("$slow", FakeFile::Waits);
+    h.push(picture(&room, "slow", "$slow"), T);
+    h.tick(T + QUIET_MS);
+    h.drain_until(T + QUIET_MS, |h| h.transport.fetching().0 == 1);
+    let album = |h: &mut Harness, name: &str, pictures: usize, now: u64| {
+        for i in 0..pictures {
+            let id = format!("${name}{i}");
+            h.transport.put_file(&id, FakeFile::Bytes(png()));
+            h.push(picture(&room, "", &id), now + i as u64);
+        }
+    };
+    album(&mut h, "four", 4, T + 5_000);
+    h.push(text(&room, "a question"), T + 15_000);
+    h.push(text(&room, "something else"), T + 30_000);
+    album(&mut h, "seven", 7, T + 45_000);
+    h.transport.put_file("$slow", FakeFile::Bytes(png()));
+    let now = T + 55_000;
+    h.tick(now);
+    h.drain_until(now, |h| h.agent.sends().len() == 5);
+    let all = [
+        ("slow", 1),
+        ("", 4),
+        ("a question", 0),
+        ("something else", 0),
+        ("", 7),
+    ];
+    let all: Vec<(String, usize)> = all.iter().map(|(t, n)| (t.to_string(), *n)).collect();
+    assert_eq!(sent(&h), all);
+    assert!(lines(&h, &room).is_empty());
+}
+
+/// What a sync brings after an outage was not sent at one time.
+#[test]
+fn what_belongs_together_is_told_by_when_it_was_sent() {
+    let (mut h, _, room) = with_chat();
+    for id in ["$a", "$b", "$c", "$d"] {
+        h.transport.put_file(id, FakeFile::Bytes(png()));
+    }
+    let (minute, now) = (60_000, T + 20 * 60_000);
+    h.engine.handle_transport_event(
+        sent_at(picture(&room, "first", "$a"), now - 9 * minute),
+        now,
+    );
+    h.engine.handle_transport_event(
+        sent_at(picture(&room, "second", "$b"), now - 4 * minute),
+        now,
+    );
+    h.engine.handle_transport_event(
+        sent_at(text(&room, "about it"), now - 4 * minute + 900),
+        now,
+    );
+    // the text ended that one, though this came within its two seconds
+    h.engine.handle_transport_event(
+        sent_at(picture(&room, "third", "$c"), now - 4 * minute + 1_000),
+        now,
+    );
+    // a clock that is ahead is now
+    h.engine
+        .handle_transport_event(sent_at(picture(&room, "fourth", "$d"), now + minute), now);
+    h.tick(now + QUIET_MS);
+    h.drain_until(now + QUIET_MS, |h| h.agent.sends().len() == 4);
+    let texts: Vec<String> = h.agent.sends().into_iter().map(|(_, t)| t).collect();
+    assert_eq!(texts, ["first", "second\n\nabout it", "third", "fourth"]);
+}
+
+/// Pictures that go on coming are not waited for without end.
+#[test]
+fn a_message_stays_open_for_twenty_seconds_at_most() {
+    let (mut h, _, room) = with_chat();
+    for i in 0..12u64 {
+        let id = format!("${i}");
+        h.transport.put_file(&id, FakeFile::Bytes(png()));
+        h.push(picture(&room, &format!("words {i}"), &id), T + i * 1_900);
+    }
+    assert_eq!(lines(&h, &room), ["At most 10 files in one message."]);
+    let end = T + 11 * 1_900 + QUIET_MS;
+    h.tick(end);
+    h.drain_until(end, |h| !h.agent.sends().is_empty());
+    assert_eq!(sent(&h), one("words 11", 1));
+}
+
+/// Whatever a message waits for, its sender is told at once when it is one too many.
+#[test]
+fn the_limit_of_a_minute_is_asked_when_a_message_comes() {
+    let (mut h, _, room) = with_chat();
+    h.transport.put_file("$slow", FakeFile::Waits);
+    h.push(picture(&room, "", "$slow"), T);
+    h.tick(T + QUIET_MS);
+    let now = T + QUIET_MS;
+    h.drain_until(now, |h| h.transport.fetching().0 == 1);
+    // the picture is one of the five
+    for i in 1..=6 {
+        h.push(text(&room, &format!("m{i}")), now + i);
+    }
+    let too_many = "Too many messages; wait a minute.";
+    assert_eq!(lines(&h, &room), [too_many; 2], "the fifth and the sixth");
+    h.transport.put_file("$slow", FakeFile::Bytes(png()));
+    h.drain_until(now + 10, |h| h.agent.sends().len() == 5);
+    let texts: Vec<String> = h.agent.sends().into_iter().map(|(_, t)| t).collect();
+    assert_eq!(texts, ["", "m1", "m2", "m3", "m4"]);
+}
+
+#[test]
+fn only_so_many_messages_wait_in_a_chat() {
+    let (mut h, _, room) = with_chat();
+    h.transport.put_file("$slow", FakeFile::Waits);
+    h.push(picture(&room, "", "$slow"), T);
+    for i in 1..QUEUE_MAX as u64 {
+        h.push(text(&room, &format!("m{i}")), T + i * 13_000);
+    }
+    assert!(lines(&h, &room).is_empty());
+    let now = T + QUEUE_MAX as u64 * 13_000;
+    h.push(text(&room, "one more"), now);
+    let full = "Too many messages wait here. Send it again in a moment.";
+    assert_eq!(lines(&h, &room), [full]);
+    for id in ["$a", "$b", "$c"] {
+        h.push(picture(&room, "", id), now + 1);
+    }
+    assert_eq!(lines(&h, &room), [full; 2], "once for an album");
+    h.transport.put_file("$slow", FakeFile::Bytes(png()));
+    h.drain_until(now + 2, |h| h.agent.sends().len() == QUEUE_MAX);
+    assert!(!h.engine.has_live_state());
+}
+
+/// It holds a place that other chats wait for.
+#[test]
+fn all_files_of_a_message_have_two_minutes_together() {
+    let (mut h, _, room) = with_chat();
+    for i in 0..4 {
+        h.transport.put_file(&format!("$f{i}"), FakeFile::Waits);
+        h.push(picture(&room, "", &format!("$f{i}")), T);
+    }
+    let mut now = T + QUIET_MS;
+    h.tick(now);
+    for (i, seconds) in [60, 60, 20].into_iter().enumerate() {
+        h.drain_until(now, |h| h.transport.fetching().0 == 1);
+        let within = h.transport.within().as_secs_f32();
+        assert!((within - seconds as f32).abs() < 5.0, "{i}: {within}");
+        now += 50_000;
+        h.transport
+            .put_file(&format!("$f{i}"), FakeFile::Bytes(png()));
+        h.drain_until(now, |h| {
+            h.transport.fetches().len() > i + 1 || !self::lines(h, &room).is_empty()
+        });
+    }
+    assert_eq!(
+        lines(&h, &room),
+        ["File 4 of 4: Could not get that picture. Send it again. None of them was sent."]
+    );
+    assert_eq!(h.transport.fetches().len(), 3);
+}
+
+/// To give the agent a picture is to decode it. Nothing else of the gateway waits for that.
+#[test]
+fn a_message_with_files_is_sent_beside_everything_else() {
+    let (mut h, chat, room) = with_chat();
+    let (_, other) = new_chat(&mut h, T, "");
+    let gate = h.agent.block_files();
+    h.transport.put_file("$a", FakeFile::Bytes(png()));
+    h.push(picture(&room, "look", "$a"), T);
+    let now = T + QUIET_MS;
+    h.tick(now);
+    h.drain_until(now, |_| gate.is_entered());
+    h.push(text(&other, "!help"), now);
+    assert_eq!(lines(&h, &other).len(), 1);
+    h.push(text(&room, "never sent"), now);
+    h.push(text(&room, "!stop"), now);
+    assert_eq!(lines(&h, &room), ["Stopped."]);
+    h.push(text(&room, "after it"), now + 1);
+    assert!(h.agent.sends().is_empty(), "it waits for its place");
+    gate.release();
+    h.drain_until(now + 1, |h| h.agent.sends().len() == 2);
+    let texts: Vec<String> = h.agent.sends().into_iter().map(|(_, t)| t).collect();
+    assert_eq!(texts, ["look", "after it"]);
+    // the stop came before there was a turn: the turn is stopped when it is there
+    assert_eq!(h.agent.cancels(), [chat.clone(), chat.clone()]);
+    assert!(h.engine.state().chats[&chat].running, "the next one runs");
+    assert_eq!(lines(&h, &room), ["Stopped."]);
+    assert!(!h.engine.has_live_state());
+}
+
+/// A turn can be over before the gateway hears that its message was taken.
+#[test]
+fn a_turn_that_ended_already_does_not_run() {
+    let (mut h, chat, room) = with_chat();
+    h.transport.put_file("$a", FakeFile::Bytes(png()));
+    let gate = h.agent.block_files();
+    h.push(picture(&room, "look", "$a"), T);
+    let now = T + QUIET_MS;
+    h.tick(now);
+    h.drain_until(now, |_| gate.is_entered());
+    gate.release();
+    crate::serve::feature_tests::wait_for("the send", || !h.agent.sends().is_empty());
+    h.agent.cancel_quietly(&chat);
+    h.drain_until(now, |h| !h.engine.has_live_state());
+    assert!(!h.engine.state().chats[&chat].running);
+}
+
+/// The feature stops: no thread of a file goes on.
+#[test]
+fn a_fetch_ends_with_the_feature() {
+    let (mut h, _, room) = with_chat();
+    let scope = FeatureScope::new("gateway-test", None);
+    h.engine.set_spawner(scope.spawner());
+    h.engine.set_fetch_time(PATIENCE * 10);
+    h.transport.put_file("$a", FakeFile::Waits);
+    h.push(picture(&room, "look", "$a"), T);
+    h.tick(T + QUIET_MS);
+    h.drain_until(T + QUIET_MS, |h| h.transport.fetching().0 == 1);
+    let left = scope.shutdown(PATIENCE);
+    assert!(left.is_empty(), "{left:?}");
+    assert_eq!(h.transport.fetching().0, 0);
+    // and none begins
+    h.push(picture(&room, "again", "$a"), T + 60_000);
+}
+
+/// The key of a file is kept for as long as a reply can need it, and no longer.
+#[test]
+fn the_way_to_a_file_is_kept_while_it_is_of_use() {
+    let way = |room: &str, id: &str| {
+        let key = Arc::new("key");
+        let mut event = picture(room, "", id);
+        if let TransportEvent::Attachment { file: Some(f), .. } = &mut event {
+            f.handle = FileHandle::new(Arc::clone(&key));
+            assert!(!format!("{f:?}").contains("key"));
+        }
+        (key, event)
+    };
+    let held = |key: &Arc<&str>| Arc::strong_count(key) > 1;
+
+    let (mut h, chat, room) = with_chat();
+    h.transport.put_file("$a", FakeFile::Bytes(png()));
+    let (sent_key, event) = way(&room, "$a");
+    h.push(event, T);
+    h.tick(T + QUIET_MS);
+    h.drain_until(T + QUIET_MS, |h| !h.engine.has_live_state());
+    assert!(!held(&sent_key), "it is in the vault");
+    assert_eq!(h.engine.incoming().kept(&chat), [("$a".to_string(), false)]);
+
+    // one that was refused can be asked for again, until the login it came to ends
+    let (key, event) = way(&room, "$b");
+    h.push(event, T + 10_000);
+    h.tick(T + 10_000 + QUIET_MS);
+    h.drain_until(T + 10_000 + QUIET_MS, |h| !h.engine.has_live_state());
+    assert!(held(&key));
+    h.login();
+    assert!(!held(&key));
+    assert_eq!(h.engine.incoming().kept(&chat), [("$a".to_string(), false)]);
+
+    // a picture where no agent reads it
+    let (control, event) = way("!ctrl", "$c");
+    h.push(event, T + 20_000);
+    assert!(!held(&control));
+
+    type End = fn(&mut Harness, &str, u64);
+    let ends: [End; 2] = [
+        |h, room, now| h.push(text(room, "!archive"), now),
+        |h, _, now| remove_alice(h, now),
+    ];
+    for end in ends {
+        let (mut h, chat, room) = with_chat();
+        let (key, event) = way(&room, "$a");
+        h.push(event, T);
+        h.tick(T + QUIET_MS);
+        h.drain_until(T + QUIET_MS, |h| !h.engine.has_live_state());
+        assert!(held(&key));
+        end(&mut h, &room, T + 10_000);
+        assert!(!held(&key));
+        assert!(h.engine.incoming().kept(&chat).is_empty());
+    }
+
+    // the chat gets another room
+    let mut incoming = Incoming::default();
+    let (key, event) = way("!old", "$a");
+    let TransportEvent::Attachment { message, file } = event else {
+        unreachable!()
+    };
+    incoming.add_file("chat", message, file.unwrap(), T);
+    incoming.drop_chat("chat");
+    incoming.moved("chat", "!old");
+    assert!(held(&key));
+    incoming.moved("chat", "!new");
+    assert!(!held(&key));
+}
+
+/// How many files a reply can name has nothing to do with what is on its way.
+#[test]
+fn a_file_that_waits_is_fetched_however_many_came_after_it() {
+    let (mut h, chat, room) = with_chat();
+    h.transport.put_file("$slow", FakeFile::Waits);
+    h.transport.put_file("$next", FakeFile::Bytes(png()));
+    for id in ["$slow", "$next"] {
+        h.push(picture(&room, "", id), T);
+    }
+    let now = T + QUIET_MS;
+    h.tick(now);
+    h.drain_until(now, |h| h.transport.fetching().0 == 1);
+    for i in 0..=FILES_KEPT as u64 {
+        h.push(picture(&room, "", &format!("$later{i}")), now + 1_000 + i);
+    }
+    let kept = h.engine.incoming().kept(&chat);
+    assert_eq!(kept.len(), FILES_KEPT);
+    assert_eq!(kept[0].0, "$later1");
+    h.transport.put_file("$slow", FakeFile::Bytes(png()));
+    h.drain_until(now + 2_000, |h| !h.agent.sends().is_empty());
+    assert_eq!(sent(&h), one("", 2));
+}
+
+#[test]
+fn what_its_sender_deletes_while_it_waits_is_not_sent() {
+    let (mut h, _, room) = with_chat();
+    h.transport.put_file("$a", FakeFile::Waits);
+    h.push(picture(&room, "wrong one", "$a"), T);
+    let now = T + QUIET_MS;
+    h.tick(now);
+    h.drain_until(now, |h| h.transport.fetching().0 == 1);
+    h.push(
+        Harness::bound_message_with_id(&room, ALICE, "take it back", "$t"),
+        now,
+    );
+    h.push(text(&room, "go on"), now);
+    h.push(Harness::removed(&room, "$t"), now);
+    h.push(Harness::removed("!elsewhere", "$a"), now);
+    assert_eq!(h.transport.fetching().0, 1, "another room's");
+    h.push(Harness::removed(&room, "$a"), now);
+    h.drain_until(now, |h| h.transport.fetching().0 == 0);
+    h.drain_until(now, |h| !h.agent.sends().is_empty());
+    assert_eq!(sent(&h), one("go on", 0));
+    // a reply to it is words
+    h.push(reply(&room, "and that one?", "$a"), now + 1);
+    assert_eq!(sent(&h)[1], ("and that one?".to_string(), 0));
+    assert_eq!(h.transport.fetches().len(), 1);
+
+    // one of an album: the others go, without its caption
+    let now = T + 70_000;
+    h.transport.put_file("$one", FakeFile::Waits);
+    h.transport.put_file("$two", FakeFile::Bytes(pdf()));
+    h.push(picture(&room, "the first", "$one"), now);
+    h.push(picture(&room, "the second", "$two"), now);
+    h.push(text(&room, "look"), now);
+    h.drain_until(now, |h| h.transport.fetching().0 == 1);
+    h.push(Harness::removed(&room, "$one"), now);
+    h.drain_until(now, |h| !h.engine.has_live_state());
+    assert_eq!(sent(&h)[2], ("the second\n\nlook".to_string(), 1));
+    assert_eq!(h.agent.sent_files()[2].1[0].bytes, pdf());
+    assert!(lines(&h, &room).is_empty());
+    assert!(!h.engine.has_live_state());
+}
+
+/// Who may not write any more is asked when a message goes, not only when it came.
+#[test]
+fn nothing_goes_for_who_was_removed_meanwhile() {
+    // a text that is queued for the agent already
+    let (mut h, _, room) = with_chat();
+    h.engine.handle_transport_event(text(&room, "go"), T);
+    remove_alice(&mut h, T);
+    h.drain(T);
+    assert!(h.agent.sends().is_empty());
+
+    // a picture that is here, and whose turn is queued
+    let (mut h, _, room) = with_chat();
+    h.transport.put_file("$a", FakeFile::Waits);
+    h.push(picture(&room, "look", "$a"), T);
+    let now = T + QUIET_MS;
+    h.tick(now);
+    h.drain_until(now, |h| h.transport.fetching().0 == 1);
+    h.transport.put_file("$a", FakeFile::Bytes(png()));
+    let queue = Arc::clone(&h.queue);
+    crate::serve::feature_tests::wait_for("the picture", || !queue.lock().is_empty());
+    let (chat, fetched) = queue.lock().pop_front().unwrap();
+    h.engine.on_agent_notification(&chat, fetched, now);
+    remove_alice(&mut h, now);
+    h.run_for(now, 3);
+    assert!(h.agent.sends().is_empty());
+    assert!(lines(&h, &room).is_empty());
+}
+
+#[test]
+fn nothing_goes_from_a_device_that_is_not_verified_any_more() {
+    let (mut h, _, room) = with_chat();
+    h.transport.put_file("$a", FakeFile::Waits);
+    h.push(picture(&room, "look", "$a"), T);
+    let now = T + QUIET_MS;
+    h.tick(now);
+    h.drain_until(now, |h| h.transport.fetching().0 == 1);
+    h.push(text(&room, "and then"), now);
+    h.transport.distrust("USERDEV");
+    h.transport.put_file("$a", FakeFile::Bytes(png()));
+    h.drain_until(now, |h| !h.engine.has_live_state());
+    h.run_for(now, 2);
+    assert!(h.agent.sends().is_empty());
+    assert!(lines(&h, &room).is_empty());
 }
 
 /// One picture is one message of its user's minute, and so is an album.
@@ -583,7 +1025,6 @@ fn an_album_counts_as_one_message() {
     h.drain_until(T + QUIET_MS, |h| h.agent.sends().len() == per_minute);
     h.transport.put_file("$c", FakeFile::Bytes(png()));
     h.push(picture(&room, "", "$c"), T + QUIET_MS);
-    h.tick(T + 2 * QUIET_MS);
     assert_eq!(
         lines(&h, &room),
         ["Too many messages; wait a minute."],
@@ -629,7 +1070,7 @@ fn no_log_and_no_event_has_the_caption_or_the_bytes() {
         bytes: png(),
     };
     let event = AgentNotification::FileFetched {
-        batch: 1,
+        job: 1,
         file: Ok(file),
     };
     assert!(!format!("{event:?}").contains(MARKER));

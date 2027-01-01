@@ -7,7 +7,7 @@ use super::incoming::NotFetched;
 use crate::agent::backend::AgentModel;
 use crate::agent::cards::{CardReply, ClosedCard, OpenCard};
 use crate::agent::chat_store::handoff_in_progress_message;
-use crate::agent::events::{AgentEvent, TurnChangesSummary, TurnFinishReason};
+use crate::agent::events::{AgentEvent, ContextRef, TurnChangesSummary, TurnFinishReason};
 use crate::agent::files::{FileKind, FileRefused, NewFile};
 use crate::agent::session::{AGENT_UNAVAILABLE, OTHER_PROJECT};
 use crate::control::protocol::OwnershipRefusal;
@@ -72,9 +72,23 @@ pub enum AgentNotification {
     },
     /// What came of fetching a file of the room (`core::incoming`), from the thread that did.
     FileFetched {
-        batch: u64,
+        job: u64,
         file: Result<NewFile, NotFetched>,
     },
+    /// What came of giving the agent a message with files, from the thread that did: where its new
+    /// files are in the vault, in order.
+    FilesSent {
+        job: u64,
+        result: Result<Vec<ContextRef>, NotSent>,
+    },
+}
+
+/// Why a message that waited was not given to the agent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NotSent {
+    /// Nobody waits for it any more, or who sent it may not write here any more: nothing is said.
+    Dropped,
+    Refused(SendRefused),
 }
 
 pub type AgentSink = Arc<dyn Fn(AgentNotification) + Send + Sync>;
@@ -305,8 +319,9 @@ pub trait AgentPort: Send + Sync {
     fn close_chat(&self, _chat_id: &str) {}
 
     /// Send a user message (queued during a running turn, never an implicit steer), once per message
-    /// id. Starting the session lazily on the first message is the port's job.
-    fn send(&self, chat_id: &str, message: HostMessage) -> Result<(), SendRefused>;
+    /// id. Starting the session lazily on the first message is the port's job. Where its new files were
+    /// saved, in order. Blocking, and one with files may take a while: each picture is decoded.
+    fn send(&self, chat_id: &str, message: HostMessage) -> Result<Vec<ContextRef>, SendRefused>;
 
     /// Whether the chat's model takes files of these kinds, before one is fetched. What is not known
     /// is no refusal: [`Self::send`] can still refuse them. Starts nothing; reads the disk.

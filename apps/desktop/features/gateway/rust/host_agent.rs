@@ -11,7 +11,7 @@ use super::core::agent::{
 use super::core::cards::CardKey;
 use crate::agent::backend::AgentModel;
 use crate::agent::cards::{CardPlace, CardReply, ALREADY_ANSWERED};
-use crate::agent::events::AgentEvent;
+use crate::agent::events::{AgentEvent, ContextRef};
 use crate::agent::files::{FileKind, FileRefused};
 use crate::agent::host_chats::{ChatNews, ChatSink, HostChats, HostMessage, SendRefused};
 use crate::agent::host_settings::host_permission_mode;
@@ -257,11 +257,11 @@ impl AgentPort for HostAgent {
         }
     }
 
-    fn send(&self, chat_id: &str, message: HostMessage) -> Result<(), SendRefused> {
+    fn send(&self, chat_id: &str, message: HostMessage) -> Result<Vec<ContextRef>, SendRefused> {
         let closed = || SendRefused::Failed("chat is not open".to_string());
         let agent = self.agent().map_err(SendRefused::Failed)?;
         let (open, sink) = self.opens.lock().get(chat_id).cloned().ok_or_else(closed)?;
-        agent.send(
+        let saved = agent.send_saving(
             &open,
             SessionOrigin::HostGateway,
             Some(room_sink(
@@ -277,7 +277,7 @@ impl AgentPort for HostAgent {
             agent.close(&open.label, chat_id);
             return Err(closed());
         }
-        Ok(())
+        Ok(saved)
     }
 
     fn close_chat(&self, chat_id: &str) {
