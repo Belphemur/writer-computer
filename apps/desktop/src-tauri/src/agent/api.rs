@@ -202,6 +202,53 @@ pub struct CardsAsk {
 /// under the session's lock: an answer is a memory lookup, never IO.
 pub static CARDS_OPEN: Provider<CardsAsk, bool> = Provider::new("agent.cards-open", "agent");
 
+/// The user stopped the chat: a card a feature still has open in it ends with everything else, so
+/// the feature drops it before the waiting calls are told. A memory lookup, never IO or a call back
+/// into the agent.
+pub static CARDS_STOPPED: Point<CardsAsk> = Point::new("agent.cards-stopped", "agent");
+
+/// Which card of a feature is asked about: the one a call of `command` waits on.
+#[derive(Debug, Clone)]
+pub struct CardQuery {
+    /// The vault root (canonical).
+    pub root: PathBuf,
+    pub chat_id: String,
+    pub card_id: String,
+    /// The command the waiting call is (`skill_update`).
+    pub command: String,
+}
+
+/// What a feature says about a card of its own.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CardLook {
+    /// It waits for the user: what it shows and which answers it takes.
+    Open(super::cards::CardView),
+    /// It is over, and how, when that is known without an answer.
+    Ended(super::cards::CardEnd),
+}
+
+/// "What does this card show" (ADR 2026-12-30): a card of a feature is shown where no code of the
+/// feature runs, a Matrix room or a desktop that follows a server's chat. The feature that raised
+/// it answers; no answer is a card nobody knows. Asked from a thread that may block, with no lock of
+/// the session held.
+pub static CARD_VIEW: Provider<CardQuery, CardLook> = Provider::new("agent.card-view", "agent");
+
+/// The user's answer to a card of a feature, given in one of those places.
+#[derive(Debug, Clone)]
+pub struct CardAnswerAsk {
+    pub card: CardQuery,
+    /// The window the chat belongs to.
+    pub label: String,
+    /// One of the card's own offers.
+    pub choice: super::cards::CardChoice,
+}
+
+/// Gives the answer to a feature's card: it does what its own card in the pane does, tells the
+/// waiting call and says how the card ended. The place the answer came from is the confirmation of a
+/// lasting one (ADR 2026-12-31, section 4). Asked like [`CARD_VIEW`].
+pub static CARD_ANSWER: Provider<CardAnswerAsk, Result<super::cards::CardEnd, String>> =
+    Provider::new("agent.card-answer", "agent");
+
 /// "Is this `run_python` call a skill's script" (ADR 2026-12-02, addendum 2026-12-03): the
 /// question of [`SKILL_SCRIPT`]. The Python feature asks before it runs a call of an agent, with
 /// the call's own text, `files` and secret names, and the chat the request came from (already

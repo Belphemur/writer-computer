@@ -443,7 +443,7 @@ mod tests {
         ]);
         assert!(digest_of_request(&RUN_DESC, &positional).is_none());
         assert!(digest_of_request(&WRITE_DESC, &positional).is_none());
-        assert!(protocol::from_value::<SampleArgs>(positional).is_err());
+        assert!(protocol::from_wire::<SampleArgs>(positional).is_err());
     }
 
     /// Pinned: a change here is a protocol change between the stream's side and the request's.

@@ -154,6 +154,9 @@ function makeTarget(over: Partial<AgentRemoteChat<AgentEvent>> = {}) {
       stops.push(stop);
       return stop;
     }),
+    viewCard: vi.fn(async () => null),
+    answerCard: vi.fn(async () => ({ state: "taken" as const })),
+    enterSecret: vi.fn(async () => {}),
     read: vi.fn(async () => ({ markdown: NOTE, summary: {} })),
     action: vi.fn(async () => ({ summary: { chatId: RID, title: "Renamed" } })),
     takeOver: vi.fn(async () => ({ markdown: NOTE, epoch: 3 })),

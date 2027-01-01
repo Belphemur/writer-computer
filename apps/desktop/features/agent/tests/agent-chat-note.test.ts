@@ -531,7 +531,7 @@ describe("helpers", () => {
     expect(Math.ceil(Array.from(seed.text).length / 4)).toBeLessThanOrEqual(1100);
   });
 
-  for (const name of ["unsent", "branched"]) {
+  for (const name of ["unsent", "branched", "attached", "attached-in-project"]) {
     it(`replays ${name}.md exactly like the Rust fold (shared golden text)`, () => {
       const dir = join(FIXTURES, "replay-seed");
       const md = readFileSync(join(dir, `${name}.md`), "utf8");
@@ -547,6 +547,10 @@ describe("helpers", () => {
           "[This chat branched from \"Plan the 'review'\"; its summary follows.]",
         );
         expect(seed.turnsIncluded).toBeLessThan(seed.turnsTotal);
+      }
+      if (name === "attached") {
+        expect(seed.text).toContain("User: (attached: .writer/chats/assets/photo 1.jpg)");
+        expect(seed.turnsIncluded).toBe(seed.turnsTotal);
       }
       if (name === "unsent") {
         expect(seed.text).not.toContain("Only the client ones.");

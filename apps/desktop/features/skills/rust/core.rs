@@ -447,9 +447,16 @@ impl std::fmt::Display for AnswerError {
 /// `shared/skill-allow-notes.json`: the native dialogs below say it, and the web card says it
 /// under the same choice (`web/lib/allow-notes.ts` reads the file). The file is the one source.
 #[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct AllowNotes {
     chat: String,
     project: String,
+    data_writes: String,
+}
+
+/// The line a card says when its approval lets the skill's runs change their own files.
+pub fn data_writes_line() -> &'static str {
+    &ALLOW_NOTES.data_writes
 }
 
 static ALLOW_NOTES: std::sync::LazyLock<AllowNotes> = std::sync::LazyLock::new(|| {
@@ -493,6 +500,35 @@ fn keep_text(name: &str, chat: bool) -> String {
             "in this project"
         },
     )
+}
+
+/// The user's answer to a card, from wherever it was given: the review is answered, the chat holds
+/// what was allowed for it, and the agent hears what the user chose. The one path of the pane's
+/// command and of an answer from a room or a following desktop.
+pub fn answer_and_tell(
+    reviews: &super::review::Reviews,
+    confirm: &dyn Confirm,
+    allow: &dyn Allowances,
+    sessions: Option<&crate::agent::session::AgentSessions>,
+    root: &Path,
+    label: &str,
+    a: &ReviewAnswer,
+) -> Result<ReviewAnswered, AnswerError> {
+    let answered = answer_review(reviews, confirm, allow, root, a, std::time::Instant::now())?;
+    let chat = a.chat.as_deref();
+    // "Allow for this chat": the chat's session holds it before the agent hears the answer, so the
+    // call that takes it (or its retry) already finds it. A chat that ended holds nothing: the run
+    // is approved this once
+    let for_chat = hold_for_chat(sessions, label, chat, &answered);
+    // the card is closed: the agent is told what the user chose, and an automatic reload that waited
+    // for the card runs before that message is written (with the agent off, nobody to tell)
+    let told = tell_agent(sessions, label, chat, &a.id, &answered.note, reviews);
+    Ok(ReviewAnswered {
+        recorded: answered.recorded,
+        not_saved: answered.not_saved,
+        for_chat,
+        told,
+    })
 }
 
 /// Answers a card: on Approve the one-shot ticket is minted; a run's approval is remembered when

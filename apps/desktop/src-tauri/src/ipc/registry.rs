@@ -412,7 +412,7 @@ impl<T: Rpc> Endpoint for Adapted<T> {
         raw: rmpv::Value,
         origin: Origin,
     ) -> BoxFuture<'static, Result<rmpv::Value, IpcError>> {
-        let args: T::Args = match super::protocol::from_value(raw.clone()) {
+        let args: T::Args = match super::protocol::from_wire(raw.clone()) {
             Ok(a) => a,
             Err(e) => return boxed(async move { Err(IpcError::invalid_args(e)) }),
         };
@@ -430,7 +430,7 @@ impl<T: Rpc> Endpoint for Adapted<T> {
         for key in keys {
             let raw =
                 rmpv::Value::Map(vec![(rmpv::Value::String((*key).into()), rmpv::Value::Nil)]);
-            if let Err(message) = super::protocol::from_value::<T::Args>(raw) {
+            if let Err(message) = super::protocol::from_wire::<T::Args>(raw) {
                 if message.contains(&format!("unknown field `{key}`")) {
                     return Err(format!(
                         "{}: ToolBinding key `{key}` is not a field of Args",
@@ -444,7 +444,7 @@ impl<T: Rpc> Endpoint for Adapted<T> {
             rmpv::Value::String(sentinel.into()),
             rmpv::Value::Nil,
         )]);
-        match super::protocol::from_value::<T::Args>(raw) {
+        match super::protocol::from_wire::<T::Args>(raw) {
             Err(message) if message.contains(&format!("unknown field `{sentinel}`")) => Ok(()),
             _ => Err(format!(
                 "{}: Args does not deny unknown fields",

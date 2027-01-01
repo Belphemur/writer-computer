@@ -36,6 +36,29 @@ describe("prompt golden (shared with the Rust encoder test)", () => {
     });
 });
 
+type FileLines = {
+  name: string;
+  text: string;
+  refs: PromptInput["refs"];
+  files: PromptInput["refs"];
+  cwd: string | null;
+  prompt: string;
+  sent: string;
+};
+const FILE_LINES = JSON.parse(
+  readFileSync(new URL("../../../shared/agent-file-lines-vectors.json", import.meta.url), "utf8"),
+) as { cases: FileLines[] };
+
+// a server adds the lines of the files it saved to a prompt that is already built: the result is
+// what the composer would have sent
+describe("file lines (shared with `files::with_file_lines` in Rust)", () => {
+  for (const c of FILE_LINES.cases)
+    it(c.name, () => {
+      expect(buildPrompt({ text: c.text, refs: c.refs, cwd: c.cwd })).toBe(c.prompt);
+      expect(buildPrompt({ text: c.text, refs: [...c.refs, ...c.files], cwd: c.cwd })).toBe(c.sent);
+    });
+});
+
 const note = (path: string) => ({ kind: "note", path }) as const;
 const active = (path: string) => ({ kind: "active-note", path, inline: false }) as const;
 

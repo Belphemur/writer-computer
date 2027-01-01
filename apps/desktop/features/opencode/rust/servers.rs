@@ -136,6 +136,11 @@ impl Servers {
         &self.host
     }
 
+    /// The app data folder; `None` when the host has none.
+    pub fn app_data(&self) -> Option<&Path> {
+        self.app_data.as_deref()
+    }
+
     /// A setting of the window as a string (`None` when unset or blank).
     pub fn setting(&self, label: &str, key: &str) -> Option<String> {
         host_text(&*self.host, label, key)
@@ -359,7 +364,7 @@ impl Servers {
         self.entries.lock().get(label)?.server.global_config()
     }
 
-    /// The models of the window's server (`commands::opencode_models`). Starts it. Blocking.
+    /// The models of the window's server. Starts it. Blocking.
     pub fn models(&self, label: &str, root: &Path) -> Result<Vec<OpencodeModel>, String> {
         let server = self.ensure_up(label, root)?;
         let client = server.connection().ok_or("OpenCode is not running")?.client;

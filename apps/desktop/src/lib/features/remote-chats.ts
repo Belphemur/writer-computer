@@ -29,7 +29,40 @@ export interface RemoteFollowSnapshot<E = RemoteFollowEvent> {
   stream?: string | null;
   events: RemoteEventEnvelope<E>[];
   resync: boolean;
+  /** The events that opened the cards open now, read after `events`. Null: the host does not say. */
+  openCards?: E[] | null;
 }
+
+/** What a card of the chat shows (`agent/cards.rs` `CardView`): the pane draws it as it is told. */
+export interface RemoteCardView {
+  title: string;
+  blocks: RemoteCardBlock[];
+  offers: { choice: RemoteCardChoice; label: string }[];
+  /** Names of secrets the card needs a value for. */
+  wants: string[];
+}
+export type RemoteCardBlock =
+  | { type: "text" | "agent-says"; text: string }
+  | { type: "code"; lang: string; text: string };
+export type RemoteCardChoice =
+  | "yes"
+  | "yes-stricter"
+  | "for-chat"
+  | "always"
+  | "no"
+  | "mute"
+  | { option: number };
+/** One choice, or the picked options of each question, from 0. */
+export type RemoteCardReply = { chose: RemoteCardChoice } | { picked: number[][] };
+
+/** What became of an answer. How the card ended comes with the chat's events. */
+export type RemoteCardAnswer =
+  | { state: "taken" }
+  /** The user said no to the app's own question: nothing was sent. */
+  | { state: "cancelled" }
+  | { state: "refused"; message: string }
+  /** No answer came back: whether it counts is not known. */
+  | { state: "unknown"; message: string };
 
 /** Where a follow stands: the last event seen and the stream it is in. */
 export type RemoteFollowCursor = Pick<RemoteFollowSnapshot, "afterSeq" | "stream">;
@@ -67,7 +100,13 @@ export interface AgentRemoteChat<E = RemoteFollowEvent> {
   ): Promise<() => void>;
   /** Read the note bytes for a follow resync. */
   read(chatId: string): Promise<RemoteReadResult>;
-  /** Route a chat action (rename, pin, unpin, archive, unarchive, delete) to the owner. */
+  /** What an open card shows; null for one that waits for nobody any more. */
+  viewCard(chatId: string, cardId: string): Promise<RemoteCardView | null>;
+  /** The user's answer to an open card. One that lasts is confirmed by the app first. */
+  answerCard(chatId: string, cardId: string, reply: RemoteCardReply): Promise<RemoteCardAnswer>;
+  /** Open the window where the user types the value of a secret a card wants. */
+  enterSecret(name: string): Promise<void>;
+  /** Route a chat action (rename, pin, unpin, archive, unarchive, delete, stop) to the owner. */
   action(chatId: string, action: string, title?: string): Promise<RemoteActionReply>;
   /** Take the chat over from its owner (becomes editable here); `requestId` is the host
    *  cancellation key (`cancelTakeOver`). */

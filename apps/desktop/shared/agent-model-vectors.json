@@ -19,5 +19,26 @@
     { "name": "claude-opus-4-1", "model": null },
     { "name": "Opus", "model": null },
     { "name": "opu", "model": null }
-  ]
+  ],
+  "reads": {
+    "models": [
+      { "id": "a/words", "label": "Words", "images": false, "pdfs": false },
+      { "id": "a/eyes", "label": "Eyes", "images": true, "pdfs": false },
+      { "id": "a/quiet", "label": "Quiet", "images": null, "pdfs": null }
+    ],
+    "cases": [
+      { "running": "a/words", "kinds": ["image"], "refused": "Words cannot read images" },
+      {
+        "running": "a/words#high",
+        "kinds": ["document", "image"],
+        "refused": "Words cannot read PDFs"
+      },
+      { "running": "a/words", "kinds": [], "refused": null },
+      { "running": "a/eyes", "kinds": ["image"], "refused": null },
+      { "running": "a/eyes", "kinds": ["image", "document"], "refused": "Eyes cannot read PDFs" },
+      { "running": "a/quiet", "kinds": ["image", "document"], "refused": null },
+      { "running": "a/unlisted", "kinds": ["image", "document"], "refused": null },
+      { "running": null, "kinds": ["image", "document"], "refused": null }
+    ]
+  }
 }

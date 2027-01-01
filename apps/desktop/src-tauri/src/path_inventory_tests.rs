@@ -281,7 +281,7 @@ const LOOKS: Table = &[
         &[
             ("agent/branch_notes.rs", 2),
             ("agent/changes.rs", 13),
-            ("agent/chat_store.rs", 16),
+            ("agent/chat_store.rs", 21),
             ("agent/config_sync.rs", 7),
             ("agent/files.rs", 2),
             ("agent/gate_source.rs", 3),

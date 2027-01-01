@@ -2,7 +2,8 @@
 //! network, no disk outside temp dirs.
 
 use super::agent::{
-    AgentNotification, AgentOpen, AgentPort, AgentSink, OwnershipRequestResult, TurnState,
+    AgentNotification, AgentOpen, AgentPort, AgentSink, NotAnswered, OwnershipRequestResult,
+    TurnState,
 };
 use super::config::{self, GatewayConfig, SettingsWriter};
 use super::engine::Engine;
@@ -12,7 +13,11 @@ use super::transport::{
     TransportEvent, TransportStatus,
 };
 use crate::agent::backend::AgentModel;
-use crate::agent::events::{PermissionDecision, Question, QuestionAnswer, SecretOutcome};
+use crate::agent::cards::{
+    self, CardBlock, CardChoice, CardEnd, CardKind, CardOffer, CardPlace, CardReply, CardView,
+    ClosedCard, OpenCard,
+};
+use crate::agent::events::Question;
 use crate::config::ConfigValue;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -24,8 +29,14 @@ struct FakeTransportState {
     status: TransportStatus,
     mode: ConnectionMode,
     events: VecDeque<TransportEvent>,
+    echoes: Vec<TransportEvent>,
     sent: Vec<(String, String)>,
     edits: Vec<(String, String, String)>,
+    /// `(message, reaction)` of every reaction the bot put there, in order.
+    reactions: Vec<(EventId, String)>,
+    fail_reactions: usize,
+    reaction_error: Option<TransportErrorKind>,
+    reaction_attempts: usize,
     joined: Vec<String>,
     left: Vec<String>,
     declined: Vec<String>,
@@ -75,7 +86,6 @@ struct FakeTransportState {
     mode_history: Vec<ConnectionMode>,
     sync_calls: u32,
     sync_gate: Option<Arc<SyncGate>>,
-    sync_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     op_gate: Option<(BlockedOp, Arc<SyncGate>)>,
     allowlist: Vec<String>,
     /// Test-controlled membership answers for `is_joined`: absent means joined (the default
@@ -94,6 +104,7 @@ pub enum BlockedOp {
     LeaveRoom,
     DeclineInvite,
     EditMessage,
+    SendReaction,
     AcceptVerification,
     RejectVerification,
 }
@@ -267,6 +278,24 @@ impl FakeTransport {
         self.inner.lock().edits.clone()
     }
 
+    pub fn reactions(&self) -> Vec<(EventId, String)> {
+        self.inner.lock().reactions.clone()
+    }
+
+    pub fn reaction_attempts(&self) -> usize {
+        self.inner.lock().reaction_attempts
+    }
+
+    /// The next `n` reactions of the bot are not taken (a transient network error).
+    pub fn fail_next_reactions(&self, n: usize) {
+        self.inner.lock().fail_reactions = n;
+    }
+
+    /// Every reaction of the bot answers `kind` until cleared.
+    pub fn fail_reactions_with(&self, kind: Option<TransportErrorKind>) {
+        self.inner.lock().reaction_error = kind;
+    }
+
     pub fn joined(&self) -> Vec<String> {
         self.inner.lock().joined.clone()
     }
@@ -342,10 +371,9 @@ impl FakeTransport {
         self.inner.lock().events.push_back(event);
     }
 
-    /// Run `hook` inside every `sync_once` (a test advancing its fake clock while the pass is
-    /// long-polling).
-    pub fn set_sync_hook(&self, hook: Arc<dyn Fn() + Send + Sync>) {
-        self.inner.lock().sync_hook = Some(hook);
+    /// The bot's own messages since the last sync: a homeserver puts them in the timeline.
+    pub fn take_echoes(&self) -> Vec<TransportEvent> {
+        std::mem::take(&mut self.inner.lock().echoes)
     }
 
     fn park_op(&self, op: BlockedOp) {
@@ -431,23 +459,17 @@ impl GatewayTransport for FakeTransport {
     }
 
     fn sync_once(&self) -> Result<Vec<TransportEvent>, TransportError> {
-        let (gate, hook) = {
-            let g = self.inner.lock();
-            (g.sync_gate.clone(), g.sync_hook.clone())
-        };
+        let gate = self.inner.lock().sync_gate.clone();
         if let Some(gate) = gate {
             gate.park();
-        }
-        if let Some(hook) = hook {
-            hook();
         }
         let mut g = self.inner.lock();
         g.sync_calls += 1;
         if g.mode == ConnectionMode::Idle {
             return Ok(Vec::new());
         }
-        let events: Vec<_> = g.events.drain(..).collect();
-        Ok(events)
+        let echoes = std::mem::take(&mut g.echoes);
+        Ok(echoes.into_iter().chain(g.events.drain(..)).collect())
     }
 
     fn create_encrypted_room(&self, name: &str, invite: &str) -> Result<String, TransportError> {
@@ -604,6 +626,10 @@ impl GatewayTransport for FakeTransport {
         g.next_event += 1;
         let id = format!("$e{}", g.next_event);
         g.sent.push((room_id.to_string(), body.to_string()));
+        g.echoes.push(TransportEvent::Echo {
+            room_id: room_id.to_string(),
+            event_id: id.clone(),
+        });
         g.taken.insert(txn_id.to_string(), id.clone());
         if g.lose_answers > 0 {
             g.lose_answers -= 1;
@@ -613,6 +639,41 @@ impl GatewayTransport for FakeTransport {
             ));
         }
         Ok(id)
+    }
+
+    fn send_reaction(
+        &self,
+        _room_id: &str,
+        event_id: &str,
+        key: &str,
+        txn_id: &str,
+    ) -> Result<(), TransportError> {
+        self.park_op(BlockedOp::SendReaction);
+        let mut g = self.inner.lock();
+        g.reaction_attempts += 1;
+        if g.taken.contains_key(txn_id) {
+            return Ok(());
+        }
+        if let Some(kind) = g.reaction_error {
+            return Err(TransportError::new(kind, "reaction failed"));
+        }
+        if g.fail_reactions > 0 {
+            g.fail_reactions -= 1;
+            return Err(TransportError::new(
+                TransportErrorKind::Network,
+                "reaction failed",
+            ));
+        }
+        let one = (event_id.to_string(), key.to_string());
+        if g.reactions.contains(&one) {
+            return Err(TransportError::new(
+                TransportErrorKind::Rejected,
+                "it is there already",
+            ));
+        }
+        g.reactions.push(one);
+        g.taken.insert(txn_id.to_string(), String::new());
+        Ok(())
     }
 
     fn edit_message(
@@ -689,10 +750,9 @@ struct FakeAgentState {
     sinks: HashMap<String, AgentSink>,
     sends: Vec<(String, String)>,
     cancels: Vec<String>,
-    permissions: Vec<(String, String, PermissionDecision)>,
-    open_permissions: HashSet<String>,
-    answers: Vec<(String, String, Option<Vec<QuestionAnswer>>)>,
-    secret_rows: Vec<(String, String, String, SecretOutcome)>,
+    /// `(chat, card)` of every card nobody answered yet.
+    open_cards: Vec<(String, String)>,
+    answers: Vec<(String, String, CardReply)>,
     models: Vec<(String, Option<String>)>,
     excerpts: HashMap<String, Vec<String>>,
     excerpt_calls: Vec<String>,
@@ -712,7 +772,9 @@ struct FakeAgentState {
     waiting: HashSet<String>,
     unsent: HashSet<String>,
     send_error: Option<String>,
-    fail_answers: bool,
+    waiting_cards: Vec<super::agent::WaitingCard>,
+    /// Answers are not taken, for this reason.
+    refuse_answers: Option<NotAnswered>,
 }
 
 #[derive(Default)]
@@ -735,8 +797,18 @@ impl FakeAgent {
     pub fn notify(&self, chat_id: &str, notification: AgentNotification) {
         let sink = {
             let mut g = self.inner.lock();
-            if let AgentNotification::PermissionRequest { request_id, .. } = &notification {
-                g.open_permissions.insert(request_id.clone());
+            match &notification {
+                AgentNotification::CardOpened(card) => {
+                    let one = (chat_id.to_string(), card.id.clone());
+                    if !g.open_cards.contains(&one) {
+                        g.open_cards.push(one);
+                    }
+                }
+                AgentNotification::CardClosed(card) => {
+                    g.open_cards
+                        .retain(|(c, id)| c != chat_id || *id != card.id);
+                }
+                _ => {}
             }
             if matches!(notification, AgentNotification::TurnFinished { .. }) {
                 g.running.remove(chat_id);
@@ -770,16 +842,37 @@ impl FakeAgent {
         self.inner.lock().send_error = error.map(str::to_string);
     }
 
-    /// The agent no longer waits: permission and question answers fail.
-    pub fn fail_answers(&self, fail: bool) {
-        self.inner.lock().fail_answers = fail;
+    /// The cards of the host's other chats.
+    pub fn set_waiting_cards(&self, cards: Vec<super::agent::WaitingCard>) {
+        self.inner.lock().waiting_cards = cards;
     }
 
-    /// Permission requests the fake backend raised and that have not been answered yet.
-    pub fn open_permissions(&self) -> Vec<String> {
-        let mut ids: Vec<String> = self.inner.lock().open_permissions.iter().cloned().collect();
-        ids.sort();
-        ids
+    /// Answers are not taken (`None`: they are again).
+    pub fn refuse_answers(&self, why: Option<NotAnswered>) {
+        self.inner.lock().refuse_answers = why;
+    }
+
+    /// The cards the fake backend raised and that are not closed.
+    pub fn open_cards(&self) -> Vec<(String, String)> {
+        self.inner.lock().open_cards.clone()
+    }
+
+    /// The agent stops waiting for every card of the chat, and says so.
+    fn drop_cards(&self, chat_id: &str) {
+        let (sink, gone) = {
+            let mut g = self.inner.lock();
+            let (gone, open) = std::mem::take(&mut g.open_cards)
+                .into_iter()
+                .partition(|(c, _)| c == chat_id);
+            g.open_cards = open;
+            (g.sinks.get(chat_id).cloned(), gone)
+        };
+        let gone: Vec<(String, String)> = gone;
+        for (_, id) in gone {
+            if let Some(sink) = &sink {
+                sink(closed(&id, CardEnd::Gone));
+            }
+        }
     }
 
     pub fn set_ownership_result(&self, result: OwnershipRequestResult) {
@@ -814,11 +907,7 @@ impl FakeAgent {
         self.inner.lock().cancels.clone()
     }
 
-    pub fn permissions(&self) -> Vec<(String, String, PermissionDecision)> {
-        self.inner.lock().permissions.clone()
-    }
-
-    pub fn answers(&self) -> Vec<(String, String, Option<Vec<QuestionAnswer>>)> {
+    pub fn answers(&self) -> Vec<(String, String, CardReply)> {
         self.inner.lock().answers.clone()
     }
 
@@ -839,10 +928,6 @@ impl FakeAgent {
 
     pub fn models(&self) -> Vec<(String, Option<String>)> {
         self.inner.lock().models.clone()
-    }
-
-    pub fn secret_rows(&self) -> Vec<(String, String, String, SecretOutcome)> {
-        self.inner.lock().secret_rows.clone()
     }
 
     pub fn set_excerpt(&self, chat_id: &str, lines: Vec<String>) {
@@ -885,6 +970,8 @@ fn listed_model(spec: &str) -> AgentModel {
         description: None,
         supports_effort: false,
         effort_levels: Vec::new(),
+        images: None,
+        pdfs: None,
     }
 }
 
@@ -949,65 +1036,62 @@ impl AgentPort for FakeAgent {
     }
 
     fn cancel(&self, chat_id: &str) -> Result<bool, String> {
+        self.drop_cards(chat_id);
         let mut g = self.inner.lock();
         g.cancels.push(chat_id.to_string());
-        g.open_permissions.clear();
         Ok(g.running.remove(chat_id))
     }
 
     fn close_chat(&self, chat_id: &str) {
+        self.drop_cards(chat_id);
         let mut g = self.inner.lock();
         g.cancels.push(chat_id.to_string());
-        g.open_permissions.clear();
         g.open_slots.remove(chat_id);
         g.sinks.remove(chat_id);
     }
 
-    fn permission(
+    fn answer_card(
         &self,
         chat_id: &str,
-        request_id: &str,
-        decision: PermissionDecision,
-    ) -> Result<(), String> {
-        let mut g = self.inner.lock();
-        g.open_permissions.remove(request_id);
-        g.permissions
-            .push((chat_id.to_string(), request_id.to_string(), decision));
-        if g.fail_answers {
-            return Err("no such request".into());
+        card_id: &str,
+        reply: &CardReply,
+    ) -> Result<(), NotAnswered> {
+        let sink = {
+            let mut g = self.inner.lock();
+            if let Some(why) = g.refuse_answers {
+                return Err(why);
+            }
+            let one = (chat_id.to_string(), card_id.to_string());
+            let Some(at) = g.open_cards.iter().position(|c| *c == one) else {
+                return Err(NotAnswered::Closed);
+            };
+            g.open_cards.remove(at);
+            g.answers.push((one.0, one.1, reply.clone()));
+            g.sinks.get(chat_id).cloned()
+        };
+        let end = match reply {
+            CardReply::Chose(CardChoice::Yes | CardChoice::YesStricter) => CardEnd::Allowed,
+            CardReply::Chose(CardChoice::ForChat) => CardEnd::AllowedForChat,
+            CardReply::Chose(CardChoice::Always) => CardEnd::AlwaysAllowed,
+            CardReply::Chose(CardChoice::No) => CardEnd::Denied,
+            CardReply::Chose(CardChoice::Mute) => CardEnd::Skipped,
+            CardReply::Chose(CardChoice::Option(_)) | CardReply::Picked(_) => CardEnd::Answered {
+                text: "picked".into(),
+            },
+        };
+        if let Some(sink) = sink {
+            sink(closed_at(card_id, end, Some(CardPlace::Room)));
         }
         Ok(())
     }
 
-    fn answer_question(
+    fn waiting_cards(
         &self,
-        chat_id: &str,
-        request_id: &str,
-        answers: Option<Vec<QuestionAnswer>>,
-    ) -> Result<(), String> {
-        let mut g = self.inner.lock();
-        g.answers
-            .push((chat_id.to_string(), request_id.to_string(), answers));
-        if g.fail_answers {
-            return Err("no such request".into());
-        }
-        Ok(())
-    }
-
-    fn finish_secret_row(
-        &self,
-        chat_id: &str,
-        request_id: &str,
-        name: &str,
-        outcome: SecretOutcome,
-    ) -> Result<(), String> {
-        self.inner.lock().secret_rows.push((
-            chat_id.to_string(),
-            request_id.to_string(),
-            name.to_string(),
-            outcome,
-        ));
-        Ok(())
+        shown: &std::collections::BTreeSet<super::cards::CardKey>,
+    ) -> Vec<super::agent::WaitingCard> {
+        let mut all = self.inner.lock().waiting_cards.clone();
+        all.retain(|c| !shown.contains(&(c.chat_id.clone(), c.card_id.clone())));
+        all
     }
 
     fn set_model(&self, chat_id: &str, model: Option<&str>) -> Result<(), String> {
@@ -1238,10 +1322,15 @@ impl Harness {
             let next = self.queue.lock().pop_front();
             match next {
                 Some((chat, n)) => self.engine.on_agent_notification(&chat, n, now),
-                None => break,
+                None => {
+                    // an answer that is given says at once how its card ended
+                    self.pump(now);
+                    if self.queue.lock().is_empty() {
+                        break;
+                    }
+                }
             }
         }
-        self.pump(now);
     }
 
     pub fn pump(&mut self, now: u64) {
@@ -1269,7 +1358,16 @@ impl Harness {
         self.drain(now);
     }
 
+    /// `event` comes after everything the bot has sent.
     pub fn push(&mut self, event: TransportEvent, now: u64) {
+        for echo in self.transport.take_echoes() {
+            self.engine.handle_transport_event(echo, now);
+        }
+        self.push_late(event, now);
+    }
+
+    /// `event` was sent before the bot's newest messages, and is read after they were posted.
+    pub fn push_late(&mut self, event: TransportEvent, now: u64) {
         self.engine.handle_transport_event(event, now);
         self.drain(now);
     }
@@ -1342,6 +1440,23 @@ impl Harness {
         })
     }
 
+    /// Alice's reaction with an id of its own, so that it can be taken back.
+    pub fn reaction_as(room: &str, target: &str, key: &str, id: &str) -> TransportEvent {
+        let TransportEvent::Reaction(mut r) = Self::reaction(room, target, key) else {
+            unreachable!()
+        };
+        r.event_id = id.into();
+        TransportEvent::Reaction(r)
+    }
+
+    pub fn removed(room: &str, event_id: &str) -> TransportEvent {
+        TransportEvent::EventRemoved {
+            room_id: room.into(),
+            removed_event_id: event_id.into(),
+            sender: "@alice:m.example".into(),
+        }
+    }
+
     pub fn invite(room: &str, sender: &str, encrypted: bool) -> TransportEvent {
         Self::invite_direct(room, sender, encrypted, true)
     }
@@ -1359,6 +1474,86 @@ impl Harness {
             is_direct,
         })
     }
+}
+
+pub const YES: CardReply = CardReply::Chose(CardChoice::Yes);
+pub const NO: CardReply = CardReply::Chose(CardChoice::No);
+
+pub fn offers(all: &[(CardChoice, &str)]) -> Vec<CardOffer> {
+    all.iter()
+        .map(|(choice, label)| CardOffer {
+            choice: *choice,
+            label: (*label).into(),
+        })
+        .collect()
+}
+
+/// A card with nothing but its title, its blocks and its answers.
+pub fn card(id: &str, kind: CardKind, view: CardView) -> OpenCard {
+    OpenCard {
+        kind,
+        id: id.into(),
+        view,
+        questions: Vec::new(),
+        shell: false,
+        input: serde_json::Value::Null,
+    }
+}
+
+/// A permission card, as the agent core shows one.
+pub fn ask(id: &str, tool: &str, input: serde_json::Value, shell: bool) -> AgentNotification {
+    let shown = match input.get("command").and_then(|c| c.as_str()) {
+        Some(command) if shell => command.to_string(),
+        _ => serde_json::to_string_pretty(&input).unwrap(),
+    };
+    let view = CardView {
+        title: format!("Permission: {tool}"),
+        blocks: vec![cards::code("", &shown)],
+        offers: offers(&[(CardChoice::Yes, "allow once"), (CardChoice::No, "deny")]),
+        wants: Vec::new(),
+    };
+    AgentNotification::CardOpened(OpenCard {
+        shell,
+        input,
+        ..card(id, CardKind::Permission, view)
+    })
+}
+
+pub fn asks(id: &str, questions: Vec<Question>) -> AgentNotification {
+    let view = cards::question_view(&questions[0], 1, questions.len());
+    AgentNotification::CardOpened(OpenCard {
+        questions,
+        ..card(id, CardKind::Question, view)
+    })
+}
+
+/// A request for secrets the host does not have.
+pub fn wants(id: &str, names: &[&str]) -> AgentNotification {
+    let view = CardView {
+        title: format!("The agent needs {}", names.join(", ")),
+        blocks: vec![CardBlock::Text {
+            text: cards::ENTER_ON_DESKTOP.into(),
+        }],
+        offers: offers(&[
+            (CardChoice::No, "not now"),
+            (CardChoice::Mute, "don't ask again in this chat"),
+        ]),
+        wants: names.iter().map(|n| n.to_string()).collect(),
+    };
+    AgentNotification::CardOpened(card(id, CardKind::Secret, view))
+}
+
+pub fn closed_at(id: &str, end: CardEnd, place: Option<CardPlace>) -> AgentNotification {
+    AgentNotification::CardClosed(ClosedCard {
+        id: id.into(),
+        end,
+        place,
+    })
+}
+
+/// The card ended by itself.
+pub fn closed(id: &str, end: CardEnd) -> AgentNotification {
+    closed_at(id, end, None)
 }
 
 /// What a room gets from a pairing in a direct chat, and the one place the welcome is spelled out.
