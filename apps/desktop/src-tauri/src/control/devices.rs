@@ -133,6 +133,16 @@ pub fn list(data_dir: &Path) -> Result<Vec<DeviceRecord>, String> {
     Ok(load_doc(data_dir)?.devices)
 }
 
+/// What the user calls a paired desktop.
+pub fn name_of(data_dir: &Path, device_id: &str) -> String {
+    list(data_dir)
+        .ok()
+        .and_then(|all| all.into_iter().find(|d| d.device_id == device_id))
+        .map(|d| d.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "a desktop".into())
+}
+
 /// Authenticate a device token: the record whose stored hash matches (constant-time compare), or
 /// `None`. Every stored hash is compared so a hit does not short-circuit visibly.
 pub fn authenticate(data_dir: &Path, token: &str) -> Result<Option<DeviceRecord>, String> {

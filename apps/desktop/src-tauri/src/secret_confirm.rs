@@ -30,6 +30,18 @@ pub const DECLINED: &str = "EPERM: not confirmed in the dialog; nothing was chan
 /// neither yet, or the feature stopped): nothing was saved, and the card says so as it is.
 pub const UNAVAILABLE: &str = "Approvals are not available right now";
 
+/// The confirmation of a lasting answer on a host (ADR 2026-12-31, section 4): it has no window, and
+/// no plugin that could press a button. The user's own answer in the chat's room, or on a paired
+/// desktop that asked in its native dialog first, is the yes. Used only where such an answer is
+/// carried out; on the desktop itself every lasting answer asks in the dialog.
+pub struct AnsweredByUser;
+
+impl Confirm for AnsweredByUser {
+    fn confirm(&self, _: &str, _: &str, _: &str) -> bool {
+        true
+    }
+}
+
 const TITLE: &str = "Writer secrets";
 
 fn ask(confirm: &dyn Confirm, message: String) -> Result<(), String> {

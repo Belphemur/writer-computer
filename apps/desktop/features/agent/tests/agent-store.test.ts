@@ -632,6 +632,67 @@ describe("agent store: a turn against the recorded backend", () => {
       await finish(id);
     });
 
+    describe("with pictures", () => {
+      const pictures = (name: string, count: number) =>
+        Array.from({ length: count }, (_, i) => ({
+          kind: "image" as const,
+          path: `pics/${name}${i}.png`,
+        }));
+      async function enter(id: string, text: string, count: number) {
+        get().setDraft(id, { text, mentions: pictures(text, count), activeNote: false });
+        await get().sendMessage(text);
+      }
+      const files = (a: { context: { kind: string }[] }) =>
+        a.context.filter((r) => r.kind === "image").length;
+
+      it("6 and 6 are two deliveries, neither over the limit", async () => {
+        const id = await awaitingPermission();
+        const queue = vi.spyOn(mock, "queue");
+        const send = vi.spyOn(mock, "send");
+        await enter(id, "a", 6);
+        await enter(id, "b", 6);
+        // the CLI has the first; the chip shows both
+        expect(queue).toHaveBeenCalledTimes(1);
+        expect(get().queued[id]!.text).toBe("a\n\nb");
+        expect(get().queued[id]!.context).toHaveLength(12);
+        // its receipt leaves the second, which goes once the chat is idle
+        const first = queue.mock.calls[0]![0];
+        get().ingest(id, [{ type: "message-received", messageId: first.messageId }], 60);
+        expect(get().queued[id]).toMatchObject({ text: "b", id: null });
+        get().ingest(id, [finishedEvent("completed")], 61);
+        await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+        expect([files(first), files(send.mock.calls[0]![0])]).toEqual([6, 6]);
+        expect(get().queued[id]).toBeUndefined();
+        await finish(id);
+      });
+
+      it("held after a stop they go one a turn, as they were accepted, whatever the model is now", async () => {
+        const id = await awaitingPermission();
+        const send = vi.spyOn(mock, "send");
+        await enter(id, "a", 6);
+        await enter(id, "b", 6);
+        useAgentStore.setState({ chatModels: { [id]: { model: "words", effort: null } } });
+        await get().stop();
+        await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+        const sent = send.mock.calls.map(([a]) => [files(a), a.accepted]);
+        expect(sent).toEqual([
+          [6, true],
+          [6, true],
+        ]);
+        expect(get().queued[id]).toBeUndefined();
+        await mock.idle(id);
+      });
+
+      it("a fresh message is not marked as accepted: the backend checks it", async () => {
+        get().openPane();
+        const id = get().activeChatId!;
+        const send = vi.spyOn(mock, "send");
+        await enter(id, "a", 1);
+        expect(send.mock.calls[0]![0].accepted).toBeFalsy();
+        await mock.idle(id);
+      });
+    });
+
     it("while idle there is no line to write: an ordinary send", async () => {
       get().openPane();
       const id = get().activeChatId!;

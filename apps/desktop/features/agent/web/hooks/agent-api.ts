@@ -20,6 +20,7 @@ import type {
   SecretRunAnswer,
 } from "@features/agent/web/lib/events";
 import { backendOrDefault } from "@features/agent/web/lib/backends";
+import { isChatFileRef } from "@features/agent/web/lib/chat-files";
 import { logger } from "@/lib/logger";
 import { useSettingsStore } from "@/stores/settings-store";
 import { usePaneStore } from "@features/agent/web/stores/pane-store";
@@ -139,3 +140,7 @@ export const restoreAgentChats = (root: string) =>
     .getState()
     .restoreChats(root)
     .catch((e: unknown) => logger.warn("agent", `could not restore the open chats: ${String(e)}`));
+
+/** The images and PDFs the chat's draft holds now. */
+export const draftFileCount = (id: ChatId): number =>
+  useAgentStore.getState().drafts[id]?.mentions.filter(isChatFileRef).length ?? 0;

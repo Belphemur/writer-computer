@@ -213,11 +213,9 @@ fn the_wrapper_unsets_what_the_environment_sets_and_nothing_else() {
 #[cfg(unix)]
 #[test]
 fn the_wrapper_hides_the_servers_settings_from_the_commands_it_runs() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("writer-shell");
-    std::fs::write(&path, shell_wrapper()).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_script::write_executable(&path, &shell_wrapper());
     let s = settings_in(std::path::Path::new("/w"));
     let env = isolated_env(
         [
@@ -1228,7 +1226,7 @@ fn the_wrapper_is_not_rewritten_when_it_is_the_same_and_is_when_it_is_not() {
     // the same folder is another harness: stage the same file there, then start
     let w2 = h2.dir.path().join("opencode/writer-shell");
     std::fs::create_dir_all(w2.parent().unwrap()).unwrap();
-    std::fs::write(&w2, shell_wrapper()).unwrap();
+    crate::test_script::write_executable(&w2, &shell_wrapper());
     std::fs::set_permissions(&w2, std::fs::Permissions::from_mode(0o700)).unwrap();
     let ino2 = std::fs::metadata(&w2).unwrap().ino();
     h2.server.ensure_started().unwrap();
@@ -1251,12 +1249,10 @@ fn the_wrapper_is_not_rewritten_when_it_is_the_same_and_is_when_it_is_not() {
 #[cfg(unix)]
 #[test]
 fn the_wrapper_runs_the_users_shell_only_when_it_reads_posix() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let executable = |name: &str, text: &str| {
         let path = dir.path().join(name);
-        std::fs::write(&path, text).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_script::write_executable(&path, text);
         path
     };
     let wrapper = executable("writer-shell", &shell_wrapper());
@@ -1282,7 +1278,6 @@ fn the_wrapper_runs_the_users_shell_only_when_it_reads_posix() {
 #[cfg(unix)]
 #[test]
 fn a_shell_that_is_the_wrapper_itself_falls_back_to_sh() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let s = settings_in(dir.path());
     let env = isolated_env(
@@ -1297,8 +1292,7 @@ fn a_shell_that_is_the_wrapper_itself_falls_back_to_sh() {
     );
     assert!(env.iter().all(|(k, _)| k != "WRITER_USER_SHELL"));
     std::fs::create_dir_all(s.shell_wrapper.parent().unwrap()).unwrap();
-    std::fs::write(&s.shell_wrapper, shell_wrapper()).unwrap();
-    std::fs::set_permissions(&s.shell_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_script::write_executable(&s.shell_wrapper, &shell_wrapper());
     let out = std::process::Command::new(&s.shell_wrapper)
         .args(["-c", "echo ran $SHELL"])
         .env_clear()

@@ -711,8 +711,7 @@ fn serve_health_probe_maps_wildcards_and_fails_on_a_closed_port() {
     let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     assert!(probe_listener(&addr).is_ok());
-    drop(listener);
-    assert!(probe_listener(&addr).is_err());
+    assert!(probe_listener(crate::test_port::CLOSED[0]).is_err());
 }
 
 /// The mandatory §5.4 probe test: after `credentials.put` stores the Claude OAuth token in the
@@ -1127,7 +1126,7 @@ fn one_host_per_data_dir_is_enforced_by_an_exclusive_lock() {
     let first = super::cli::lock_data_dir(dir.path()).unwrap();
     let err = super::cli::lock_data_dir(dir.path()).unwrap_err();
     assert!(err.contains("another writer serve"), "{err}");
-    drop(first);
-    let second = super::cli::lock_data_dir(dir.path()).unwrap();
-    drop(second);
+    // (a program another test starts now still holds a lock that is only dropped: `docs/testing.md`)
+    first.unlock().unwrap();
+    super::cli::lock_data_dir(dir.path()).unwrap();
 }

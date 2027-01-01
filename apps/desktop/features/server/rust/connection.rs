@@ -586,6 +586,7 @@ fn refused_resubscribe_snapshot(
         events: Vec::new(),
         resync: true,
         stream: None,
+        open_cards: None,
     })
     .map(|v| snapshot_json(&v))
     .unwrap_or(serde_json::Value::Null)
@@ -1484,7 +1485,7 @@ mod tests {
                             ControlFrame::Subscribe(Subscribe { id, topic, args }) => {
                                 assert_eq!(topic, "follow");
                                 let parsed: FollowSubscribeArgs =
-                                    crate::ipc::protocol::from_value(args).unwrap();
+                                    crate::ipc::protocol::from_wire(args).unwrap();
                                 let after_seq = parsed.after_seq.unwrap_or(0);
                                 let snapshot = to_wire(&serde_json::json!({
                                     "chatId": parsed.chat_id,
@@ -1794,7 +1795,7 @@ mod tests {
                                 id: new_id, args, ..
                             }) => {
                                 let parsed: FollowSubscribeArgs =
-                                    crate::ipc::protocol::from_value(args).unwrap();
+                                    crate::ipc::protocol::from_wire(args).unwrap();
                                 *gap_arg_server.lock().unwrap() = Some(parsed.after_seq);
                                 let snapshot = to_wire(&serde_json::json!({
                                     "chatId": "chat-1",
@@ -1885,9 +1886,8 @@ mod tests {
         let host_id = identity.host_id.clone();
         let server_cfg =
             crate::control::tls::server_config(&identity.cert_der, &identity.key_der).unwrap();
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = probe.local_addr().unwrap();
-        drop(probe);
+        let away = crate::test_port::Away::new();
+        let addr = away.addr;
         let recorder = Arc::new(Recorder::default());
         let config = PersistentConfig {
             host_id: host_id.clone(),
@@ -1914,7 +1914,7 @@ mod tests {
         let err = client.subscribe("chat-1", None, None).unwrap_err();
         assert_eq!(err.code, ControlErrorCode::Timeout, "{err:?}");
 
-        let listener = std::net::TcpListener::bind(addr).unwrap();
+        let listener = away.listen();
         listener.set_nonblocking(true).unwrap();
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
         let seen_subscribes = Arc::new(StdMutex::new(Vec::<String>::new()));
@@ -1974,7 +1974,7 @@ mod tests {
                             })))) => {
                                 assert_eq!(topic, "follow");
                                 let parsed: FollowSubscribeArgs =
-                                    crate::ipc::protocol::from_value(args).unwrap();
+                                    crate::ipc::protocol::from_wire(args).unwrap();
                                 seen_server.lock().unwrap().push(parsed.chat_id);
                             }
                             Ok(Ok(Some(ControlFrame::Ping(protocol::Ping { nonce })))) => {
@@ -2082,9 +2082,8 @@ mod tests {
         let host_id = identity.host_id.clone();
         let server_cfg =
             crate::control::tls::server_config(&identity.cert_der, &identity.key_der).unwrap();
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let addr = probe.local_addr().unwrap();
-        drop(probe);
+        let away = crate::test_port::Away::new();
+        let addr = away.addr;
         let recorder = Arc::new(Recorder::default());
         let config = PersistentConfig {
             host_id: host_id.clone(),
@@ -2117,7 +2116,7 @@ mod tests {
             .unwrap_err();
         assert_eq!(err.code, ControlErrorCode::Timeout, "{err:?}");
 
-        let listener = std::net::TcpListener::bind(addr).unwrap();
+        let listener = away.listen();
         listener.set_nonblocking(true).unwrap();
         let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel::<()>();
         let seen_calls = Arc::new(StdMutex::new(Vec::<String>::new()));
@@ -2278,7 +2277,7 @@ mod tests {
                             panic!("expected Subscribe");
                         };
                         let parsed: FollowSubscribeArgs =
-                            crate::ipc::protocol::from_value(args).unwrap();
+                            crate::ipc::protocol::from_wire(args).unwrap();
                         seen_server.lock().unwrap().push(parsed.chat_id);
                         protocol::write_frame(
                             &mut stream,
@@ -2303,7 +2302,7 @@ mod tests {
                         {
                             Ok(Ok(Some(ControlFrame::Subscribe(Subscribe { args, .. })))) => {
                                 let parsed: FollowSubscribeArgs =
-                                    crate::ipc::protocol::from_value(args).unwrap();
+                                    crate::ipc::protocol::from_wire(args).unwrap();
                                 seen_server.lock().unwrap().push(parsed.chat_id);
                             }
                             Ok(Ok(Some(ControlFrame::Ping(protocol::Ping { nonce })))) => {
@@ -2439,7 +2438,7 @@ mod tests {
                         {
                             Ok(Ok(Some(ControlFrame::Subscribe(Subscribe { args, .. })))) => {
                                 let parsed: FollowSubscribeArgs =
-                                    crate::ipc::protocol::from_value(args).unwrap();
+                                    crate::ipc::protocol::from_wire(args).unwrap();
                                 seen_server.lock().unwrap().push(parsed.chat_id);
                                 if conn_no == 1 {
                                     // drop the connection before the snapshot arrives
@@ -2721,7 +2720,7 @@ mod tests {
                 next_frame_or_ping(reader, writer).await
             {
                 assert_eq!(topic, "follow");
-                let parsed: FollowSubscribeArgs = crate::ipc::protocol::from_value(args).unwrap();
+                let parsed: FollowSubscribeArgs = crate::ipc::protocol::from_wire(args).unwrap();
                 seen.lock().unwrap().push((parsed.after_seq, parsed.stream));
                 return id;
             }
@@ -2743,7 +2742,7 @@ mod tests {
             if let Some(ControlFrame::Subscribe(Subscribe { args, .. })) =
                 next_frame_or_ping(reader, writer).await
             {
-                let parsed: FollowSubscribeArgs = crate::ipc::protocol::from_value(args).unwrap();
+                let parsed: FollowSubscribeArgs = crate::ipc::protocol::from_wire(args).unwrap();
                 seen.lock().unwrap().push((parsed.after_seq, parsed.stream));
             }
         }
@@ -3235,9 +3234,11 @@ mod tests {
     fn a_call_during_the_backoff_reconnects_now() {
         let dir = tempfile::tempdir().unwrap();
         let identity = tiny_identity(dir.path());
-        let addr = loopback().local_addr().unwrap();
-        let mut config = quick_config(&identity, addr.to_string());
+        let away = crate::test_port::Away::new();
+        let mut config = quick_config(&identity, away.addr.to_string());
         config.call_timeout = Duration::from_secs(5);
+        // (where the first try gets no answer, it is over before the call)
+        config.connect_timeout = Duration::from_millis(200);
         config.backoff_base = Duration::from_secs(30);
         config.backoff_max = Duration::from_secs(30);
         let client = PersistentClient::start(
@@ -3248,11 +3249,7 @@ mod tests {
         )
         .unwrap();
         std::thread::sleep(Duration::from_millis(400));
-        let _host = TinyHost::start(
-            std::net::TcpListener::bind(addr).unwrap(),
-            &identity,
-            Behave::Answer,
-        );
+        let _host = TinyHost::start(away.listen(), &identity, Behave::Answer);
         let got = client.call("chat.read", rmpv::Value::Map(vec![]), None);
         client.shutdown();
         assert!(

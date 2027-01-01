@@ -432,39 +432,18 @@ pub async fn skills_review_answer<R: Runtime>(
         .clone();
     let label = webview.label().to_string();
     blocking(move || {
-        let chat = answer.chat.clone();
-        let answered = core::answer_review(
+        let sessions =
+            crate::features::state_of::<R, crate::agent::session::AgentSessions>(&app, "agent");
+        core::answer_and_tell(
             review::global(),
             confirm.as_ref(),
             allow.as_ref(),
-            &root,
-            &answer,
-            std::time::Instant::now(),
-        )
-        .map_err(answer_error)?;
-        // the card is closed: the agent is told what the user chose, and an automatic reload that
-        // waited for the card runs before that message is written (with the agent off, nobody to
-        // tell)
-        let sessions =
-            crate::features::state_of::<R, crate::agent::session::AgentSessions>(&app, "agent");
-        // "Allow for this chat": the chat's session holds it before the agent hears the answer, so
-        // the call that takes it (or its retry) already finds it. A chat that ended holds nothing:
-        // the run is approved this once
-        let for_chat = core::hold_for_chat(sessions.as_deref(), &label, chat.as_deref(), &answered);
-        let told = core::tell_agent(
             sessions.as_deref(),
+            &root,
             &label,
-            chat.as_deref(),
-            &answer.id,
-            &answered.note,
-            review::global(),
-        );
-        Ok(core::ReviewAnswered {
-            recorded: answered.recorded,
-            not_saved: answered.not_saved,
-            for_chat,
-            told,
-        })
+            &answer,
+        )
+        .map_err(answer_error)
     })
     .await
 }

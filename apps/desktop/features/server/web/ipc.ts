@@ -144,6 +144,15 @@ export const chatAction = (
   action: string,
   title: string | null = null,
 ) => commands.serverChatAction(hostId, chatId, action, title);
+export const chatCardView = (hostId: string, chatId: string, cardId: string) =>
+  commands.serverChatCardView(hostId, chatId, cardId);
+/** An answer that lasts is asked about in the app's own dialog before it is sent. */
+export const chatCardAnswer = (
+  hostId: string,
+  chatId: string,
+  cardId: string,
+  reply: wire.CardReply,
+) => commands.serverChatCardAnswer(hostId, chatId, cardId, reply);
 export const ownershipTake = (hostId: string, chatId: string, requestId: string) =>
   commands.serverOwnershipTake(hostId, chatId, requestId);
 export const ownershipTakeCancel = (hostId: string, chatId: string, requestId: string) =>

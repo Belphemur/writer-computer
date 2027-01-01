@@ -34,9 +34,8 @@ async function pressCmd(key) {
 
 async function runCommand(id) {
   await pressCmd("p");
-  await $("[cmdk-item]").waitForExist({ timeout: 8_000 });
   const item = await $(`[cmdk-item][data-value="${id}"]`);
-  await item.waitForExist({ timeout: 5_000 });
+  await item.waitForExist({ timeout: 8_000 });
   await item.click();
 }
 

@@ -670,7 +670,6 @@ mod tests {
         include_str!("../../../features/opencode/contract/VERSION").trim_ascii();
     use super::*;
     use crate::spawn_identity::tests_support::{host_identity, host_identity_dirs};
-    use std::os::unix::fs::PermissionsExt;
 
     fn host_identity_in(dir: &std::path::Path) -> SpawnIdentity {
         let data = dir.join("writer");
@@ -914,9 +913,9 @@ mod tests {
         let env_log = tmp.path().join("installer.env");
         let probe_log = tmp.path().join("probe.env");
         let fake_curl = id.bin_dir.join("curl");
-        std::fs::write(
+        crate::test_script::write_program(
             &fake_curl,
-            format!(
+            &format!(
                 r#"#!/bin/sh
 printf 'token=%s\n' "${{CLAUDE_CODE_OAUTH_TOKEN:-absent}}" > '{log}'
 cat <<'SCRIPT'
@@ -937,9 +936,7 @@ SCRIPT
                 log = env_log.display(),
                 probe = probe_log.display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&fake_curl, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
         install_or_update(Some(&id), Some(&store), "claude", false).unwrap();
         assert_eq!(
             std::fs::read_to_string(&env_log).unwrap().trim(),
@@ -985,8 +982,7 @@ SCRIPT
             let body = format!(
                 "#!/bin/sh\nif [ \"$1 $2 $3\" = \"auth status --json\" ]; then\n  if [ \"${{CLAUDE_CODE_OAUTH_TOKEN:-}}\" = \"sk-ant-sentinel\" ] && [ \"{authenticated}\" = \"true\" ]; then\n    echo '{{\"loggedIn\":true,\"authMethod\":\"apiKey\"}}'\n  else\n    echo '{{\"loggedIn\":false,\"authMethod\":\"none\"}}'\n  fi\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n"
             );
-            std::fs::write(&claude, body).unwrap();
-            std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+            crate::test_script::write_program(&claude, &body);
         }
 
         // unreadable secret store: unknown, not "signed out", and a warning is logged
@@ -996,15 +992,15 @@ SCRIPT
         let flaky = crate::plugin_secrets::Flaky::default();
         let store = PluginSecrets::new(Box::new(flaky.clone()));
         *flaky.fail.lock() = Some("keychain locked".into());
-        crate::logging::test_logger();
-        let before = crate::logging::test_records().len();
-        let rows = statuses(Some(&id), Some(&store), None);
+        let mut rows = Vec::new();
+        let records = crate::logging::test_records_of(|| {
+            rows = statuses(Some(&id), Some(&store), None);
+        });
         let row = rows.iter().find(|r| r.backend == BACKEND_CLAUDE).unwrap();
         assert!(row.installed);
         assert_eq!(row.ok, None, "an unreadable store is unknown, not false");
-        let records = crate::logging::test_records();
         assert!(
-            records[before..]
+            records
                 .iter()
                 .any(|r| r.contains("claude login status could not be read")),
             "{records:?}"

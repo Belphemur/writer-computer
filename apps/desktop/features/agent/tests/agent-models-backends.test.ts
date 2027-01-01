@@ -7,7 +7,7 @@ import {
   deriveBackendStatus,
   parseVersion,
 } from "@features/agent/web/lib/backends";
-import type { AgentBinaryInfo } from "@features/agent/web/lib/events";
+import type { AgentBinaryInfo, ContextRef } from "@features/agent/web/lib/events";
 import {
   DEFAULT_MODEL_ID,
   isValidModelId,
@@ -20,6 +20,7 @@ import {
   effortLevelsOf,
   liveModelChoices,
   modelOfId,
+  modelRefusal,
   resolveStartModel,
 } from "@features/agent/web/lib/live-models";
 import {
@@ -252,6 +253,21 @@ describe("Claude's models come from the CLI, not from a catalog", () => {
       effort: null,
     });
     expect(DEFAULT_MODEL_ID).toBe("default");
+  });
+});
+
+describe("a model that reads no such file", () => {
+  const models = MODEL_VECTORS.reads.models.map((m) =>
+    claudeModelRow({ ...m, supportsEffort: false, effortLevels: [] }),
+  );
+
+  it("refuses on a no alone, as the Rust side does", () => {
+    for (const { running, kinds, refused } of MODEL_VECTORS.reads.cases) {
+      const refs = kinds.map((kind) => ({ kind, path: "a" }) as ContextRef);
+      expect(modelRefusal(models, running, refs), String(running)).toBe(refused);
+    }
+    expect(modelRefusal(models, "a/words", [{ kind: "note", path: "a.md" }])).toBeNull();
+    expect(modelRefusal([], "a/words", [{ kind: "image", path: "a.png" }])).toBeNull();
   });
 });
 

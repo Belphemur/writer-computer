@@ -375,7 +375,7 @@ fn question_about<R: Runtime>(
 /// The user's answer to `question` in the native dialog; `held` is what keeps another one about the
 /// same server away. One that `stop` or the end of the feature ends is a no: what the dialog still
 /// on the screen answers is not read.
-fn ask_user<R: Runtime>(
+pub(super) fn ask_user<R: Runtime>(
     app: &tauri::AppHandle<R>,
     _held: &super::connections::Operating,
     question: Question,
@@ -3441,7 +3441,7 @@ pub(crate) fn connect_configured_hosts<R: Runtime>(
     }
 }
 
-fn ensure_connection<R: Runtime>(
+pub(super) fn ensure_connection<R: Runtime>(
     app: &tauri::AppHandle<R>,
     id: &str,
 ) -> Result<Arc<PersistentClient>, AppError> {

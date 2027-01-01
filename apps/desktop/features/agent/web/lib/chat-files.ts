@@ -27,6 +27,7 @@ import {
 } from "@/lib/attachments";
 import { getFileName } from "@/lib/paths";
 import type { ChatFile } from "./chat-history-client";
+import { relativeToCwd } from "./context-text";
 import type { ContextRef } from "./events";
 import type { MentionTarget } from "./mentions";
 
@@ -36,6 +37,27 @@ const DOCUMENT_MAX_BYTES: number = shared.documentMaxBytes;
 const DOCUMENT_MAX_MB = Math.round(DOCUMENT_MAX_BYTES / (1024 * 1024));
 /** The API reads at most this many pages of a PDF per request. */
 export const DOCUMENT_MAX_PAGES: number = shared.documentMaxPages;
+/** The images and PDFs one message may carry. */
+export const MAX_FILES: number = shared.maxFiles;
+
+/** How a file of an earlier message is named to a session of the project at `cwd` that gets that
+ *  message as text only. */
+export const replayedLine = (path: string, cwd: string | null): string =>
+  shared.replayed.replace("{path}", () => relativeToCwd(path, cwd));
+
+type Refused =
+  | { why: "unsupported"; file?: string }
+  | { why: "tooLarge"; kind: ChatFileRef["kind"]; limit: number; file?: string }
+  | { why: "tooMany" | "totalTooLarge"; limit: number; file?: undefined };
+
+/** What the user reads when a file or a message of files is not taken (twin of Rust `FileRefused`);
+ *  `limit` is in files or MB. */
+export function refusedSentence(r: Refused): string {
+  const words = r.why === "tooLarge" ? shared.refused.tooLarge[r.kind] : shared.refused[r.why];
+  const limit = "limit" in r ? String(r.limit) : "";
+  // the name last: what it holds is no placeholder
+  return words.replace("{limit}", limit).replace("{file}", () => r.file || shared.refused.noName);
+}
 
 /** Rough cost of one image in the context window (the API prices an image by its size, about
  *  `width * height / 750` tokens up to a cap of roughly 1,600). A fixed figure for the chip's
@@ -68,25 +90,31 @@ export const isChatFileName = (name: string): boolean =>
 export const chatFileRef = (path: string): ChatFileRef =>
   isChatDocumentName(path) ? { kind: "document", path } : { kind: "image", path };
 
+const notAttached = (r: Refused): string => `Not attached: ${refusedSentence(r)}`;
+
 /** The sentence for a file that cannot be attached, or null. `size` null: not known yet. */
 export function refusal(name: string, size: number | null): string | null {
-  if (!isChatFileName(name))
-    return `Not attached: ${name || "this file"} is not an image or PDF Claude can read (png, jpg, gif, webp, pdf)`;
-  if (isChatDocumentName(name)) {
-    if (size !== null && size > DOCUMENT_MAX_BYTES)
-      return `Not attached: ${name} is over the ${DOCUMENT_MAX_MB} MB PDF limit`;
-    return null;
-  }
-  if (size !== null && size > MAX_ATTACHMENT_BYTES)
-    return `Not attached: ${name} is over the ${MAX_ATTACHMENT_MB} MB limit`;
-  return null;
+  if (!isChatFileName(name)) return notAttached({ why: "unsupported", file: name });
+  const kind = isChatDocumentName(name) ? "document" : "image";
+  const [bytes, limit] =
+    kind === "document"
+      ? [DOCUMENT_MAX_BYTES, DOCUMENT_MAX_MB]
+      : [MAX_ATTACHMENT_BYTES, MAX_ATTACHMENT_MB];
+  return size !== null && size > bytes
+    ? notAttached({ why: "tooLarge", kind, limit, file: name })
+    : null;
 }
 
 /** The sentence for a PDF over the API's page cap, or null (`pages` null: not counted). */
 export const pageRefusal = (name: string, pages: number | null): string | null =>
   pages !== null && pages > DOCUMENT_MAX_PAGES
-    ? `Not attached: ${name} has ${pages} pages, Claude reads up to ${DOCUMENT_MAX_PAGES}`
+    ? `Not attached: ${name} has ${pages} pages, the limit is ${DOCUMENT_MAX_PAGES}`
     : null;
+
+/** The sentence of a model that reads no such file (`model` as the lists show it). Its rule is
+ *  `modelRefusal` (`live-models.ts`). */
+export const cannotRead = (model: string, kind: ChatFileRef["kind"]): string =>
+  shared.cannotRead[kind].replace("{model}", () => model);
 
 /** Where a file comes from. */
 export type ChatFileSource =
@@ -100,6 +128,8 @@ export type ChatFileSource =
 
 export type ChatFileIo = {
   projectPath: string | null;
+  /** The images and PDFs the draft holds already (they count toward `MAX_FILES`). */
+  attached?: number;
   saveImage(projectPath: string | null, name: string, dataBase64: string): Promise<ChatFile>;
   /** A Finder item of any type: copied into the chat's assets, or, already in the vault, returned
    *  as is (`copied` false). Throws a terse sentence for a secret name, an oversize file or a
@@ -154,7 +184,13 @@ export async function attachChatFiles(
   now: Date = new Date(),
 ): Promise<AttachResult> {
   const out: AttachResult = { refs: [], mentions: [], notices: [] };
+  let over = false;
   for (const source of sources) {
+    // checked before anything is saved or copied
+    if ((io.attached ?? 0) + out.refs.length >= MAX_FILES && isBlockSource(source)) {
+      over = true;
+      continue;
+    }
     try {
       if (source.kind === "vault") {
         const name = getFileName(source.path);
@@ -206,8 +242,13 @@ export async function attachChatFiles(
       out.notices.push(why.startsWith("Not attached") ? why : `Not attached: ${why}`);
     }
   }
+  if (over) out.notices.push(notAttached({ why: "tooMany", limit: MAX_FILES }));
   return out;
 }
+
+/** Does the source become an image or PDF block (pasted bytes always do, or are refused)? */
+const isBlockSource = (s: ChatFileSource): boolean =>
+  s.kind === "file" || (isChatFileName(s.path) && !(s.kind === "vault" && s.isDir));
 
 /** A file's own name, or a dated "Pasted image" name when it has none worth keeping (a clipboard
  *  blob is `image.png`) or its type says what it is. */

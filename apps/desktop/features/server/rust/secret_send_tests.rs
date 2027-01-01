@@ -362,8 +362,10 @@ fn a_write_that_lost_its_connection_may_have_been_stored() {
     p.connected();
     p.open(Purpose::SendTo);
     p.preview_send(&["JIRA_TOKEN"]).unwrap();
-    let dropped = stub.dropped.clone();
-    p.while_asked(move || *dropped.lock().unwrap() = Some("secrets.import"));
+    let replies = stub.replies.clone();
+    p.while_asked(move || {
+        replies.lock().unwrap().insert("secrets.import", None);
+    });
     let error = p.import().unwrap_err();
     assert!(error.starts_with("ETIMEDOUT: "), "{error}");
     let writes = opened(&stub).iter().filter(|(write, _)| *write).count();

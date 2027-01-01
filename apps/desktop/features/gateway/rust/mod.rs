@@ -360,7 +360,7 @@ impl GatewayRuntime {
             q.drain(..).collect()
         };
         let reconcile = self.reconcile_pending.swap(false, Ordering::AcqRel);
-        // fresh timestamp after the long-poll: card expiry, pairing timers and rate windows
+        // fresh timestamp after the long-poll: pairing timers and rate windows
         // never use the pre-sync time
         let after = (self.clock)();
         let synced = {
@@ -427,13 +427,7 @@ impl GatewayRuntime {
             }
             let delay = if synced {
                 failures = 0;
-                // logged out with a card open, nothing happens before the card expires; the short
-                // cap keeps a login or a new request from waiting on this sleep
-                let quiet = engine.lock().quiet_until();
-                match quiet {
-                    Some(at) => Duration::from_millis(at.saturating_sub(now).clamp(200, 1_000)),
-                    None => Duration::from_millis(200),
-                }
+                Duration::from_millis(200)
             } else {
                 failures = failures.saturating_add(1).min(6);
                 let backoff_ms = 500u64
@@ -497,35 +491,6 @@ impl GatewayRuntime {
         }
         self.reconcile_on_change();
         true
-    }
-
-    /// Names of the agent secret requests waiting in any open chat (names only).
-    fn pending_secret_names(&self) -> Vec<String> {
-        let engine = { self.inner.lock().engine.clone() };
-        engine
-            .map(|e| e.lock().pending_secret_names())
-            .unwrap_or_default()
-    }
-
-    /// Every pending host-agent secret request for `name` (chat, request, project), sorted.
-    fn pending_secret_targets(&self, name: &str) -> Vec<(String, String, Option<String>)> {
-        let engine = { self.inner.lock().engine.clone() };
-        engine
-            .map(|e| e.lock().pending_secret_targets(name))
-            .unwrap_or_default()
-    }
-
-    /// Answer the pending agent secret request `name` (the value is already in the host secret
-    /// store): queue the agent-core call and run the actions outside the engine lock.
-    fn answer_secret(&self, name: &str) -> bool {
-        let Some(engine) = self.engine() else {
-            return false;
-        };
-        let queued = { engine.lock().request_answer_secret(name) };
-        if queued {
-            self.pump(&engine, now_ms());
-        }
-        queued
     }
 
     fn on_workspace_close(&self, label: &str) {
@@ -922,26 +887,6 @@ impl Feature for Gateway {
 
     fn control_call_when_failed(&self, command: &str) -> bool {
         command == "gateway.status"
-    }
-
-    fn pending_secret_names(&self, host: &dyn Host) -> Vec<String> {
-        runtime(host)
-            .map(|rt| rt.pending_secret_names())
-            .unwrap_or_default()
-    }
-
-    fn pending_secret_targets(
-        &self,
-        host: &dyn Host,
-        name: &str,
-    ) -> Vec<(String, String, Option<String>)> {
-        runtime(host)
-            .map(|rt| rt.pending_secret_targets(name))
-            .unwrap_or_default()
-    }
-
-    fn answer_secret(&self, host: &dyn Host, name: &str) -> bool {
-        runtime(host).is_some_and(|rt| rt.answer_secret(name))
     }
 
     fn close_host_chat(&self, host: &dyn Host, chat_id: &str) {

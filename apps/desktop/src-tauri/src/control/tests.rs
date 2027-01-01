@@ -228,6 +228,102 @@ fn a_symlinked_identity_lock_is_refused_without_touching_the_target() {
     assert!(!identity::identity_path(dir.path()).exists());
 }
 
+/// What a follower is told of cards, over the wire and back: a question that is open, and how one
+/// was answered elsewhere.
+#[test]
+fn the_card_events_of_a_snapshot_cross_the_wire() {
+    use crate::agent::cards::{CardEnd, CardPlace};
+    use crate::agent::events::{AgentEvent, Question, QuestionOption};
+    let option = |label: &str| QuestionOption {
+        label: label.into(),
+        description: String::new(),
+        preview: None,
+    };
+    let events = vec![
+        AgentEvent::QuestionRequest {
+            request_id: "q".into(),
+            tool_call_id: None,
+            questions: vec![Question {
+                question: "Which?".into(),
+                header: "Pick".into(),
+                multi_select: false,
+                options: vec![option("A"), option("B")],
+            }],
+            by: None,
+        },
+        AgentEvent::CardAnswered {
+            card_id: "q".into(),
+            end: CardEnd::Answered { text: "B".into() },
+            place: CardPlace::Device {
+                name: "Desk".into(),
+            },
+        },
+        AgentEvent::CardAnswered {
+            card_id: "p".into(),
+            end: CardEnd::AlwaysAllowed,
+            place: CardPlace::Room,
+        },
+    ];
+    let reply = std::collections::BTreeMap::from([("openCards".to_string(), events)]);
+    let wire = crate::ipc::protocol::to_wire(&reply).unwrap();
+    let back: std::collections::BTreeMap<String, Vec<AgentEvent>> =
+        crate::ipc::protocol::from_wire(wire).unwrap();
+    assert_eq!(back, reply);
+}
+
+/// The card frames of the shared vectors are read by the types each side reads them with.
+#[test]
+fn the_card_vectors_are_read_as_cards() {
+    use crate::agent::cards::{CardChoice, CardEnd, CardReply};
+    let doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../../shared/control-vectors.json")).unwrap();
+    let find = |name: &str| -> ControlFrame {
+        let frames = doc["frames"].as_array().unwrap();
+        let case = frames.iter().find(|case| case["name"] == name).unwrap();
+        serde_json::from_value(case["frame"].clone()).unwrap()
+    };
+    let answer = |name: &str| -> CardReply {
+        let ControlFrame::Call(call) = find(name) else {
+            panic!("{name}: not a call");
+        };
+        let args: protocol::ChatCardAnswerArgs =
+            crate::ipc::protocol::from_wire(call.args).unwrap();
+        assert_eq!((&*args.chat_id, &*args.card_id), ("chat-1", "card-1"));
+        args.reply
+    };
+    assert_eq!(
+        answer("card answer call: a choice"),
+        CardReply::Chose(CardChoice::ForChat)
+    );
+    assert_eq!(
+        answer("card answer call: an option"),
+        CardReply::Chose(CardChoice::Option(2))
+    );
+    assert_eq!(
+        answer("card answer call: a question"),
+        CardReply::Picked(vec![vec![0, 2], vec![1]])
+    );
+    let ok = |name: &str| -> rmpv::Value {
+        let ControlFrame::Reply(reply) = find(name) else {
+            panic!("{name}: not a reply");
+        };
+        reply.outcome.unwrap()
+    };
+    let view: protocol::ChatCardReply =
+        crate::ipc::protocol::from_wire(ok("card view reply")).unwrap();
+    let view = view.view.unwrap();
+    assert_eq!(view.offers[1].choice, CardChoice::Option(2));
+    assert_eq!(view.wants, ["API_TOKEN"]);
+    let end: protocol::ChatCardAnswerReply =
+        crate::ipc::protocol::from_wire(ok("card answer reply")).unwrap();
+    assert_eq!(
+        end.end,
+        CardEnd::Answered {
+            text: "First".into()
+        }
+    );
+}
+
 #[test]
 fn control_frame_vectors_pin_the_shared_contract() {
     let raw = include_str!("../../../shared/control-vectors.json");
@@ -2315,7 +2411,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
         assert_eq!(error.code, ControlErrorCode::InvalidArgs);
 
         // Args Debug prints <redacted>, not the sentinel
-        let put_args: commands::SecretsPutArgs = crate::ipc::protocol::from_value(map_args(vec![
+        let put_args: commands::SecretsPutArgs = crate::ipc::protocol::from_wire(map_args(vec![
             ("name", rmpv::Value::String("features.test.token".into())),
             ("value", rmpv::Value::String(sentinel.into())),
         ]))
@@ -2324,7 +2420,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
         assert!(debug.contains("<redacted>"), "args Debug redacts");
         assert!(!debug.contains(sentinel), "args Debug leaks the sentinel");
         let cred_args: commands::CredentialsPutArgs =
-            crate::ipc::protocol::from_value(map_args(vec![
+            crate::ipc::protocol::from_wire(map_args(vec![
                 ("backend", rmpv::Value::String("claude".into())),
                 ("kind", rmpv::Value::String("oauth-token".into())),
                 ("value", rmpv::Value::String(sentinel.into())),
@@ -3736,6 +3832,8 @@ fn ownership_and_follow_descriptors_cover_their_handlers() {
         "follow.unsubscribe",
         "chat.read",
         "chat.action",
+        "chat.card.view",
+        "chat.card.answer",
         "ownership.take",
         "ownership.take_cancel",
         "ownership.give",
@@ -5047,7 +5145,24 @@ fn follow_snapshot_is_bounded_under_the_control_frame_cap_and_resyncs() {
         );
         let big = "x".repeat(8 * 1024);
         let count = 600usize;
-        for _ in 0..count {
+        // the card is long out of the events that fit, and still told
+        let card = crate::agent::events::AgentEvent::PermissionRequest {
+            request_id: "p".into(),
+            tool: "Edit".into(),
+            display_name: None,
+            // alone it is longer than a whole frame
+            input: serde_json::json!({
+                "content": "x".repeat(crate::control::MAX_CONTROL_FRAME_BYTES)
+            }),
+            description: None,
+            decision_reason: None,
+            suggestions: Vec::new(),
+            by: None,
+            foreign: false,
+            tool_call_id: None,
+        };
+        session.log.push(card.clone());
+        for _ in 1..count {
             session.log.push(crate::agent::events::AgentEvent::Notice {
                 text: big.clone(),
                 lasting: false,
@@ -5079,6 +5194,10 @@ fn follow_snapshot_is_bounded_under_the_control_frame_cap_and_resyncs() {
         assert!(
             snapshot.resync,
             "a trimmed snapshot asks the follower to resync"
+        );
+        assert_eq!(
+            snapshot.open_cards,
+            Some(vec![crate::agent::cards::listed_opening(card)])
         );
         assert!(
             snapshot.events.len() < count,

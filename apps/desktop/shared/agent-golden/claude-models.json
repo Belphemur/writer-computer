@@ -10,7 +10,9 @@
       "medium",
       "high",
       "xhigh"
-    ]
+    ],
+    "images": null,
+    "pdfs": null
   },
   {
     "id": "opus",
@@ -23,7 +25,9 @@
       "medium",
       "high",
       "xhigh"
-    ]
+    ],
+    "images": null,
+    "pdfs": null
   },
   {
     "id": "sonnet",
@@ -36,7 +40,9 @@
       "medium",
       "high",
       "xhigh"
-    ]
+    ],
+    "images": null,
+    "pdfs": null
   },
   {
     "id": "fable",
@@ -49,7 +55,9 @@
       "medium",
       "high",
       "xhigh"
-    ]
+    ],
+    "images": null,
+    "pdfs": null
   },
   {
     "id": "haiku",
@@ -62,7 +70,9 @@
       "medium",
       "high",
       "xhigh"
-    ]
+    ],
+    "images": null,
+    "pdfs": null
   },
   {
     "id": "claude-haiku-4-5-20251001",
@@ -70,6 +80,8 @@
     "label": "Haiku 4.5",
     "description": "Fastest for quick answers",
     "supportsEffort": false,
-    "effortLevels": []
+    "effortLevels": [],
+    "images": null,
+    "pdfs": null
   }
 ]

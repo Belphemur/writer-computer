@@ -254,6 +254,114 @@
           "Ok": "ask-result"
         }
       }
+    },
+    {
+      "name": "card view call",
+      "frame": {
+        "frame": "call",
+        "id": 20,
+        "cmd": "chat.card.view",
+        "args": {
+          "chatId": "chat-1",
+          "cardId": "card-1"
+        }
+      }
+    },
+    {
+      "name": "card view reply",
+      "frame": {
+        "frame": "reply",
+        "id": 20,
+        "to": "call",
+        "outcome": {
+          "Ok": {
+            "view": {
+              "title": "Run a script",
+              "blocks": [],
+              "offers": [
+                {
+                  "choice": "yes",
+                  "label": "allow once"
+                },
+                {
+                  "choice": {
+                    "option": 2
+                  },
+                  "label": "the second"
+                },
+                {
+                  "choice": "no",
+                  "label": "deny"
+                }
+              ],
+              "wants": ["API_TOKEN"]
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "card answer call: a choice",
+      "frame": {
+        "frame": "call",
+        "id": 21,
+        "cmd": "chat.card.answer",
+        "args": {
+          "chatId": "chat-1",
+          "cardId": "card-1",
+          "reply": {
+            "chose": "for-chat"
+          }
+        }
+      }
+    },
+    {
+      "name": "card answer call: an option",
+      "frame": {
+        "frame": "call",
+        "id": 22,
+        "cmd": "chat.card.answer",
+        "args": {
+          "chatId": "chat-1",
+          "cardId": "card-1",
+          "reply": {
+            "chose": {
+              "option": 2
+            }
+          }
+        }
+      }
+    },
+    {
+      "name": "card answer call: a question",
+      "frame": {
+        "frame": "call",
+        "id": 23,
+        "cmd": "chat.card.answer",
+        "args": {
+          "chatId": "chat-1",
+          "cardId": "card-1",
+          "reply": {
+            "picked": [[0, 2], [1]]
+          }
+        }
+      }
+    },
+    {
+      "name": "card answer reply",
+      "frame": {
+        "frame": "reply",
+        "id": 23,
+        "to": "call",
+        "outcome": {
+          "Ok": {
+            "end": {
+              "type": "answered",
+              "text": "First"
+            }
+          }
+        }
+      }
     }
   ]
 }

@@ -1,0 +1,277 @@
+[
+  {
+    "name": "no suggestion",
+    "suggestions": [],
+    "offered": {
+      "chat": null,
+      "project": null
+    }
+  },
+  {
+    "name": "one rule of the backend",
+    "suggestions": [
+      {
+        "type": "addRules",
+        "behavior": "allow",
+        "rules": [
+          {
+            "toolName": "Bash",
+            "ruleContent": "ls:*"
+          }
+        ]
+      }
+    ],
+    "offered": {
+      "chat": {
+        "rules": ["ls:*"],
+        "shown": ["Bash(ls:*)"]
+      },
+      "project": {
+        "rules": ["ls:*"],
+        "shown": ["Bash(ls:*)"]
+      }
+    }
+  },
+  {
+    "name": "two rules of the backend",
+    "suggestions": [
+      {
+        "type": "addRules",
+        "behavior": "allow",
+        "rules": [
+          {
+            "toolName": "Bash",
+            "ruleContent": "ls:*"
+          },
+          {
+            "toolName": "Bash",
+            "ruleContent": "cat:*"
+          }
+        ]
+      }
+    ],
+    "offered": {
+      "chat": {
+        "rules": ["ls:*", "cat:*"],
+        "shown": ["Bash(ls:*)", "Bash(cat:*)"]
+      },
+      "project": {
+        "rules": ["ls:*", "cat:*"],
+        "shown": ["Bash(ls:*)", "Bash(cat:*)"]
+      }
+    }
+  },
+  {
+    "name": "a prefix and the exact command: the prefix is kept",
+    "suggestions": [
+      {
+        "type": "addRules",
+        "behavior": "allow",
+        "rules": [
+          {
+            "toolName": "Bash",
+            "ruleContent": "ls:*"
+          }
+        ],
+        "proposal": "prefix"
+      },
+      {
+        "type": "addRules",
+        "behavior": "allow",
+        "rules": [
+          {
+            "toolName": "Bash",
+            "ruleContent": "ls -la"
+          }
+        ],
+        "proposal": "exact"
+      }
+    ],
+    "offered": {
+      "chat": {
+        "rules": ["ls:*"],
+        "shown": ["Bash(ls:*)"]
+      },
+      "project": {
+        "rules": ["ls:*"],
+        "shown": ["Bash(ls:*)"]
+      }
+    }
+  },
+  {
+    "name": "only the exact command: for the project, not the chat",
+    "suggestions": [
+      {
+        "type": "addRules",
+        "behavior": "allow",
+        "rules": [
+          {
+            "toolName": "Bash",
+            "ruleContent": "ls -la"
+          }
+        ],
+        "proposal": "exact"
+      }
+    ],
+    "offered": {
+      "chat": null,
+      "project": {
+        "rules": ["ls -la"],
+        "shown": ["Bash(ls -la)"]
+      }
+    }
+  },
+  {
+    "name": "a tool as a whole",
+    "suggestions": [
+      {
+        "type": "addRules",
+        "behavior": "allow",
+        "rules": [
+          {
+            "toolName": "WebSearch"
+          }
+        ]
+      }
+    ],
+    "offered": {
+      "chat": {
+        "rules": [],
+        "shown": ["WebSearch"]
+      },
+      "project": {
+        "rules": [],
+        "shown": ["WebSearch"]
+      }
+    }
+  },
+  {
+    "name": "of two tools as a whole, the one that is shown",
+    "suggestions": [
+      {
+        "type": "addRules",
+        "behavior": "allow",
+        "rules": [
+          {
+            "toolName": "WebSearch"
+          }
+        ]
+      },
+      {
+        "type": "addRules",
+        "behavior": "allow",
+        "rules": [
+          {
+            "toolName": "WebFetch"
+          }
+        ]
+      }
+    ],
+    "offered": {
+      "chat": {
+        "rules": [],
+        "shown": ["WebSearch"]
+      },
+      "project": {
+        "rules": [],
+        "shown": ["WebSearch"]
+      }
+    }
+  },
+  {
+    "name": "of two tools with the same pattern, the one that is shown",
+    "suggestions": [
+      {
+        "type": "addRules",
+        "behavior": "allow",
+        "rules": [
+          {
+            "toolName": "Read",
+            "ruleContent": "docs/**"
+          }
+        ]
+      },
+      {
+        "type": "addRules",
+        "behavior": "allow",
+        "rules": [
+          {
+            "toolName": "Edit",
+            "ruleContent": "docs/**"
+          }
+        ]
+      }
+    ],
+    "offered": {
+      "chat": {
+        "rules": ["docs/**"],
+        "shown": ["Read(docs/**)"]
+      },
+      "project": {
+        "rules": ["docs/**"],
+        "shown": ["Read(docs/**)"]
+      }
+    }
+  },
+  {
+    "name": "a deny is never offered",
+    "suggestions": [
+      {
+        "type": "addRules",
+        "behavior": "deny",
+        "rules": [
+          {
+            "toolName": "Bash",
+            "ruleContent": "ls:*"
+          }
+        ]
+      }
+    ],
+    "offered": {
+      "chat": null,
+      "project": null
+    }
+  },
+  {
+    "name": "auto-edit is no lasting rule",
+    "suggestions": [
+      {
+        "type": "setMode",
+        "mode": "acceptEdits"
+      }
+    ],
+    "offered": {
+      "chat": null,
+      "project": null
+    }
+  },
+  {
+    "name": "auto-edit beside a rule",
+    "suggestions": [
+      {
+        "type": "setMode",
+        "mode": "acceptEdits"
+      },
+      {
+        "type": "addRules",
+        "behavior": "allow",
+        "rules": [
+          {
+            "toolName": "Edit",
+            "ruleContent": "docs/**"
+          }
+        ]
+      }
+    ],
+    "offered": {
+      "chat": {
+        "rules": ["docs/**"],
+        "shown": ["Edit(docs/**)"]
+      },
+      "project": {
+        "rules": ["docs/**"],
+        "shown": ["Edit(docs/**)"]
+      }
+    }
+  }
+]

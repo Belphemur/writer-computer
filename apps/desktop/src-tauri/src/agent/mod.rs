@@ -18,6 +18,7 @@ mod boundary_tests;
 pub mod branch;
 pub mod branch_notes;
 pub mod card_note;
+pub mod cards;
 pub mod changes;
 pub mod chat_fold;
 pub mod chat_note_writer;

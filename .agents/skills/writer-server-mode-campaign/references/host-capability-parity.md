@@ -26,9 +26,9 @@ list is the state of the phase branch at its merge.
   takes the host's label, so `agent/` does not import `serve` (two imports remain in
   `agent/handoff.rs`, in TODOS).
 - **Ports on a host:** `F/agent/rust/host_ports.rs` is the one place for the host's `Gate` (built
-  through `DiskGateSource::of_the_host`), credentials port, `Approvals` and `Cards`; they are
-  installed when the agent starts, not at a first chat. `Cards` refuses every card except a gateway
-  chat's secret request until the cards lane (G).
+  through `DiskGateSource::of_the_host`), credentials port and `Approvals`; they are
+  installed when the agent starts, not at a first chat. A card is opened as on the desktop and
+  answered in the room or on a desktop that follows the chat (phase 15).
 - **Launcher:** `ST/agent/cli_launcher.rs` (`folder`, `dir_for`, `given`); on the image it is
   `/data/agents/shared/bin/writer`, host-owned, made when the agent feature starts, checked by
   `packaging/docker/verify-container.sh` `assert_launcher`.
@@ -234,7 +234,7 @@ Tick with the commit that proves it.
 - [ ] One `AgentSessions` in a host process: the gateway's and `features::agent_sessions` are the same `Arc`.
 - [ ] Gateway off and on again: a chat the gateway did not open keeps running.
 - [ ] A host chat gets the skill bundle, the vault's skills and the guidance.
-- [ ] A skill call or a Python run that needs a card is refused at once.
+- [ ] A skill call or a Python run that needs a card waits for the user's answer (phase 15; refused at once until then).
 - [ ] OpenCode: no process before the first chat or model list; its files are readable and not writable by uid 1000.
 - [ ] `run_python` runs in the image as uid 1000.
 - [ ] Nothing is written in the vault's own `.git`, and a link planted there or in `.writer/git` changes no file outside the vault.

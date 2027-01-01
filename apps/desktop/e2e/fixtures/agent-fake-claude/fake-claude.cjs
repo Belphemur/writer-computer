@@ -32,7 +32,7 @@
 // A user message written while a turn runs is taken after it (the real CLI's no-tool-boundary
 // case, fixture steer-deferred), echoed with `isReplay` when `--replay-user-messages` is set.
 //
-// Env: FAKE_CLAUDE_LOG (JSON lines: spawn, stdin, exit), FAKE_CLAUDE_FIXTURES (capture dir),
+// Env: FAKE_CLAUDE_LOG (JSON lines: spawn, stdin with what a user message holds, exit), FAKE_CLAUDE_FIXTURES (capture dir),
 // FAKE_CLAUDE_DELAY_MS (ms between lines, default 0), FAKE_CLAUDE_VERSION (default 2.1.325).
 const fs = require("node:fs");
 const os = require("node:os");
@@ -308,6 +308,7 @@ rl.on("line", (raw) => {
     type: msg.type,
     subtype: msg.request?.subtype ?? msg.response?.subtype,
     behavior: msg.response?.response?.behavior,
+    content: msg.type === "user" ? msg.message?.content : undefined,
   });
   if (msg.type === "control_request" && msg.request?.subtype === "set_model") {
     // Shape recorded from the real CLI: success carries the resolved model id.

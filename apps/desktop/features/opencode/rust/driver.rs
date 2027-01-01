@@ -6,6 +6,7 @@
 use super::adapter::{self, OpencodeAdapter};
 use super::client::{ApiError, Client, SHORT};
 use super::config;
+use super::models::OpencodeModel;
 use super::modes::{Disabled, ModePolicy};
 use super::opencode_api::{self as api, CreateSessionBody, GenerateBody, Location, ModelRef};
 use super::server::{version_ok, OpencodeServer};
@@ -19,6 +20,7 @@ use crate::agent::binary::{self, AgentBinaryInfo};
 use crate::agent::config_sync::McpProbe;
 use crate::agent::events::{McpServerStatus, McpState};
 use crate::agent::mcp_menu::SwitchSpec;
+use crate::agent::model_cache;
 use crate::agent::title::{sanitize_title, TitleAsker, TitleFailure};
 use crate::agent::transport::{Transport, TransportInit};
 use crate::features::host_list;
@@ -102,6 +104,34 @@ pub fn backend_with(servers: Arc<Servers>, title_waits: TitleWaits) -> Arc<Backe
 pub fn session_id_ok(id: &str) -> bool {
     id.strip_prefix("ses_")
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric()))
+}
+
+/// The rows of the server as the agent knows a model, less the ones it has off.
+fn agent_models(rows: &[OpencodeModel]) -> Vec<AgentModel> {
+    let on = rows.iter().filter(|m| m.available).cloned();
+    on.map(|m| AgentModel {
+        id: m.id,
+        resolves_to: None,
+        label: m.name,
+        description: Some(m.provider),
+        supports_effort: m.reasoning,
+        effort_levels: m.variants,
+        images: m.image,
+        pdfs: m.pdf,
+    })
+    .collect()
+}
+
+/// The models of the window's server for the pane and Settings, kept as the last known list on the
+/// way: a send checks a chat's files against that one (`files::refuse_unreadable`).
+pub fn models_kept(
+    servers: &Servers,
+    label: &str,
+    root: &Path,
+) -> Result<Vec<OpencodeModel>, String> {
+    let rows = servers.models(label, root)?;
+    model_cache::keep(servers.app_data(), ID, &agent_models(&rows));
+    Ok(rows)
 }
 
 impl BackendOps for Driver {
@@ -203,18 +233,12 @@ impl BackendOps for Driver {
         };
         let (label, root) = ctx.vault.ok_or_else(|| failed("no vault is open"))?;
         let rows = self.servers.models(label, root).map_err(|e| failed(&e))?;
-        Ok(rows
-            .into_iter()
-            .filter(|m| m.available)
-            .map(|m| AgentModel {
-                id: m.id,
-                resolves_to: None,
-                label: m.name,
-                description: Some(m.provider),
-                supports_effort: m.reasoning,
-                effort_levels: m.variants,
-            })
-            .collect())
+        Ok(agent_models(&rows))
+    }
+
+    /// Its server swaps a file the model does not read for a note to the model.
+    fn models_say_what_they_read(&self) -> bool {
+        true
     }
 
     /// The rule of a chat's start.

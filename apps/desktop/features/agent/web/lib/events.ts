@@ -130,6 +130,7 @@ export const AGENT_EVENT_TYPES = [
   "runs-in-flight",
   "secret-run-covered",
   "card-waiting",
+  "card-answered",
   "usage",
   "model-refused",
   "rate-limit",

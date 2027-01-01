@@ -483,9 +483,12 @@ export function permissionChoices(
           .map((r) => `${primary.rules?.[0]?.toolName ?? toolNameOf("shell") ?? ""}(${r})`)
           .join(", ")
       : ruleText(primary).join(", ") || null;
+    // what is saved is what is shown, never another suggestion of the request
+    const shown = ruleText(primary);
+    const saved = rules ?? (shown.length > 0 ? shown : undefined);
     if (!tooLongToSave(primary.rules?.[0]?.toolName, rules ?? ruleContents(primary)))
-      out.push({ persist: "project", label: "In this project", rule, rules });
-    out.push({ persist: "session", label: "For this chat", rule, rules });
+      out.push({ persist: "project", label: "In this project", rule, rules: saved });
+    out.push({ persist: "session", label: "For this chat", rule, rules: saved });
   }
   const exact = exactRule(suggestions);
   if (exact && !tooLongToSave(exact.rules?.[0]?.toolName, ruleContents(exact))) {

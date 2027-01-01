@@ -22,7 +22,7 @@ use super::events::*;
 use super::files::Outgoing;
 use super::mcp_menu::Switches;
 use super::permission_update::{allow_rules, updated_permissions};
-use super::ports::{AgentPorts, CardAsk, CardKind, ChatSessionInfo, FreshStart};
+use super::ports::{AgentPorts, ChatSessionInfo, FreshStart};
 use super::route_memory;
 use super::session::{EventLog, Shared, Sink, Timing};
 use super::sub_tracker::{Author, Decided, SubTracker};
@@ -2974,7 +2974,7 @@ impl Session {
             command,
             tool_call_id: tool_call,
         });
-        waiter.on_card(card)
+        waiter
     }
 
     /// A call stopped waiting on `card` without an answer (its bound passed, or the call ended):
@@ -3035,6 +3035,23 @@ impl Session {
         taken
     }
 
+    /// Asks a point of the agent (`api.rs`) for this chat. Never with the state lock held, unless the
+    /// point says so.
+    pub(crate) fn ask<A: 'static, T: 'static>(
+        &self,
+        provider: &crate::features::points::Provider<A, T>,
+        args: &A,
+    ) -> Option<T> {
+        self.points.ask(provider, args)
+    }
+
+    fn cards_ask(&self) -> api::CardsAsk {
+        api::CardsAsk {
+            root: self.root.clone(),
+            chat_id: self.chat_id.clone(),
+        }
+    }
+
     /// Every waiting call is answered `text` (Stop, the chat's end): none is left holding a wait.
     fn release_waits(&self, g: &mut Inner, text: &str) {
         for (card, waits) in std::mem::take(&mut g.card_waits) {
@@ -3076,10 +3093,11 @@ impl Session {
         }
     }
 
-    /// The chat ended with a request for a secret or an approval of a run still open: both
-    /// resolve as declined, so the card says why it is closed instead of waiting for ever.
-    fn drop_open_cards(&self, g: &mut Inner) {
-        self.release_waits(g, crate::ipc::CHAT_ENDED_TEXT);
+    /// Stop or the chat's end closes a request for a secret and an approval of a run: the waiting
+    /// calls hear `text`, and both cards resolve as declined, so they say why they are closed
+    /// instead of waiting for ever.
+    fn close_own_cards(&self, g: &mut Inner, text: &str) {
+        self.release_waits(g, text);
         let ids = [
             g.secret_open.take().map(|o| o.request_id),
             g.run_open.take().map(|o| o.request_id),
@@ -3090,6 +3108,10 @@ impl Session {
                 outcome: SecretOutcome::Declined,
             });
         }
+    }
+
+    fn drop_open_cards(&self, g: &mut Inner) {
+        self.close_own_cards(g, crate::ipc::CHAT_ENDED_TEXT);
         // the chat's allowances end with it (addendum D7), and the line says so
         if !g.chat_allows.is_empty() {
             g.chat_allows.clear();
@@ -3165,10 +3187,7 @@ impl Session {
         // the runs give their places back after the log closes: the pane hears "none" now
         self.live_runs.end();
         self.drop_pending(g);
-        self.drop_open_cards(g);
-        // the chat has ended: so has its temp folder (its process is gone, or never was), removed
-        // off the chat's lock
-        self.delete_temp();
+        // a feature's cards first, so the end of their wait finds them gone (as Stop does)
         self.points.emit(
             &api::CHAT_ENDED,
             &api::ChatEnded {
@@ -3176,6 +3195,10 @@ impl Session {
                 chat_id: self.chat_id.clone(),
             },
         );
+        self.drop_open_cards(g);
+        // the chat has ended: so has its temp folder (its process is gone, or never was), removed
+        // off the chat's lock
+        self.delete_temp();
         // Leave the shared map before saying so: whoever acts on `SessionEnded` (a second stop,
         // a new start) must not find this session still listed.
         if let Some(shared) = self.shared.upgrade() {
@@ -3793,13 +3816,7 @@ impl Session {
             || g.run_open.is_some()
             || self
                 .points
-                .ask(
-                    &api::CARDS_OPEN,
-                    &api::CardsAsk {
-                        root: self.root.clone(),
-                        chat_id: self.chat_id.clone(),
-                    },
-                )
+                .ask(&api::CARDS_OPEN, &self.cards_ask())
                 .unwrap_or(false)
     }
 
@@ -3962,9 +3979,19 @@ impl Session {
     pub(crate) fn cancel(self: &Arc<Self>) -> HandOff {
         // Stop stops everything: the runs of this turn and any late run still going
         self.stop_turn_runs();
+        // Stop ends every card: a feature's first, so the end of its wait finds it gone
+        self.points.emit(&api::CARDS_STOPPED, &self.cards_ask());
         let mut g = self.inner.lock();
-        // Stop answers every call that waits on a card; the cards stay as they are
-        self.release_waits(&mut g, crate::ipc::STOPPED_TEXT);
+        self.close_own_cards(&mut g, crate::ipc::STOPPED_TEXT);
+        // a feature's card whose call went away before has no wait to end: it is said here
+        for card_id in self.log.stop_cards() {
+            self.log.push(AgentEvent::CardWaiting {
+                card_id,
+                waiting: false,
+                command: None,
+                tool_call_id: None,
+            });
+        }
         g.stops += 1;
         let queued = g.queue.len();
         let Emptied { ids, owed } = self.drop_queue(&mut g);
@@ -4236,7 +4263,6 @@ impl Session {
         if rows.is_empty() {
             return Err("no secret named".into());
         }
-        self.can_open(&g, CardKind::Secret)?;
         // the same request again while its card is open (the agent repeats it, or two calls ask
         // at once): it waits on that card and takes no slot of the limits, as a repeated approval
         // of a run keeps one card
@@ -4432,7 +4458,6 @@ impl Session {
             });
             return Ok(Approval::Granted { read_only, sockets });
         }
-        self.can_open(&g, CardKind::Run)?;
         let same = g
             .run_open
             .as_ref()
@@ -4901,18 +4926,6 @@ impl Session {
             .capture_paths(&self.chat_id, self.root_dir(), rels, None)
     }
 
-    /// The run card `request_id`'s call gave up for good (a newer card of another call stays): the card is closed in the same step as the
-    /// expiry note, so a later answer is refused as unknown and no fallback note is queued.
-    pub(crate) fn expire_run_card(&self, request_id: &str) {
-        let mut g = self.inner.lock();
-        if let Some(open) = g.run_open.take_if(|o| o.request_id == request_id) {
-            self.log.push(AgentEvent::SecretResolved {
-                request_id: open.request_id,
-                outcome: SecretOutcome::Declined,
-            });
-        }
-    }
-
     /// The outcome of a call that answered "still waiting" (`ipc::finish_later`): the agent hears
     /// it as a message of its own on an idle chat, or with the next message of a turn that runs.
     /// `false` for a chat that has ended.
@@ -4930,16 +4943,6 @@ impl Session {
         true
     }
 
-    /// Asks who shows this chat's cards ([`super::ports::CardsPort`]) before one is opened.
-    fn can_open(&self, g: &Inner, kind: CardKind) -> Result<(), String> {
-        let ask = CardAsk {
-            chat_id: &self.chat_id,
-            origin: g.launch.origin,
-            kind,
-        };
-        self.ports.cards().open(&ask).map_err(str::to_string)
-    }
-
     /// A call of a feature waits on its card `card` (a skill's review): registered now, and the
     /// pane told which card the running call waits on. The answer reaches it through
     /// [`Self::note_card`].
@@ -4955,9 +4958,6 @@ impl Session {
                 text: crate::ipc::CHAT_ENDED_TEXT.into(),
                 ok: false,
             });
-        }
-        if let Err(text) = self.can_open(&g, CardKind::Review) {
-            return CardWaiter::answered(CardAnswer::Said { text, ok: false });
         }
         self.register_wait(&mut g, card, Some(command.to_string()), tool_call)
     }
@@ -4994,6 +4994,11 @@ impl Session {
             return;
         }
         self.transport.set_permission_mode(mode);
+    }
+
+    /// The model the chat runs on (`None`: the backend's own default).
+    pub(crate) fn model(&self) -> Option<String> {
+        self.inner.lock().launch.settings.model.clone()
     }
 
     /// The session's configured effort (tests: `/model` keeps the host's `agent.effort`).
