@@ -116,7 +116,7 @@ export function UserTurnCard({
               {...vaultLinkHandlers(path)}
               className="overflow-hidden rounded-lg border border-[var(--line-subtle)] hover:border-[var(--focus-border)]"
             >
-              <ChatImageThumb path={path} className="size-16" />
+              <ChatImageThumb path={path} chatId={chatId} className="size-16" />
             </button>
           ))}
         </div>

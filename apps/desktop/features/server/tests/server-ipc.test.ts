@@ -19,6 +19,15 @@ const input = {
   image: "img:1",
 };
 
+const message = {
+  chatId: "chat-1",
+  messageId: "m1",
+  text: "look",
+  prompt: null,
+  context: [],
+  files: ["a.png"],
+  again: false,
+};
 const machine = { host: "homeserver", user: "me", port: 22, name: "homeserver" };
 
 describeFeatureIpc({
@@ -73,6 +82,18 @@ describeFeatureIpc({
     server_chat_card_answer: {
       call: () => ipc.chatCardAnswer("h1", "chat-1", "card-1", { chose: "yes" }),
       args: { hostId: "h1", chatId: "chat-1", cardId: "card-1", reply: { chose: "yes" } },
+    },
+    server_chat_send: {
+      call: () => ipc.chatSend("h1", message),
+      args: { hostId: "h1", message },
+    },
+    server_chat_send_cancel: {
+      call: () => ipc.chatSendCancel("m1"),
+      args: { messageId: "m1" },
+    },
+    server_chat_picture: {
+      call: () => ipc.chatPicture("h1", "chat-1", "assets/a.png"),
+      args: { hostId: "h1", chatId: "chat-1", path: "assets/a.png" },
     },
     server_secrets_list: { call: () => ipc.secretsList("h1"), args: { id: "h1" } },
     server_secret_enter: {

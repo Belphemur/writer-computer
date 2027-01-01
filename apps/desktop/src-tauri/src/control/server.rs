@@ -53,6 +53,8 @@ pub struct ServerLimits {
     pub write_timeout: Duration,
     /// Calls one session may have running at once (32); one more is refused, by its id.
     pub max_calls: usize,
+    /// How long the files of a message wait for more, or for the message (60 s).
+    pub file_idle: Duration,
 }
 
 impl Default for ServerLimits {
@@ -63,6 +65,7 @@ impl Default for ServerLimits {
             idle_timeout: Duration::from_secs(90),
             write_timeout: Duration::from_secs(10),
             max_calls: 32,
+            file_idle: super::uploads::IDLE,
         }
     }
 }
@@ -1117,6 +1120,7 @@ fn resync_fallback_frame(server_id: u64, chat_id: &str) -> Option<ControlFrame> 
         resync: true,
         stream: None,
         open_cards: None,
+        takes: None,
     };
     crate::ipc::protocol::to_wire(&snapshot)
         .ok()
@@ -1258,6 +1262,9 @@ async fn session(
     mut watch: devices::DeviceWatch,
 ) {
     let write_timeout = limits.write_timeout;
+    // what this connection brings for a message is its own, and goes with it
+    let host = Arc::new(host.for_session(limits.file_idle));
+    let uploads = host.session_uploads();
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = FrameReader::new(reader, MAX_CONTROL_FRAME_BYTES);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
@@ -1275,11 +1282,19 @@ async fn session(
             revoked = true;
             break 'session;
         }
+        // a `chat.file.put` that is answered comes by here, so this is the store as it is
+        let files_idle_at = uploads.idle_at();
         let read = tokio::select! {
             _ = watch.changed() => {
                 log::debug!(target: "control", "connection closed: the device was revoked");
                 revoked = true;
                 break 'session;
+            }
+            _ = tokio::time::sleep_until(files_idle_at.unwrap_or_else(tokio::time::Instant::now)),
+                if files_idle_at.is_some() =>
+            {
+                uploads.drop_idle();
+                continue;
             }
             out = out_rx.recv() => {
                 match out {
@@ -1621,6 +1636,7 @@ async fn session(
             }
         }
     }
+    uploads.close();
     if revoked {
         // a revoke triggered by an in-flight call (the device revoking itself) still gets its
         // reply before the session closes; a long unrelated call only delays close by the brief

@@ -471,7 +471,7 @@ pub fn build(dir: &Path, prefix: &str, level: LevelFilter) -> io::Result<Built> 
 /// to the tracing dispatcher of the calling thread (what `LogTracer` does, so a test can scope a
 /// subscriber with `with_default`) and is kept for [`test_records`].
 #[cfg(test)]
-static TEST_RECORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static TEST_RECORDS: Mutex<Vec<(String, String)>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 pub(crate) fn test_logger() {
@@ -484,7 +484,7 @@ pub(crate) fn test_logger() {
             TEST_RECORDS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(format!("{}", r.args()));
+                .push((r.target().to_string(), format!("{}", r.args())));
             let _ = tracing_log::format_trace(r);
         }
         fn flush(&self) {}
@@ -499,11 +499,16 @@ pub(crate) fn test_logger() {
 /// Every `log` record of the test process so far (see [`test_logger`]).
 #[cfg(test)]
 pub(crate) fn test_records() -> Vec<String> {
+    test_records_where(|_| true)
+}
+
+/// The [`test_records`] of the targets that `wanted` takes.
+#[cfg(test)]
+pub(crate) fn test_records_where(wanted: impl Fn(&str) -> bool) -> Vec<String> {
     test_logger();
-    TEST_RECORDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    let records = TEST_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    let wanted = records.iter().filter(|(target, _)| wanted(target));
+    wanted.map(|(_, text)| text.clone()).collect()
 }
 
 // ---------- Global install ----------

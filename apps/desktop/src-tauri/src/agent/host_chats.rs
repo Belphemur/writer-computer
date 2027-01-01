@@ -146,6 +146,20 @@ pub struct HostChat {
     pub model: Option<String>,
 }
 
+impl HostChat {
+    /// The chat `meta` is the note of, as it says itself.
+    pub fn of_note(root: &Path, label: &str, meta: &chat_store::ChatMeta) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            label: label.to_string(),
+            chat_id: meta.chat_id.clone(),
+            project_path: meta.project_path.clone(),
+            backend: meta.backend.clone(),
+            model: meta.model.clone(),
+        }
+    }
+}
+
 /// What a caller hears of a chat it sends messages to.
 pub enum ChatNews<'a> {
     /// An event of the chat, after its note took it.
@@ -276,6 +290,21 @@ struct Sends(Mutex<VecDeque<(SendKey, Arc<Answer>)>>);
 type SendKey = (String, Uuid);
 
 impl Sends {
+    /// What this send came to, waiting for it while it is on its way; `None`: none such is known.
+    fn answer_to(&self, chat_id: &str, message_id: Uuid) -> Option<Result<(), SendRefused>> {
+        let answer = self.first(&self.0.lock(), &(chat_id.to_string(), message_id))?;
+        Some(answer.wait())
+    }
+
+    fn first(
+        &self,
+        sends: &VecDeque<(SendKey, Arc<Answer>)>,
+        key: &SendKey,
+    ) -> Option<Arc<Answer>> {
+        let first = sends.iter().find(|(of, _)| of == key);
+        first.map(|(_, answer)| Arc::clone(answer))
+    }
+
     /// `send`, or the answer of the first send of this message to this chat.
     fn once(
         &self,
@@ -295,8 +324,7 @@ impl Sends {
         let key = (chat_id.to_string(), message_id);
         let over = {
             let mut sends = self.0.lock();
-            let first = sends.iter().find(|(of, _)| *of == key);
-            if let Some(answer) = first.map(|(_, answer)| Arc::clone(answer)) {
+            if let Some(answer) = self.first(&sends, &key) {
                 drop(sends);
                 log::info!(target: "agent", "agent: a repeated message gets its first answer");
                 return answer.wait();
@@ -654,6 +682,13 @@ impl HostChats {
             kinds,
             saved,
         })
+    }
+
+    /// What [`Self::send`] of this message came to, for a caller that asks again without the message
+    /// at hand; it waits while that send is on its way. `None`: no such send is known. Blocking.
+    pub fn answer_to(&self, chat_id: &str, message_id: &str) -> Option<Result<(), SendRefused>> {
+        let id = Uuid::try_parse(message_id).ok()?;
+        self.sends.answer_to(chat_id, id)
     }
 
     /// Send a message to the chat, starting its session when it has none; `sink` hears of the chat

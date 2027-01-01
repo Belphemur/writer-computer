@@ -52,9 +52,15 @@ import { stripQuotes } from "@features/agent/web/lib/inline-quote";
 import { findSecrets, removeMatch, type SecretMatch } from "@features/agent/web/lib/secret-scan";
 import { chatHistoryClient } from "@features/agent/web/lib/chat-history-client";
 import { useModelRefusal } from "@features/agent/web/hooks/use-enabled-agent-models";
-import { canStop, isBusy, isComposerDisabled } from "@features/agent/web/lib/reduce";
+import {
+  canStop,
+  isBusy,
+  isComposerDisabled,
+  takesRemoteMessage,
+} from "@features/agent/web/lib/reduce";
 import { CHAT_OWNERSHIP_REFUSED_NOTICE } from "@features/agent/web/stores/agent-store";
 import { selectRemoteWaits, useRemoteCards } from "@features/agent/web/stores/remote-cards";
+import { useIsSendingRemote } from "@features/agent/web/stores/remote-send";
 import {
   SLASH_EMPTY_TEXT,
   SOURCE_LABEL,
@@ -71,6 +77,7 @@ import { fuzzySearch } from "@/lib/tauri";
 import { ComposerActions } from "./composer-actions";
 import { insertQuotesInView } from "./composer-quotes";
 import { ContextChips } from "./context-chips";
+import { RemoteSendLine } from "./remote-send-line";
 import { SecretHoldBar } from "./secret-hold-bar";
 import { SuggestionMenu, type Suggestion } from "./suggestion-menu";
 import { pillRanges, type PillContext } from "@features/agent/web/lib/pill";
@@ -94,7 +101,11 @@ export function placeholder(chat: Chat, startsBranch: boolean): string {
     return "Taking over…";
   if (chat.remotePending === "moving-to-server") return "Moving to server…";
   if (chat.remoteInfo) {
-    if (chat.remoteInfo.state === "remote-online") return "Follow only — Take over to reply";
+    if (takesRemoteMessage(chat)) return "Message this chat, @ to add context";
+    if (chat.remoteInfo.state === "remote-online")
+      return chat.remoteFollowing && !chat.remoteTakes
+        ? "Update the server to reply from here."
+        : "Follow only — Take over to reply";
     return `Owned by ${chat.remoteInfo.ownerName ?? chat.remoteInfo.ownerDeviceId}`;
   }
   // a chat handed to another device is read-only here: the composer shows the refusal notice
@@ -254,6 +265,8 @@ export function Composer({
   const showsBranchCard = useShowsBranchCard(chatId);
   const waitingForSummary = useBranchLoad(chatId)?.status === "loading";
   const busy = isBusy(chat);
+  // one at a time: the text stays in the composer until the server has it
+  const sending = useIsSendingRemote(chatId);
   // a run of the chat that goes on after its turn is stopped by Stop too
   const stoppable = canStop(chat, useRemoteCards(selectRemoteWaits(chatId)));
   const text = draft.text;
@@ -403,7 +416,7 @@ export function Composer({
    *  logged). `anyway` is the person's "Send anyway". */
   function dispatch(now: boolean, anyway = false) {
     // with no text, "send now" is about the queued message, not this draft
-    if (cannotRead && text.trim()) return;
+    if ((cannotRead || sending) && text.trim()) return;
     if (!anyway) {
       const matches = findSecrets(text);
       if (matches.length > 0) {
@@ -646,10 +659,11 @@ export function Composer({
         <ComposerActions
           chat={chat}
           chatId={chatId}
-          busy={busy}
+          // (a message to a followed chat waits for its turn there: it is no chip here)
+          busy={busy && !chat.ownershipRefused}
           stoppable={stoppable}
           stopping={chat.state === "cancelling"}
-          canSend={text.trim() !== "" && !disabled && !waitingForSummary && !cannotRead}
+          canSend={text.trim() !== "" && !disabled && !waitingForSummary && !cannotRead && !sending}
           sendHint={waitingForSummary ? "Waiting for the summary" : (cannotRead ?? undefined)}
           onSend={send}
         />
@@ -665,6 +679,7 @@ export function Composer({
           }}
         />
       )}
+      <RemoteSendLine chatId={chatId} />
       {cannotRead && (
         <p
           role="status"

@@ -14,6 +14,7 @@ pub mod pairing;
 pub mod protocol;
 pub mod server;
 pub mod tls;
+pub mod uploads;
 
 /// The longest control frame payload (`u32` little-endian length prefix excluded): 4 MiB, checked
 /// on the declared length before any buffer is allocated so a full-size 1 MiB chat note fits

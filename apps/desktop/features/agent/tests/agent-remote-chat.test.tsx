@@ -157,6 +157,9 @@ function makeTarget(over: Partial<AgentRemoteChat<AgentEvent>> = {}) {
     viewCard: vi.fn(async () => null),
     answerCard: vi.fn(async () => ({ state: "taken" as const })),
     enterSecret: vi.fn(async () => {}),
+    send: vi.fn(async () => ({ state: "taken" as const })),
+    cancelSend: vi.fn(async () => true),
+    picture: vi.fn(async () => "data:image/png;base64,AA=="),
     read: vi.fn(async () => ({ markdown: NOTE, summary: {} })),
     action: vi.fn(async () => ({ summary: { chatId: RID, title: "Renamed" } })),
     takeOver: vi.fn(async () => ({ markdown: NOTE, epoch: 3 })),
@@ -293,7 +296,14 @@ describe("agent remote chats: resolution and follow", () => {
     expect(chat.saveError ?? null).toBeNull();
     expect(JSON.stringify(chat.turns)).toContain("hello from the host");
     expect(useAgentStore.getState().notes[RID]).toBeUndefined();
-    expect(placeholder(chat, false)).toBe("Follow only — Take over to reply");
+    // this server does not say what it takes: it is older than a message from here
+    expect(placeholder(chat, false)).toBe("Update the server to reply from here.");
+    expect(placeholder({ ...chat, remoteFollowing: false }, false)).toBe(
+      "Follow only — Take over to reply",
+    );
+    expect(placeholder({ ...chat, remoteTakes: {} }, false)).toBe(
+      "Message this chat, @ to add context",
+    );
   });
 
   it("opening a note-derived chat does not replay the host ring onto its transcript", async () => {

@@ -9,7 +9,9 @@
 //! `agents.install` / `agents.update`, and the gateway rows (`gateway.config.get` /
 //! `gateway.config.set`, `gateway.login`, `gateway.pairing.code`, `gateway.status`,
 //! `gateway.verification.accept` / `.reject`) and the version history's (`git.status`, `git.setup`,
-//! `git.sync`, `git.remote.remove`). Anything else is refused as `unknown_command`. The reply
+//! `git.sync`, `git.remote.remove`), the chat rows (`follow.*`, `chat.*`, `ownership.*`; a message
+//! with its files is `chat.file.put`, `chat.send` and `chat.file.get`). Anything else is refused as
+//! `unknown_command`. The reply
 //! shapes shared with the desktop `server` feature are `HostInfo`, `GatewayStatus`, `HostAgent`,
 //! `CredentialsStatusReply` and `AgentsInstallReply` (no second copy).
 
@@ -22,6 +24,14 @@ use super::protocol::{
     OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs, OwnershipTakeCancelArgs,
     OwnershipTakeCancelReply, OwnershipTakeReply,
 };
+use super::protocol::{
+    ChatFileGetArgs, ChatFileGetReply, ChatFilePutArgs, ChatFilePutReply, ChatSendArgs,
+    ChatSendReply, ChatTakes,
+};
+use super::uploads::{self, Uploads};
+use crate::agent::files::FileKind;
+use crate::agent::host_chats::{HostChat, HostChats, HostMessage, SendRefused};
+use crate::agent::session::SessionOrigin;
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
 use crate::ipc::protocol::{ErrorCode, IpcError};
 use crate::ipc::registry::{
@@ -53,6 +63,8 @@ pub struct ControlHost {
     ask_hub: Arc<std::sync::OnceLock<Arc<crate::control::server::AskHub>>>,
     /// What this server does when a desktop says that it keeps it (`host.accept`).
     on_accepted: Arc<std::sync::OnceLock<OnAccepted>>,
+    /// The files a desktop brings for a message: one store for each connection.
+    uploads: Arc<Uploads>,
 }
 
 type OnAccepted = Box<dyn Fn() + Send + Sync>;
@@ -76,7 +88,20 @@ impl ControlHost {
             vault,
             ask_hub: Arc::new(std::sync::OnceLock::new()),
             on_accepted: Arc::default(),
+            uploads: Arc::default(),
         }
+    }
+
+    /// This host as one connection has it: everything is shared but what the connection brings.
+    pub fn for_session(&self, file_idle: Duration) -> Self {
+        Self {
+            uploads: Arc::new(Uploads::new(file_idle)),
+            ..self.clone()
+        }
+    }
+
+    pub fn session_uploads(&self) -> Arc<Uploads> {
+        Arc::clone(&self.uploads)
     }
 
     /// The host→desktop `Ask` hub this control listener serves (one per host process).
@@ -165,6 +190,10 @@ impl IpcHost for ControlHost {
 
     fn data_dir(&self) -> Option<PathBuf> {
         Some(self.data_dir.clone())
+    }
+
+    fn uploads(&self) -> Option<Arc<Uploads>> {
+        Some(self.session_uploads())
     }
 
     fn accepted(&self) {
@@ -287,7 +316,7 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 34] = [
+static TABLE: [&'static dyn Endpoint; 37] = [
     &HOST_INFO,
     &HOST_ACCEPT,
     &VAULT_INFO,
@@ -319,6 +348,9 @@ static TABLE: [&'static dyn Endpoint; 34] = [
     &CHAT_ACTION,
     &CHAT_CARD_VIEW,
     &CHAT_CARD_ANSWER,
+    &CHAT_FILE_PUT,
+    &CHAT_SEND,
+    &CHAT_FILE_GET,
     &OWNERSHIP_TAKE,
     &OWNERSHIP_TAKE_CANCEL,
     &OWNERSHIP_GIVE,
@@ -1681,6 +1713,13 @@ fn load_host_owned_chat(
     Ok((summary, markdown))
 }
 
+fn chat_meta(markdown: &str) -> Result<crate::agent::chat_store::ChatMeta, IpcError> {
+    crate::agent::chat_store::meta_from_text(markdown)
+        .ok()
+        .flatten()
+        .ok_or_else(|| IpcError::new(ErrorCode::Internal, "the chat note could not be read"))
+}
+
 fn host_writes(call: &Call) -> crate::agent::chat_store::WindowWrites {
     let state = call.host.host_workspace_state(crate::serve::SERVE_LABEL);
     crate::agent::chat_store::WindowWrites::for_state(crate::serve::SERVE_LABEL, state)
@@ -1772,12 +1811,10 @@ impl Rpc for FollowSubscribeCmd {
             blocking(move || {
                 let host_device = host_device_id(&data_dir)?;
                 let (summary, markdown) = load_host_owned_chat(&root, &chat_id, &host_device)?;
-                let meta = crate::agent::chat_store::meta_from_text(&markdown)
-                    .ok()
-                    .flatten()
-                    .ok_or_else(|| {
-                        IpcError::new(ErrorCode::Internal, "the chat note could not be read")
-                    })?;
+                let meta = chat_meta(&markdown)?;
+                let takes = host_chats_of(host.as_ref())
+                    .map(|chats| chat_takes(&chats, &host_chat(&root, &meta)))
+                    .unwrap_or_default();
                 let sessions = host.control_chat_sessions();
                 let crate::agent::session::FollowTail {
                     state,
@@ -1828,6 +1865,7 @@ impl Rpc for FollowSubscribeCmd {
                     resync,
                     stream,
                     open_cards: Some(open_cards),
+                    takes: Some(takes),
                 })
             })
             .await
@@ -1974,12 +2012,7 @@ impl Rpc for ChatActionCmd {
                 }
                 let host_device = host_device_id(&data_dir)?;
                 let (_summary, markdown) = load_host_owned_chat(&root, &chat_id, &host_device)?;
-                let meta = crate::agent::chat_store::meta_from_text(&markdown)
-                    .ok()
-                    .flatten()
-                    .ok_or_else(|| {
-                        IpcError::new(ErrorCode::Internal, "the chat note could not be read")
-                    })?;
+                let meta = chat_meta(&markdown)?;
                 let expected = crate::agent::chat_store::ExpectedWriter::from_meta(&meta);
                 let summary = crate::agent::chat_store::action_with(
                     &root,
@@ -2012,14 +2045,11 @@ impl Rpc for ChatActionCmd {
 async fn stop_chat(ctx: &Call, chat_id: String) -> Result<ChatActionReply, IpcError> {
     let data_dir = call_data_dir(ctx)?;
     let root = call_vault_root(ctx)?;
-    let feature_host = ctx.host.feature_host();
+    let host = ctx.host.clone();
     blocking(move || {
         let host_device = host_device_id(&data_dir)?;
         let (summary, _) = load_host_owned_chat(&root, &chat_id, &host_device)?;
-        let chats = feature_host
-            .and_then(|host| host.features())
-            .and_then(|features| crate::features::host_chats(&features));
-        if let Some(chats) = chats {
+        if let Some(chats) = host_chats_of(host.as_ref()) {
             chats
                 .stop_turn(crate::serve::SERVE_LABEL, &chat_id)
                 .map_err(|_| {
@@ -2144,6 +2174,275 @@ impl Rpc for ChatCardAnswerCmd {
 
 static CHAT_CARD_ANSWER: Adapted<ChatCardAnswerCmd> = Adapted::new(
     ChatCardAnswerCmd,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+/// The chats this host runs itself; `None` while its agents are off.
+fn host_chats_of(host: &dyn IpcHost) -> Option<Arc<HostChats>> {
+    let features = host.feature_host()?.features()?;
+    crate::features::host_chats(&features)
+}
+
+fn host_chat(root: &Path, meta: &crate::agent::chat_store::ChatMeta) -> HostChat {
+    HostChat::of_note(root, crate::serve::SERVE_LABEL, meta)
+}
+
+fn chat_takes(chats: &HostChats, chat: &HostChat) -> ChatTakes {
+    let refused = |kind| chats.takes_files(chat, &[kind]).err();
+    ChatTakes {
+        no_images: refused(FileKind::Image).map(String::from),
+        no_pdfs: refused(FileKind::Document).map(String::from),
+    }
+}
+
+/// The chat a paired desktop writes to, and its note: this host owns it, runs agents, and it is not put
+/// away.
+fn writable_chat(
+    host: &dyn IpcHost,
+    data_dir: &Path,
+    root: &Path,
+    chat_id: &str,
+) -> Result<(Arc<HostChats>, HostChat, String), IpcError> {
+    let host_device = host_device_id(data_dir)?;
+    let (_, markdown) = load_host_owned_chat(root, chat_id, &host_device)?;
+    let meta = chat_meta(&markdown)?;
+    if meta.archived_at.is_some() {
+        return Err(IpcError::new(ErrorCode::BadRequest, "the chat is archived"));
+    }
+    let chats = host_chats_of(host).ok_or_else(|| {
+        IpcError::new(ErrorCode::Unavailable, "the agents of this server are off")
+    })?;
+    Ok((chats, host_chat(root, &meta), markdown))
+}
+
+/// The note has the message, and the agent took it: also one from before this host started.
+fn note_has_sent(markdown: &str, message_id: &str) -> Result<bool, IpcError> {
+    let (_, body) = crate::agent::chat_store::parse_note(markdown).map_err(map_chat_error)?;
+    Ok(body
+        .turns
+        .iter()
+        .any(|turn| turn.id == message_id && !turn.unsent))
+}
+
+fn session_uploads(ctx: &Call) -> Result<Arc<Uploads>, IpcError> {
+    ctx.host
+        .uploads()
+        .ok_or_else(|| IpcError::new(ErrorCode::Unavailable, "files need a connection"))
+}
+
+pub struct ChatFilePutCmd;
+
+impl Rpc for ChatFilePutCmd {
+    type Args = ChatFilePutArgs;
+    type Reply = ChatFilePutReply;
+
+    fn name(&self) -> &'static str {
+        "chat.file.put"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: ChatFilePutArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let data_dir = call_data_dir(&ctx)?;
+            let root = call_vault_root(&ctx)?;
+            let store = session_uploads(&ctx)?;
+            let host = ctx.host.clone();
+            blocking(move || {
+                // asked at the start of each file: a chat handed over meanwhile refuses the message
+                let chat = match args.offset {
+                    0 => Some(writable_chat(host.as_ref(), &data_dir, &root, &args.chat_id)?),
+                    _ => None,
+                };
+                let takes = |kind| match &chat {
+                    Some((chats, chat, _)) => chats.takes_files(chat, &[kind]),
+                    None => Ok(()),
+                };
+                let file_id = args.upload_id.clone();
+                let piece = uploads::Piece {
+                    chat_id: args.chat_id,
+                    message_id: args.message_id,
+                    upload_id: args.upload_id,
+                    name: args.name,
+                    size: args.size,
+                    offset: args.offset,
+                    bytes: args.bytes,
+                };
+                match store.put(piece, takes) {
+                    Ok(uploads::Put::More) => Ok(ChatFilePutReply::More),
+                    Ok(uploads::Put::Whole) => Ok(ChatFilePutReply::Whole { file_id }),
+                    Err(uploads::PutRefused::File(why)) => {
+                        log::info!(target: "control", "control: a file of a desktop was refused ({})", why.class());
+                        Ok(ChatFilePutReply::Refused {
+                            message: why.to_string(),
+                        })
+                    }
+                    Err(uploads::PutRefused::Call(why)) => {
+                        Err(IpcError::new(ErrorCode::BadRequest, why))
+                    }
+                }
+            })
+            .await
+        })
+    }
+}
+
+static CHAT_FILE_PUT: Adapted<ChatFilePutCmd> = Adapted::new(
+    ChatFilePutCmd,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+/// The deadline of `chat.send`: the chat's agent may have to start, and a large picture is made
+/// smaller first. Past it the message goes on, and its id says later what it came to.
+pub const CHAT_SEND_TIMEOUT: Duration = Duration::from_secs(120);
+
+pub struct ChatSendCmd;
+
+impl Rpc for ChatSendCmd {
+    type Args = ChatSendArgs;
+    type Reply = ChatSendReply;
+
+    fn name(&self) -> &'static str {
+        "chat.send"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: ChatSendArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let data_dir = call_data_dir(&ctx)?;
+            let root = call_vault_root(&ctx)?;
+            let store = session_uploads(&ctx)?;
+            let host = ctx.host.clone();
+            blocking(move || {
+                let answered = |sent: Result<(), SendRefused>| match sent {
+                    Ok(()) => ChatSendReply::Taken,
+                    Err(why) => ChatSendReply::Refused {
+                        message: why.to_string(),
+                    },
+                };
+                // one whose answer was lost: whatever the chat is now, and without its files again
+                let first = host_chats_of(host.as_ref())
+                    .and_then(|chats| chats.answer_to(&args.chat_id, &args.message_id));
+                if let Some(first) = first {
+                    return Ok(answered(first));
+                }
+                let (chats, chat, markdown) =
+                    writable_chat(host.as_ref(), &data_dir, &root, &args.chat_id)?;
+                if note_has_sent(&markdown, &args.message_id)? {
+                    return Ok(ChatSendReply::Taken);
+                }
+                let Some(files) = store.take(&args.chat_id, &args.message_id, &args.files) else {
+                    return Err(IpcError::new(
+                        ErrorCode::Conflict,
+                        "the files of the message are not here any more",
+                    ));
+                };
+                let message = HostMessage {
+                    id: args.message_id,
+                    text: args.text,
+                    prompt: args.prompt,
+                    context: args.context,
+                    files,
+                };
+                // who listens to the chat already (its room) goes on
+                let sent = chats.send(&chat, SessionOrigin::HostControl, None, message);
+                Ok(answered(sent))
+            })
+            .await
+        })
+    }
+}
+
+static CHAT_SEND: Adapted<ChatSendCmd> = Adapted::new(
+    ChatSendCmd,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        timeout: CHAT_SEND_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+pub struct ChatFileGetCmd;
+
+impl Rpc for ChatFileGetCmd {
+    type Args = ChatFileGetArgs;
+    type Reply = ChatFileGetReply;
+
+    fn name(&self) -> &'static str {
+        "chat.file.get"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: ChatFileGetArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let root = call_vault_root(&ctx)?;
+            let host = ctx.host.clone();
+            blocking(move || {
+                if let Some(feature_host) = host.feature_host() {
+                    crate::features::flush_host_chat(feature_host.as_ref(), &args.chat_id)
+                        .map_err(|_| chat_not_saved())?;
+                }
+                read_named_file(&root, &args)
+            })
+            .await
+        })
+    }
+}
+
+/// A piece of a picture or PDF a message of the chat names: no other path, whoever owns the chat now
+/// (a desktop that took it over shows what the server still has).
+fn read_named_file(root: &Path, args: &ChatFileGetArgs) -> Result<ChatFileGetReply, IpcError> {
+    use std::io::{Read, Seek, SeekFrom};
+    let none = || IpcError::new(ErrorCode::NotFound, "the chat has no such file");
+    let (_, markdown) = crate::agent::chat_store::load(root, &args.chat_id)
+        .map_err(map_existing_chat(root, &args.chat_id))?;
+    let (_, body) = crate::agent::chat_store::parse_note(&markdown).map_err(map_chat_error)?;
+    let named = body
+        .turns
+        .iter()
+        .flat_map(|turn| turn.images.iter().flatten())
+        .any(|path| *path == args.path);
+    let (kind, _) = crate::agent::files::native_type(&args.path)
+        .filter(|_| named)
+        .ok_or_else(none)?;
+    crate::vault_ops::confine(root, &args.path).map_err(|_| none())?;
+    // as the note says it, not where a link there leads: none is followed
+    let mut file = crate::open_folder::open(&root.join(&args.path)).map_err(|_| none())?;
+    let size = file.metadata().map_err(|_| none())?.len();
+    if size > crate::agent::files::limits().file_max_bytes(kind) {
+        return Err(IpcError::new(ErrorCode::TooLarge, "the file is too large"));
+    }
+    let mut bytes = Vec::new();
+    file.seek(SeekFrom::Start(args.offset))
+        .and_then(|_| {
+            file.take(uploads::PIECE_BYTES as u64)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|_| none())?;
+    Ok(ChatFileGetReply { size, bytes })
+}
+
+static CHAT_FILE_GET: Adapted<ChatFileGetCmd> = Adapted::new(
+    ChatFileGetCmd,
     CommandDescriptor {
         vault: VaultRule::MustBeOpen,
         timeout: DEFAULT_CALL_TIMEOUT,

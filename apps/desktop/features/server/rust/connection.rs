@@ -553,6 +553,7 @@ fn refused_resubscribe_snapshot(
         resync: true,
         stream: None,
         open_cards: None,
+        takes: None,
     })
     .map(|v| snapshot_json(&v))
     .unwrap_or(serde_json::Value::Null)

@@ -16,9 +16,11 @@ pub use host::{ServeHost, ServeIpcHost};
 pub const SERVE_LABEL: &str = "serve";
 
 #[cfg(all(test, unix))]
-mod agent_files_tests;
+pub(crate) mod agent_files_tests;
 #[cfg(all(test, unix))]
 pub(crate) mod agent_host_tests;
+#[cfg(all(test, unix))]
+pub(crate) mod agent_send_tests;
 #[cfg(test)]
 pub(crate) mod feature_tests;
 #[cfg(test)]
