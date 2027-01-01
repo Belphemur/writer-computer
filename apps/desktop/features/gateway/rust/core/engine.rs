@@ -69,6 +69,8 @@ const ANSWER_LOST_LINE: &str =
 /// A value sent to the room by mistake: it is neither given to the agent nor repeated.
 const LOOKS_SECRET_LINE: &str = "Not sent to the agent: that looks like a secret. Enter it in \
      Writer, and delete your message here.";
+/// In place of a desktop's message that may hold the value a card asks for: no room gets one.
+const SECRET_NOT_SHOWN: &str = "Not shown here: it may hold a secret. It is in the chat's note.";
 /// A voice note, a video or a file of another type.
 const NOT_READ_LINE: &str = "Only text, images and PDFs work here.";
 /// A picture in the control room, where no agent reads it.
@@ -770,6 +772,8 @@ pub struct Engine {
     typing: BTreeMap<RoomId, Reader>,
     /// Open chats by id to their canonical project path (the agent's grant scope).
     opened: HashMap<String, String>,
+    /// Chats whose binding still says that a turn runs, from the last run of the host: none does.
+    lost_turns: HashSet<String>,
     outbox: Outbox,
     /// The last sync failed: nothing for a room is attempted until one succeeds. Not the same as
     /// `!synced`, which is also true between a login and its first sync.
@@ -915,6 +919,8 @@ impl Engine {
                 ));
             }
         }
+        let lost = state.chats.iter().filter(|(_, binding)| binding.running);
+        let lost_turns = lost.map(|(chat_id, _)| chat_id.clone()).collect();
         let mut engine = Self {
             config,
             gateway_dir,
@@ -950,6 +956,7 @@ impl Engine {
             pending_turns: HashMap::new(),
             typing: BTreeMap::new(),
             opened: HashMap::new(),
+            lost_turns,
             outbox,
             sync_down: false,
             pending_control_joins: HashMap::new(),
@@ -973,6 +980,8 @@ impl Engine {
         if engine.forget_unlisted_devices() {
             engine.save_state();
         }
+        // before anybody can write to a chat of this run
+        engine.hear_rooms();
         Ok(engine)
     }
 
@@ -1571,6 +1580,7 @@ impl Engine {
 
     /// Record whether a chat's turn is under way, so the next start can say it was lost.
     fn set_running(&mut self, chat_id: &str, running: bool) {
+        self.lost_turns.remove(chat_id);
         self.update_binding(chat_id, |b| b.running = running);
     }
 
@@ -1586,7 +1596,10 @@ impl Engine {
 
     /// The room read (or can no longer be told) what the last run of the host left behind.
     fn restart_told(&mut self, chat_id: &str) {
-        self.set_running(chat_id, false);
+        // a turn of this run may be under way by now
+        if self.lost_turns.contains(chat_id) {
+            self.set_running(chat_id, false);
+        }
         self.note_unsent_answer(chat_id);
     }
 
@@ -1795,7 +1808,7 @@ impl Engine {
                     && !self.pending_notices.contains_key(&hook.chat_id);
                 if reuse {
                     self.adopt_chat(&hook.chat_id, &hook.sender);
-                    self.ensure_agent_open(&hook.chat_id, &hook.meta);
+                    self.hear(&hook.chat_id, &hook.meta);
                     self.deliver(&hook.control_room, &format!("https://matrix.to/#/{room}"));
                 } else {
                     if let Err(e) = &result {
@@ -2020,6 +2033,9 @@ impl Engine {
                     }
                     (Ok(()), None) => {
                         self.opened.remove(&chat_id);
+                        if let Ok(meta) = self.note_meta(&chat_id) {
+                            self.hear(&chat_id, &meta);
+                        }
                         self.deliver(&room_id, "Taken over.");
                     }
                     (Err(why), _) => {
@@ -2710,6 +2726,8 @@ impl Engine {
         self.sync_mode(now);
         self.rearm_pairing_leaves();
         self.queue_pairing_trusts();
+        // the rooms are heard from here on, not from the worker's next look
+        self.hear_rooms();
     }
 
     /// Record a class-only transport failure on the `gateway.status` error field.
@@ -2955,8 +2973,7 @@ impl Engine {
             .state
             .chats
             .iter()
-            // a turn of the host's last run left its flag behind; its chat is not open now
-            .filter(|(chat, b)| b.running && self.opened.contains_key(*chat))
+            .filter(|(chat, b)| b.running && !self.lost_turns.contains(*chat))
             .filter(|(chat, _)| !waiting.contains(chat.as_str()))
             .filter_map(|(_, b)| b.active_room.clone())
             .map(|room| {
@@ -3880,6 +3897,36 @@ impl Engine {
             return None;
         }
         Some(meta)
+    }
+
+    /// The room of a chat that is this host's hears it from now on, also before anybody in the room
+    /// says something: a desktop can write to the chat first. With the bot logged out nobody reads
+    /// the room, and nothing is kept for it.
+    fn hear(&mut self, chat_id: &str, meta: &ChatMeta) {
+        let ours = meta.owner.as_deref() == Some(self.device_id.as_str());
+        let told = self.pending_notices.contains_key(chat_id);
+        let logged_in = self.transport.status().logged_in;
+        if logged_in && ours && meta.archived_at.is_none() && !told {
+            self.ensure_agent_open(chat_id, meta);
+        }
+    }
+
+    fn hear_rooms(&mut self) {
+        for (chat_id, _, meta) in self.bound_notes() {
+            if let Some(meta) = meta {
+                self.hear(&chat_id, &meta);
+            }
+        }
+    }
+
+    /// A chat's note was changed on this host ([`Self::hear`]).
+    pub fn note_changed(&mut self, chat_id: &str) {
+        if self.state.active_room_of(chat_id).is_none() {
+            return;
+        }
+        if let Ok(meta) = self.note_meta(chat_id) {
+            self.hear(chat_id, &meta);
+        }
     }
 
     fn ensure_agent_open(&mut self, chat_id: &str, meta: &ChatMeta) {
@@ -5120,6 +5167,20 @@ impl Engine {
                 self.files_sent(chat_id, job, result);
                 self.run_incoming(now);
             }
+            AgentNotification::FromDesktop { text, files } => {
+                // logged out it is dropped, or the next login would post all of them at once
+                let logged_in = self.transport.status().logged_in;
+                let room = self.state.active_room_of(chat_id).filter(|_| logged_in);
+                if let Some(room) = room.map(str::to_string) {
+                    // an answer that is finished comes before the next question
+                    self.flush_all_turns(chat_id);
+                    let text = match self.looks_secret(chat_id, &text) {
+                        true => SECRET_NOT_SHOWN,
+                        false => &text,
+                    };
+                    self.deliver(&room, &render::from_desktop(text, &files));
+                }
+            }
             AgentNotification::Received => self.set_running(chat_id, true),
             AgentNotification::GivenBack => {
                 self.given_back
@@ -5140,7 +5201,7 @@ impl Engine {
     }
 
     /// Post every finished turn now, without waiting for its changes: the chat is about to be
-    /// stopped or closed.
+    /// stopped or closed, or its next question is shown.
     fn flush_all_turns(&mut self, chat_id: &str) {
         while let Some(turn) = self
             .pending_turns
@@ -5215,10 +5276,35 @@ impl Engine {
 
     // ---- archive/delete reconciliation -------------------------------------------------
 
+    /// Every chat with a room, the room, and the chat's note (`None`: it was deleted), from one look
+    /// through the vault. A chat whose note cannot be read now is left out.
+    fn bound_notes(&self) -> Vec<(String, RoomId, Option<ChatMeta>)> {
+        let bindings: Vec<(&String, &RoomId)> = self
+            .state
+            .chats
+            .iter()
+            .filter_map(|(chat, b)| Some((chat, b.active_room.as_ref()?)))
+            .collect();
+        let ids: Vec<&str> = bindings.iter().map(|(chat, _)| chat.as_str()).collect();
+        let places = chat_store::whereabouts(&self.root, &ids);
+        let noted = bindings.into_iter().zip(places);
+        noted
+            .filter_map(|((chat, room), place)| {
+                let meta = match place {
+                    Whereabouts::At(path) => Some(chat_store::meta_at(&path).ok()??),
+                    Whereabouts::Gone => None,
+                    Whereabouts::Unknown(_) => return None,
+                };
+                Some((chat.clone(), room.clone(), meta))
+            })
+            .collect()
+    }
+
     /// Reconcile every bound chat with its note: an archived note makes the room post
     /// "Archived.", leave and move to `archived_rooms`; a deleted note
     /// (`chat_store::whereabouts`, asked once for all of them) posts "Deleted.", leaves and removes
-    /// the binding. A vault that cannot be read changes nothing: the next call looks again.
+    /// the binding. The others are heard in their rooms ([`Self::hear`]). A vault that cannot be read
+    /// changes nothing: the next call looks again.
     pub fn reconcile_chats(&mut self, now: u64) {
         let _ = now;
         #[cfg(test)]
@@ -5228,28 +5314,11 @@ impl Engine {
         if !self.transport.status().logged_in {
             return;
         }
-        let bindings: Vec<(String, String)> = self
-            .state
-            .chats
-            .iter()
-            .filter_map(|(chat, b)| b.active_room.clone().map(|r| (chat.clone(), r)))
-            .collect();
-        let ids: Vec<&str> = bindings.iter().map(|(chat, _)| chat.as_str()).collect();
-        let places = chat_store::whereabouts(&self.root, &ids);
-        for ((chat_id, room_id), place) in bindings.iter().zip(places) {
-            let path = match place {
-                Whereabouts::At(path) => path,
-                Whereabouts::Gone => {
-                    self.deleted_chat(chat_id, room_id);
-                    continue;
-                }
-                Whereabouts::Unknown(_) => continue,
-            };
-            let Ok(Some(meta)) = chat_store::meta_at(&path) else {
-                continue;
-            };
-            if meta.archived_at.is_some() {
-                self.archive_chat(chat_id, room_id);
+        for (chat_id, room_id, meta) in self.bound_notes() {
+            match meta {
+                None => self.deleted_chat(&chat_id, &room_id),
+                Some(meta) if meta.archived_at.is_some() => self.archive_chat(&chat_id, &room_id),
+                Some(meta) => self.hear(&chat_id, &meta),
             }
         }
         self.log_counter_deltas();
