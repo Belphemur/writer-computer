@@ -1220,6 +1220,7 @@ export const takesRemoteMessage = (chat: Chat): boolean =>
   chat.remoteFollowing === true &&
   chat.remoteInfo?.state === "remote-online" &&
   chat.remoteTakes !== undefined &&
+  !chat.remoteTakes.noMessages &&
   chat.remotePending === undefined;
 
 export const isComposerDisabled = (chat: Chat): boolean => {

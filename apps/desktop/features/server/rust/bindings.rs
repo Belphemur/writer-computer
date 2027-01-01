@@ -61,6 +61,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             followed_send::server_chat_send::<Wry>,
             followed_send::server_chat_send_cancel::<Wry>,
             followed_send::server_chat_picture::<Wry>,
+            followed_send::server_chat_file_stamps::<Wry>,
             commands::server_ownership_take::<Wry>,
             commands::server_ownership_take_cancel::<Wry>,
             commands::server_move_chat_to_host::<Wry>,

@@ -7292,8 +7292,10 @@ fn a_message_to_a_followed_chat_says_what_became_of_it() {
     // the server says no to a file: its sentence, and the message does not go
     let no = json!({"state": "refused", "message": "words cannot read images"});
     set("chat.file.put", Some(Ok(no.clone())));
+    set("chat.file.drop", Some(Ok(json!({}))));
     assert_eq!(send(&["a.png"]), no);
     assert_eq!(sent(), 1);
+    assert_eq!(received(&m.stub, "chat.file.drop"), 1);
     set(
         "chat.file.put",
         Some(Ok(json!({"state": "whole", "fileId": "x"}))),
@@ -7327,6 +7329,20 @@ fn a_message_to_a_followed_chat_says_what_became_of_it() {
     };
     assert_eq!(get("x/a.png").unwrap(), "data:image/png;base64,AQIDBA==");
     assert!(get("x/a.pdf").is_err(), "a picture only");
+    // the same picture is here: this vault's own is shown
+    let here = json!({"size": 8, "bytes": b"\x89PNG\r\n\x1a\n"});
+    set("chat.file.get", Some(Ok(here)));
+    assert_eq!(get("a.png").unwrap(), json!(null));
+
+    let stamps = || {
+        let args = json!({"paths": ["a.png", "gone.png"]});
+        call(&m.app, "server_chat_file_stamps", args).unwrap()
+    };
+    let before = stamps();
+    assert!(before[0].is_string() && before[1].is_null(), "{before}");
+    assert_eq!(stamps(), before);
+    std::fs::write(m.root.join("a.png"), b"\x89PNG\r\n\x1a\nmore").unwrap();
+    assert_ne!(stamps()[0], before[0]);
 }
 
 fn received(stub: &ControlStub, cmd: &str) -> usize {

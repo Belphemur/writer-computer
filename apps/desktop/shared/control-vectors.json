@@ -445,6 +445,56 @@
           }
         }
       }
+    },
+    {
+      "name": "file drop call",
+      "frame": {
+        "frame": "call",
+        "id": 27,
+        "cmd": "chat.file.drop",
+        "args": {
+          "chatId": "chat-1",
+          "messageId": "5f0c6f0e-0a5b-4c39-9f5e-1f2d3c4b5a69"
+        }
+      }
+    },
+    {
+      "name": "follow snapshot: what the chat takes",
+      "frame": {
+        "frame": "subscribed",
+        "id": 28,
+        "snapshot": {
+          "chatId": "chat-1",
+          "ownerDeviceId": "host-1",
+          "ownerEpoch": 2,
+          "state": "idle",
+          "afterSeq": 0,
+          "events": [],
+          "resync": false,
+          "takes": {
+            "noImages": "words cannot read images"
+          }
+        }
+      }
+    },
+    {
+      "name": "follow snapshot: nothing can be sent now",
+      "frame": {
+        "frame": "subscribed",
+        "id": 28,
+        "snapshot": {
+          "chatId": "chat-1",
+          "ownerDeviceId": "host-1",
+          "ownerEpoch": 2,
+          "state": "idle",
+          "afterSeq": 0,
+          "events": [],
+          "resync": true,
+          "takes": {
+            "noMessages": "The chat is not live now."
+          }
+        }
+      }
     }
   ]
 }

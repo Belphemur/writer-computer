@@ -154,6 +154,8 @@ export const chatSend = (hostId: string, message: wire.ChatMessage) =>
   commands.serverChatSend(hostId, message);
 /** True: the message will not go. False: the server has been asked to send it. */
 export const chatSendCancel = (messageId: string) => commands.serverChatSendCancel(messageId);
+export const chatFileStamps = (paths: string[]) => commands.serverChatFileStamps(paths);
+/** Null: the open vault has the same picture. */
 export const chatPicture = (hostId: string, chatId: string, path: string) =>
   commands.serverChatPicture(hostId, chatId, path);
 export const ownershipTake = (hostId: string, chatId: string, requestId: string) =>

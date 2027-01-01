@@ -115,10 +115,12 @@ export const commands = {
 	/** Takes a message back. True: it will not be sent. False: the server has been asked to send it. */
 	serverChatSendCancel: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_chat_send_cancel", { messageId }, options),
 	/**
-	 * A picture that the chat's note names and this vault has not, as a `data:` URL. It is never written
-	 * here.
+	 * A picture that the chat's note names, as the server has it: a `data:` URL, never written here.
+	 * `None`: this vault has the same one at that path. Another picture can be there under the same name.
 	 */
-	serverChatPicture: (hostId: string, chatId: string, path: string, options?: InvokeOptions) => __TAURI_INVOKE<string>("plugin:server|server_chat_picture", { hostId, chatId, path }, options),
+	serverChatPicture: (hostId: string, chatId: string, path: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("plugin:server|server_chat_picture", { hostId, chatId, path }, options),
+	/** Each of these files of the vault as it is now, to tell whether one changed; `None`: it is not there. */
+	serverChatFileStamps: (paths: string[], options?: InvokeOptions) => __TAURI_INVOKE<(string | null)[]>("plugin:server|server_chat_file_stamps", { paths }, options),
 	serverOwnershipTake: (hostId: string, chatId: string, requestId: string, options?: InvokeOptions) => __TAURI_INVOKE<OwnershipTakeReply>("plugin:server|server_ownership_take", { hostId, chatId, requestId }, options),
 	/**
 	 * Cancel an in-flight `server_ownership_take` by the same request id: the host cancels before
@@ -616,12 +618,14 @@ export type ChatSummary = {
 };
 
 /**
- *  What the chat's model says it does not read, each as the sentence the user gets. Absent: it reads
- *  it, or says nothing of it (the file is then offered, and a refusal shown).
+ *  What cannot be sent to the chat, each as the sentence the user gets: nothing at all now, or what its
+ *  model says it does not read. Absent: it can, or nobody knows (it is then offered, and a refusal
+ *  shown).
  */
 export type ChatTakes = {
 	noImages?: string | null,
 	noPdfs?: string | null,
+	noMessages?: string | null,
 };
 
 /**  The one typed `gateway.config.set` argument shape (camelCase fields; unknown fields refused). */
@@ -839,10 +843,7 @@ export type FollowSnapshot = {
 	 *  field, and when it does not fit in a frame.
 	 */
 	openCards?: AgentEvent[] | null,
-	/**
-	 *  What a desktop can send to this chat. Absent from a host older than `chat.send`, and from a
-	 *  `resync` that carries nothing else.
-	 */
+	/**  What a desktop can send to this chat. Absent from a host older than `chat.send` only. */
 	takes?: ChatTakes | null,
 };
 

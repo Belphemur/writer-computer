@@ -38,6 +38,8 @@ export interface RemoteFollowSnapshot<E = RemoteFollowEvent> {
 /** What the chat's model does not read, each as the sentence the user gets. Absent: it reads it, or
  *  nobody knows (the file is offered, and a refusal shown). */
 export interface RemoteChatTakes {
+  /** Set: the owner takes no message at all now, and why. */
+  noMessages?: string | null;
   noImages?: string | null;
   noPdfs?: string | null;
 }
@@ -138,8 +140,11 @@ export interface AgentRemoteChat<E = RemoteFollowEvent> {
   ): Promise<RemoteAnswer>;
   /** Takes a message back: `true` when it will not go, `false` when it may have. */
   cancelSend(messageId: string): Promise<boolean>;
-  /** A picture that the chat's note names, as the owner has it: a `data:` URL. */
-  picture(chatId: string, path: string): Promise<string>;
+  /** What tells each of these vault files from a changed one at the same path; null: not known. */
+  fileStamps(paths: string[]): Promise<(string | null)[]>;
+  /** A picture that the chat's note names, as the owner has it: a `data:` URL. Null: this vault has
+   *  the same one. */
+  picture(chatId: string, path: string): Promise<string | null>;
   /** Open the window where the user types the value of a secret a card wants. */
   enterSecret(name: string): Promise<void>;
   /** Route a chat action (rename, pin, unpin, archive, unarchive, delete, stop) to the owner. */

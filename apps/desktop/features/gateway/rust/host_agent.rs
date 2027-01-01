@@ -129,6 +129,7 @@ fn room_sink(
                 });
                 return;
             }
+            ChatNews::Sent { .. } => return,
         };
         if let Some(n) = notification_from_event(event) {
             sink(n);

@@ -40,6 +40,16 @@ impl ControlError {
         self
     }
 
+    /// Whether what was asked may have been done all the same: no answer came, or the host gave up on
+    /// it, or failed somewhere in it. Who did ask for a change then says "not known", never "not done".
+    pub fn may_be_done(&self) -> bool {
+        !self.answered
+            || matches!(
+                self.code,
+                ControlErrorCode::Timeout | ControlErrorCode::Internal
+            )
+    }
+
     pub fn new(code: ControlErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -344,14 +354,14 @@ pub struct FollowSnapshot {
     /// field, and when it does not fit in a frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_cards: Option<Vec<crate::agent::events::AgentEvent>>,
-    /// What a desktop can send to this chat. Absent from a host older than `chat.send`, and from a
-    /// `resync` that carries nothing else.
+    /// What a desktop can send to this chat. Absent from a host older than `chat.send` only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub takes: Option<ChatTakes>,
 }
 
-/// What the chat's model says it does not read, each as the sentence the user gets. Absent: it reads
-/// it, or says nothing of it (the file is then offered, and a refusal shown).
+/// What cannot be sent to the chat, each as the sentence the user gets: nothing at all now, or what its
+/// model says it does not read. Absent: it can, or nobody knows (it is then offered, and a refusal
+/// shown).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase")]
 pub struct ChatTakes {
@@ -359,6 +369,22 @@ pub struct ChatTakes {
     pub no_images: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_pdfs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_messages: Option<String>,
+}
+
+impl ChatTakes {
+    pub fn nothing(why: impl Into<String>) -> Self {
+        Self {
+            no_messages: Some(why.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Of a snapshot that only says "read the note again": a server that takes messages sent it.
+    pub fn not_known_now() -> Self {
+        Self::nothing("The chat is not live now.")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -479,6 +505,14 @@ pub enum ChatFilePutReply {
     Whole { file_id: String },
     /// The chat does not take this file. `message` is for the user.
     Refused { message: String },
+}
+
+/// `chat.file.drop`: the message is not sent, so the files that wait for it can go. Nothing waits: fine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatFileDropArgs {
+    pub chat_id: String,
+    pub message_id: String,
 }
 
 /// `chat.send`: a message from a paired desktop. `message_id` is a UUID: the same one again is

@@ -197,6 +197,7 @@ beforeEach(async () => {
     enterSecret: vi.fn(async () => {}),
     send: vi.fn(async () => ({ state: "taken" as const })),
     cancelSend: vi.fn(async () => true),
+    fileStamps: vi.fn(async () => []),
     picture: vi.fn(async () => "data:image/png;base64,AA=="),
     read: vi.fn(async () => ({ markdown: NOTE, summary: {} })),
     action: vi.fn(async () => ({})),

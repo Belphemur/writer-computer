@@ -15,6 +15,8 @@ export type ComposerViewOptions = {
   text: string;
   pills: PillContext;
   disabled: boolean;
+  /** The text cannot be changed now; the focus stays and the keys still come. */
+  locked: boolean;
   placeholder: string;
   /** ARIA attributes of the editable element (the combobox state of the menu). */
   aria: Record<string, string>;
@@ -36,12 +38,16 @@ export function useComposerView(o: ComposerViewOptions) {
   }));
   const dynamic = (x: ComposerViewOptions) => ({
     placeholder: placeholderExtension(x.placeholder),
-    editable: [EditorView.editable.of(!x.disabled), EditorState.readOnly.of(x.disabled)],
+    editable: [
+      EditorView.editable.of(!x.disabled),
+      EditorState.readOnly.of(x.disabled || x.locked),
+    ],
     attrs: EditorView.contentAttributes.of({
       role: "textbox",
       "aria-multiline": "true",
       "aria-label": "Message the agent",
       "aria-disabled": String(x.disabled),
+      "aria-readonly": String(x.locked),
       ...x.aria,
     }),
   });
@@ -115,7 +121,7 @@ export function useComposerView(o: ComposerViewOptions) {
       ],
     });
     // eslint-disable-next-line react-hooks/exhaustive-deps -- keyed on the values it reads
-  }, [o.placeholder, o.disabled, ariaKey]);
+  }, [o.placeholder, o.disabled, o.locked, ariaKey]);
 
   return { host, view: view as RefObject<EditorView | null>, contentRef };
 }

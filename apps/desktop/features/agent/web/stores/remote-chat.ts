@@ -265,7 +265,7 @@ function folded(chat: Chat, events: readonly AgentEvent[]): Chat {
 function taking(chat: Chat, takes: FollowSnapshot["takes"]): Chat {
   const { remoteTakes: _was, ...rest } = chat;
   if (!takes) return rest;
-  const readOnly = chat.localNotice === CHAT_OWNERSHIP_REFUSED_NOTICE;
+  const readOnly = !takes.noMessages && chat.localNotice === CHAT_OWNERSHIP_REFUSED_NOTICE;
   return { ...rest, remoteTakes: takes, localNotice: readOnly ? null : chat.localNotice };
 }
 
@@ -791,15 +791,6 @@ export async function routeRemoteChatAction(
 /** Who runs the chat, while it is followed. */
 export const followedTarget = (chatId: string): EventTarget | null =>
   sessions.get(chatId)?.target ?? null;
-
-/** A picture of a followed chat that this vault has not (yet), as the owner has it; null: none came. */
-export async function remotePicture(chatId: string, path: string): Promise<string | null> {
-  try {
-    return (await followedTarget(chatId)?.picture(chatId, path)) ?? null;
-  } catch {
-    return null;
-  }
-}
 
 /** Stops the turn its host runs. What the pane shows follows from the host's events. */
 export async function stopRemoteChat(chatId: string): Promise<void> {

@@ -5,7 +5,7 @@
 //! hear of a chat ([`ChatSink`]) with every message it sends. Tauri-free.
 
 use super::backend::{self, AgentModel, Backend};
-use super::chat_fold::{self, BuildChat, SentLine, SentMessage, SessionFacts};
+use super::chat_fold::{self, BuildChat, NoteState, SentLine, SentMessage, SessionFacts};
 use super::chat_note_writer::{ChatNoteWriter, WritesFor};
 use super::chat_store::{self, ChatStoreError, WindowWrites, Writes};
 use super::cli_launcher::{self, Launcher};
@@ -92,6 +92,13 @@ impl std::fmt::Display for SendRefused {
     }
 }
 
+/// What a caller that looks first ([`HostChats::send_once`]) found.
+pub enum Look {
+    Send(Box<(HostChat, HostMessage)>),
+    /// The agent took the message before: the chat's note says so.
+    Delivered,
+}
+
 /// A message that was checked: what is recorded, what is sent, its files in both forms.
 struct Ready {
     id: String,
@@ -101,6 +108,8 @@ struct Ready {
     parts: Vec<FilePart>,
     kinds: Vec<FileKind>,
     saved: SavedFiles,
+    /// The note has it already, unsent: its turn is replaced.
+    repeats: bool,
 }
 
 /// The files a send saved: taken away again when it ends before the message has a place (the note, or
@@ -108,7 +117,17 @@ struct Ready {
 #[derive(Default)]
 struct SavedFiles {
     paths: Vec<PathBuf>,
+    /// Those of a try of the same message before: its turn in the note names them.
+    earlier: Vec<PathBuf>,
     keep: bool,
+}
+
+impl SavedFiles {
+    /// The note has no turn that names them any more.
+    fn unnamed(&mut self) {
+        self.keep = false;
+        self.paths.append(&mut self.earlier);
+    }
 }
 
 impl Drop for SavedFiles {
@@ -164,6 +183,15 @@ impl HostChat {
 pub enum ChatNews<'a> {
     /// An event of the chat, after its note took it.
     Event { event: &'a AgentEvent },
+    /// A message was taken for the chat: the agent has it, or it waits for the running turn. `origin`
+    /// says by which door it came, `files` how many pictures and PDFs go with it. Told once it is
+    /// certain, so an event of its turn can be heard just before.
+    Sent {
+        origin: SessionOrigin,
+        message_id: &'a str,
+        text: &'a str,
+        files: usize,
+    },
     /// The chat is not being saved (`Some`, said once), or it is again.
     Saving(Option<&'a ChatStoreError>),
 }
@@ -260,12 +288,15 @@ const REMEMBERED_SENDS: usize = 256;
 /// What a send came to, once it is over; who repeats it meanwhile waits.
 #[derive(Default)]
 struct Answer {
-    said: Mutex<Option<Result<(), SendRefused>>>,
+    said: Mutex<Option<Said>>,
     over: Condvar,
 }
 
+/// `None`: there was nothing to send after all, and who waited looks itself.
+type Said = Option<Result<(), SendRefused>>;
+
 impl Answer {
-    fn wait(&self) -> Result<(), SendRefused> {
+    fn wait(&self) -> Said {
         let mut said = self.said.lock();
         loop {
             if let Some(answer) = said.as_ref() {
@@ -275,7 +306,7 @@ impl Answer {
         }
     }
 
-    fn set(&self, answer: Result<(), SendRefused>) {
+    fn set(&self, answer: Said) {
         self.said.lock().get_or_insert(answer);
         self.over.notify_all();
     }
@@ -290,12 +321,6 @@ struct Sends(Mutex<VecDeque<(SendKey, Arc<Answer>)>>);
 type SendKey = (String, Uuid);
 
 impl Sends {
-    /// What this send came to, waiting for it while it is on its way; `None`: none such is known.
-    fn answer_to(&self, chat_id: &str, message_id: Uuid) -> Option<Result<(), SendRefused>> {
-        let answer = self.first(&self.0.lock(), &(chat_id.to_string(), message_id))?;
-        Some(answer.wait())
-    }
-
     fn first(
         &self,
         sends: &VecDeque<(SendKey, Arc<Answer>)>,
@@ -305,29 +330,33 @@ impl Sends {
         first.map(|(_, answer)| Arc::clone(answer))
     }
 
-    /// `send`, or the answer of the first send of this message to this chat.
-    fn once(
+    /// `send`, or the answer of the first send of this message to this chat. An outer `Err` of `send`
+    /// is no answer: it is forgotten.
+    fn once<E>(
         &self,
         chat_id: &str,
         message_id: Uuid,
-        send: impl FnOnce() -> Result<(), SendRefused>,
-    ) -> Result<(), SendRefused> {
+        send: impl FnOnce() -> Result<Result<(), SendRefused>, E>,
+    ) -> Result<Result<(), SendRefused>, E> {
         /// A send that panics is over too.
         struct Over(Arc<Answer>);
         impl Drop for Over {
             fn drop(&mut self) {
-                self.0
-                    .set(Err(SendRefused::Failed("the message was not sent".into())));
+                let why = SendRefused::Failed("the message was not sent".into());
+                self.0.set(Some(Err(why)));
             }
         }
 
         let key = (chat_id.to_string(), message_id);
-        let over = {
+        let over = loop {
             let mut sends = self.0.lock();
             if let Some(answer) = self.first(&sends, &key) {
                 drop(sends);
+                let Some(answer) = answer.wait() else {
+                    continue;
+                };
                 log::info!(target: "agent", "agent: a repeated message gets its first answer");
-                return answer.wait();
+                return Ok(answer);
             }
             while sends.len() >= REMEMBERED_SENDS {
                 let done = sends.iter().position(|(_, a)| a.said.lock().is_some());
@@ -335,11 +364,14 @@ impl Sends {
                 sends.remove(done);
             }
             let answer = Arc::new(Answer::default());
-            sends.push_back((key, Arc::clone(&answer)));
-            Over(answer)
+            sends.push_back((key.clone(), Arc::clone(&answer)));
+            break Over(answer);
         };
         let answer = send();
-        over.0.set(answer.clone());
+        if answer.is_err() {
+            self.0.lock().retain(|(of, _)| *of != key);
+        }
+        over.0.set(answer.as_ref().ok().cloned());
         answer
     }
 }
@@ -489,10 +521,7 @@ impl HostChats {
                 return Arc::clone(writer);
             }
         }
-        let device = self
-            .host
-            .app_data_dir()
-            .and_then(|dir| crate::device::host_id(&dir));
+        let device = self.device();
         let writer = Arc::new(ChatNoteWriter::with_spawner(
             self.spawner.clone(),
             root.to_path_buf(),
@@ -508,6 +537,40 @@ impl HostChats {
             old.shutdown();
         }
         writer
+    }
+
+    fn device(&self) -> Option<String> {
+        let dir = self.host.app_data_dir()?;
+        crate::device::host_id(&dir)
+    }
+
+    /// The chat is another device's by now: its note says so.
+    fn refuse_handed_over(&self, chat: &HostChat) -> Result<(), SendRefused> {
+        let owner = chat_store::load(&chat.root, &chat.chat_id)
+            .ok()
+            .and_then(|(_, text)| chat_store::meta_from_text(&text).ok().flatten())
+            .and_then(|meta| meta.owner);
+        if owner.is_none() || owner == self.device() {
+            return Ok(());
+        }
+        let (owner, epoch) = (None, None);
+        let why = ChatStoreError::OwnershipChanged { owner, epoch };
+        Err(SendRefused::Failed(why.save_reason().into()))
+    }
+
+    /// The files of this message, when the chat's note has it from a try before this host started and
+    /// the agent never took it.
+    fn unsent_before(&self, chat: &HostChat, message_id: &str) -> Option<Vec<String>> {
+        let open = self.existing_writer().and_then(|w| w.note(&chat.chat_id));
+        let note: NoteState = open.or_else(|| Self::note_on_disk(chat))?;
+        let mut all = note.messages.iter().chain(&note.steers);
+        let turn = all.find(|m| m.id == message_id && m.unsent)?;
+        Some(turn.images.clone().unwrap_or_default())
+    }
+
+    fn note_on_disk(chat: &HostChat) -> Option<NoteState> {
+        let (_, text) = chat_store::load(&chat.root, &chat.chat_id).ok()?;
+        chat_fold::parse_note(&text).ok()
     }
 
     /// A chat that is not being saved says so where it is read, once, and once when it is again.
@@ -661,7 +724,23 @@ impl HostChats {
         self.takes_files(chat, &kinds).map_err(refused)?;
         let parts = files::load_message(&chat.root, &context, &new).map_err(refused)?;
         let mut saved = SavedFiles::default();
+        let before = self.unsent_before(chat, &id);
+        let repeats = before.is_some();
+        let mut before = before.unwrap_or_default();
         for (kind, file) in new_kinds.iter().zip(&new) {
+            let is_it = |path: &String| {
+                let at = chat.root.join(path);
+                let same_size = at
+                    .metadata()
+                    .is_ok_and(|m| m.len() == file.bytes.len() as u64);
+                same_size && crate::open_folder::read(&at).is_ok_and(|b| b == file.bytes)
+            };
+            if let Some(at) = before.iter().position(is_it) {
+                let path = before.remove(at);
+                saved.earlier.push(chat.root.join(&path));
+                context.push(kind.context_ref(path));
+                continue;
+            }
             let project = chat.project_path.as_deref();
             let at =
                 files::save_bytes(&chat.root, project, &file.name, &file.bytes).map_err(refused)?;
@@ -681,14 +760,8 @@ impl HostChats {
             parts,
             kinds,
             saved,
+            repeats,
         })
-    }
-
-    /// What [`Self::send`] of this message came to, for a caller that asks again without the message
-    /// at hand; it waits while that send is on its way. `None`: no such send is known. Blocking.
-    pub fn answer_to(&self, chat_id: &str, message_id: &str) -> Option<Result<(), SendRefused>> {
-        let id = Uuid::try_parse(message_id).ok()?;
-        self.sends.answer_to(chat_id, id)
     }
 
     /// Send a message to the chat, starting its session when it has none; `sink` hears of the chat
@@ -708,11 +781,32 @@ impl HostChats {
         sink: Option<ChatSink>,
         message: HostMessage,
     ) -> Result<(), SendRefused> {
-        let Ok(id) = Uuid::try_parse(&message.id) else {
-            return Err(SendRefused::Invalid("a message id must be a UUID".into()));
+        let (chat_id, id) = (chat.chat_id.clone(), message.id.clone());
+        let look = || Ok(Look::Send(Box::new((chat.clone(), message))));
+        let sent = self.send_once::<std::convert::Infallible>(&chat_id, &id, origin, sink, look);
+        sent.unwrap_or_else(|never| match never {})
+    }
+
+    /// [`Self::send`] for a caller that has to look first whether and what to send: `look` runs only for
+    /// the first send of this id, once that one is registered. A repeat meanwhile waits for its answer,
+    /// and when `look` fails (nothing was sent, nothing is remembered) it looks itself.
+    pub fn send_once<E>(
+        &self,
+        chat_id: &str,
+        message_id: &str,
+        origin: SessionOrigin,
+        sink: Option<ChatSink>,
+        look: impl FnOnce() -> Result<Look, E>,
+    ) -> Result<Result<(), SendRefused>, E> {
+        let Ok(id) = Uuid::try_parse(message_id) else {
+            let why = "a message id must be a UUID".into();
+            return Ok(Err(SendRefused::Invalid(why)));
         };
-        self.sends.once(&chat.chat_id, id, || {
-            self.send_first(chat, origin, sink, message)
+        self.sends.once(chat_id, id, || {
+            Ok(match look()? {
+                Look::Delivered => Ok(()),
+                Look::Send(found) => self.send_first(&found.0, origin, sink, found.1),
+            })
         })
     }
 
@@ -728,11 +822,25 @@ impl HostChats {
             ended: AtomicBool::new(false),
         });
         self.sending.lock().push(Arc::clone(&sending));
-        let sent = self.ready(chat, message).and_then(|message| {
+        let (id, text) = (message.id.clone(), message.text.clone());
+        let ready = self
+            .refuse_handed_over(chat)
+            .and_then(|()| self.ready(chat, message));
+        let files = ready.as_ref().map_or(0, |message| message.parts.len());
+        let sent = ready.and_then(|message| {
             #[cfg(test)]
             run(&self.ready_hook);
             self.send_unless_ended(chat, origin, sink, message, &sending)
         });
+        if sent.is_ok() {
+            let news = ChatNews::Sent {
+                origin,
+                message_id: &id,
+                text: &text,
+                files,
+            };
+            self.told.tell(&chat.chat_id, news);
+        }
         self.sending.lock().retain(|s| !Arc::ptr_eq(s, &sending));
         if sent.is_err() && sending.ended.load(Ordering::SeqCst) {
             // what this send opened after the end: its session, its note's slot, its listener
@@ -795,6 +903,10 @@ impl HostChats {
                         self.told.accepted.lock().remove(&message_id);
                         return Err(SendRefused::NotAccepted);
                     }
+                    if message.repeats {
+                        // the turn that says "unsent"; the one of its receipt does not
+                        writer.forget_unsent(chat_id, &message_id);
+                    }
                     message.saved.keep = true;
                     return Ok(());
                 }
@@ -814,6 +926,9 @@ impl HostChats {
         }
         // record the accepted send in the chat note first (marked unsent), then clear the mark
         // when the backend takes it
+        if message.repeats {
+            writer.forget_unsent(chat_id, &message_id);
+        }
         let recorded = writer.send(
             chat_id,
             &SentMessage {
@@ -841,12 +956,26 @@ impl HostChats {
             run(&self.start_hook);
             self.start(chat, origin, &writer)
                 .map_err(SendRefused::Failed)?;
+            // a hand-over that ended before this session was there did not see it; a later one does
+            if let Err(why) = self.refuse_handed_over(chat) {
+                writer.unrecord_send(chat_id, &message_id);
+                // the note is the other device's now: its files stay when it was given with the message
+                let given = Self::note_on_disk(chat).is_none_or(|note| {
+                    let mut all = note.messages.iter().chain(&note.steers);
+                    all.any(|m| m.id == message_id)
+                });
+                if !given {
+                    message.saved.unnamed();
+                }
+                sending.ended.store(true, Ordering::SeqCst);
+                return Err(why);
+            }
             // what its models read may be known only now
             if !message.kinds.is_empty() {
                 self.ask_what_models_read(chat);
                 if let Err(why) = self.takes_files(chat, &message.kinds) {
                     if writer.unrecord_send(chat_id, &message_id) {
-                        message.saved.keep = false;
+                        message.saved.unnamed();
                     }
                     return Err(refused(why));
                 }
@@ -996,6 +1125,14 @@ impl HostChats {
 
     /// The chat runs on `chat.model` from now on (`None`: the backend's own choice).
     pub fn set_model(&self, chat: &HostChat) -> Result<(), String> {
+        let set = self.change_model(chat);
+        // (the snapshot reads the note when no session runs)
+        let _ = self.flush(&chat.chat_id);
+        self.tell_followers(&chat.chat_id);
+        set
+    }
+
+    fn change_model(&self, chat: &HostChat) -> Result<(), String> {
         self.open_note(chat)
             .set_chosen_model(&chat.chat_id, Some(chat.model.clone()));
         let Some(session) = self.sessions.by_chat(&chat.chat_id) else {
@@ -1012,6 +1149,19 @@ impl HostChats {
         self.sessions
             .set_model(&chat.label, &chat.chat_id, model, settings.effort)
             .map_err(|e| e.0)
+    }
+
+    /// Who follows the chat is told anew what its model reads, which the follow's snapshot says.
+    fn tell_followers(&self, chat_id: &str) {
+        self.sessions.follow_hub().refresh(chat_id);
+    }
+
+    /// What the models of `backend` are known not to read.
+    fn known_unreadable(&self, backend: &str) -> HashSet<(String, bool, bool)> {
+        let known = self.sessions.ports().settings().known_models(backend);
+        let refuses =
+            |m: &AgentModel| (m.id.clone(), m.images == Some(false), m.pdfs == Some(false));
+        known.iter().map(refuses).filter(|m| m.1 || m.2).collect()
     }
 
     /// The models of `backend` last heard of that are switched on now; nothing is started.
@@ -1031,6 +1181,7 @@ impl HostChats {
         let backend = self.sessions.backend_for(Some(backend)).map_err(|e| e.0)?;
         let override_path = host_text(&*self.host, self.label, backend.ops().binary_setting());
         let vault = self.host.open_windows().into_iter().next();
+        let before = self.known_unreadable(backend.id);
         let listed = self.sessions.list_models(
             &backend,
             override_path.as_deref(),
@@ -1039,6 +1190,10 @@ impl HostChats {
                 .as_ref()
                 .map(|(label, root)| (label.as_str(), root.as_path())),
         )?;
+        if self.known_unreadable(backend.id) != before {
+            let hub = self.sessions.follow_hub();
+            hub.followed().iter().for_each(|id| hub.refresh(id));
+        }
         Ok(self.offered(&backend, listed))
     }
 

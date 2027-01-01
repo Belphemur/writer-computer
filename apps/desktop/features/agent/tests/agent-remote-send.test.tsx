@@ -47,6 +47,7 @@ import {
   useAgentStore,
 } from "@features/agent/web/stores/agent-store";
 import { attachRemoteChat, resetRemoteChatsForTests } from "@features/agent/web/stores/remote-chat";
+import { resetRemotePicturesForTests } from "@features/agent/web/stores/remote-pictures";
 import { resetRemoteSendsForTests } from "@features/agent/web/stores/remote-send";
 import { composerView, pressKey } from "@features/agent/tests/helpers/agent-composer";
 
@@ -83,6 +84,8 @@ type Sent = {
 
 let sent: Sent[];
 let gone: boolean;
+/** What the files are now, by path. */
+let stamps: Record<string, string>;
 let target: AgentRemoteChat<AgentEvent>;
 let handlers: RemoteFollowHandlers<AgentEvent>;
 let container: HTMLDivElement;
@@ -122,6 +125,7 @@ function makeTarget(): AgentRemoteChat<AgentEvent> {
         }),
     ),
     cancelSend: vi.fn(async () => gone),
+    fileStamps: vi.fn(async (paths: string[]) => paths.map((p) => stamps[p] ?? "1")),
     picture: vi.fn(async () => "data:image/png;base64,AAAA"),
     read: vi.fn(async () => ({ markdown: NOTE, summary: {} })),
     action: vi.fn(async () => ({})),
@@ -167,6 +171,7 @@ function Shown() {
 beforeEach(() => {
   sent = [];
   gone = true;
+  stamps = {};
   target = makeTarget();
   hoisted.saveImage.mockReset();
   hoisted.saveImage.mockImplementation(async (_p: string | null, name: string) => ({
@@ -209,6 +214,7 @@ afterEach(async () => {
   act(() => root.unmount());
   container.remove();
   resetRemoteSendsForTests();
+  resetRemotePicturesForTests();
   resetRemoteChatsForTests();
   useWorkspaceStore.setState({ root: null });
   for (const id of host.list()) await host.unregister(id);
@@ -238,6 +244,21 @@ describe("who may write to a server's chat", () => {
       }),
     );
     expect(disabled()).toBe(true);
+  });
+
+  it("says why its server takes no message now, and no more calls it read-only once it does", async () => {
+    await follow({ noMessages: "The agents of this server are off." });
+    write("look");
+    const shownPlaceholder = () =>
+      container.querySelector("[data-agent-composer-editor] .cm-placeholder")?.textContent;
+    await press();
+    expect(sent).toHaveLength(0);
+    expect(chat().localNotice).toBe(CHAT_OWNERSHIP_REFUSED_NOTICE);
+    write("");
+    expect(shownPlaceholder()).toBe("The agents of this server are off.");
+    await follow({});
+    expect(shownPlaceholder()).toContain("Message this chat");
+    expect(chat().localNotice).toBeNull();
   });
 
   it("offers what the chat's model reads, and says the server's sentence for the rest", async () => {
@@ -289,13 +310,15 @@ describe("a message on its way to a server's chat", () => {
     expect(line()?.textContent).toContain("Uploading 37%");
     act(() => progress(8, 8));
     expect(line()?.textContent).toContain("Sending…");
-    // one at a time, and what is written meanwhile stays
+    // one at a time, and its text cannot be changed meanwhile
     await press();
     await press({ metaKey: true });
     expect(sent).toHaveLength(1);
-    act(() => get().setDraft(ID, { text: "look at @Plan.md\n\nand then" }));
+    expect(composerView(container).state.readOnly).toBe(true);
+    expect(composerView(container).contentDOM.getAttribute("contenteditable")).toBe("true");
     await answer({ state: "taken" });
-    expect(draft()).toMatchObject({ text: "and then", mentions: [] });
+    expect(draft()).toMatchObject({ text: "", mentions: [] });
+    expect(composerView(container).state.readOnly).toBe(false);
     expect(line()).toBeNull();
     // the chat's own note shows it, never a card made here
     expect(chat().turns).toHaveLength(1);
@@ -348,6 +371,93 @@ describe("a message on its way to a server's chat", () => {
     await press();
     expect(sent[3]!.message.messageId).not.toBe(sent[0]!.message.messageId);
     expect(sent[3]!.message.again).toBe(false);
+  });
+
+  it("another thing attached, or a picture saved again, is another message", async () => {
+    const plan: ContextRef = { kind: "note", path: "Plan.md" };
+    const lost = { state: "unknown", message: "the connection was lost" } as const;
+    write("look at @Plan.md", [IMAGE]);
+    await press();
+    await sent[0]!.answer(lost);
+    write("look at @Plan.md ", [IMAGE, plan]);
+    await press();
+    expect(sent[1]!.message.messageId).not.toBe(sent[0]!.message.messageId);
+    expect(sent[1]!.message.again).toBe(false);
+    await sent[1]!.answer(lost);
+    // the same again is that one, as it was made then
+    await press();
+    expect(sent[2]!.message).toEqual({ ...sent[1]!.message, again: true });
+    await sent[2]!.answer(lost);
+
+    stamps[IMAGE.path] = "2";
+    await press();
+    expect(sent[3]!.message.messageId).not.toBe(sent[1]!.message.messageId);
+    expect(sent[3]!.message.again).toBe(false);
+    await sent[3]!.answer(lost);
+    await press();
+    expect(sent[4]!.message).toMatchObject({ messageId: sent[3]!.message.messageId, again: true });
+  });
+
+  it("what was edited after a Cancel stays whole, and the line says that the message went", async () => {
+    gone = false;
+    write("look at this", [IMAGE]);
+    await press();
+    act(() => button("Cancel")!.click());
+    await settle();
+    write("look at this again", [IMAGE]);
+    await sent[0]!.answer({ state: "taken" });
+    expect(line()?.textContent).toContain("Sent. Your edit is still here.");
+    expect(line()?.getAttribute("role")).toBe("status");
+    expect(draft()).toMatchObject({ text: "look at this again", mentions: [IMAGE] });
+    act(() => button("Dismiss")!.click());
+    expect(line()).toBeNull();
+  });
+
+  it("spaces around it are no edit", async () => {
+    gone = false;
+    write("  look ");
+    await press();
+    act(() => button("Cancel")!.click());
+    write("look\n");
+    await sent[0]!.answer({ state: "taken" });
+    expect(draft()?.text).toBe("");
+    expect(line()).toBeNull();
+  });
+
+  it("a chat taken over meanwhile has its composer back, and loses only what went", async () => {
+    write("look", [IMAGE]);
+    await press();
+    act(() =>
+      useAgentStore.setState({
+        chats: { [ID]: { ...chat(), ownershipRefused: false, remoteFollowing: false } },
+      }),
+    );
+    expect(line()).toBeNull();
+    expect(composerView(container).state.readOnly).toBe(false);
+    write("something else");
+    await sent[0]!.answer({ state: "taken" });
+    expect(draft()?.text).toBe("something else");
+    expect(line()).toBeNull();
+  });
+
+  it("a connection lost meanwhile leaves the text, and the next try asks about the same message", async () => {
+    write("look", [IMAGE]);
+    await press();
+    act(() => useAgentStore.setState({ chats: { [ID]: { ...chat(), remoteFollowing: false } } }));
+    // still on its way, and it can be given up
+    expect(line()?.textContent).toContain("Uploading");
+    expect(button("Cancel")).toBeDefined();
+    await sent[0]!.answer({ state: "unknown", message: "the connection was lost" });
+    expect(line()?.textContent).toContain("It may have been sent");
+    expect(draft()).toMatchObject({ text: "look", mentions: [IMAGE] });
+    await press();
+    expect(sent).toHaveLength(1);
+    await follow();
+    await press();
+    expect(sent[1]!.message).toMatchObject({
+      messageId: sent[0]!.message.messageId,
+      again: true,
+    });
   });
 
   it("Cancel ends the wait at once, and the text stays", async () => {
@@ -445,32 +555,83 @@ describe("a message on its way to a server's chat", () => {
 });
 
 describe("the pictures of a server's chat", () => {
-  const card = () => (
+  const card = (paths = [IMAGE.path]) => (
     <UserTurnCard
       chatId={ID}
-      message={{ messageId: "m", text: "look", context: [IMAGE], ts: 0 } as never}
+      message={
+        {
+          messageId: "m",
+          text: "look",
+          context: paths.map((path) => ({ kind: "image", path })),
+          ts: 0,
+        } as never
+      }
     />
   );
-  const img = () => container.querySelector("img");
-  const fails = async () => {
-    act(() => void img()!.dispatchEvent(new Event("error")));
-    await settle();
-  };
+  const shown = () => [...container.querySelectorAll("img")].map((i) => i.src);
+  const icons = () => container.querySelectorAll("[data-agent-image-fallback]").length;
+  const following = (remoteFollowing: boolean) =>
+    act(() => useAgentStore.setState({ chats: { [ID]: { ...chat(), remoteFollowing } } }));
 
-  it("one this vault has not is asked for from the server, once it is followed", async () => {
+  it("is the server's, also when another one has the same path here", async () => {
+    let answer: (url: string | null) => void = () => {};
+    vi.mocked(target.picture).mockImplementation(() => new Promise((r) => (answer = r)));
     act(() => root.render(card()));
-    expect(img()!.src).toContain("asset://");
-    await fails();
-    expect(target.picture).not.toHaveBeenCalled();
-    expect(container.querySelector("[data-agent-image-fallback]")).not.toBeNull();
-
+    expect(shown()[0]).toContain("asset://");
     await follow();
-    await fails();
+    // the one here is not shown as the message's before the server has said so
+    expect([shown(), icons()]).toEqual([[], 1]);
+    await act(async () => answer("data:image/png;base64,AAAA"));
     expect(target.picture).toHaveBeenCalledWith(ID, IMAGE.path);
-    expect(img()!.src).toBe("data:image/png;base64,AAAA");
-    // one that is no picture is not asked for again
-    await fails();
-    expect(target.picture).toHaveBeenCalledTimes(1);
-    expect(container.querySelector("[data-agent-image-fallback]")).not.toBeNull();
+    expect(shown()).toEqual(["data:image/png;base64,AAAA"]);
+    // one that is no picture is an icon
+    act(() => void container.querySelector("img")!.dispatchEvent(new Event("error")));
+    expect([shown(), icons()]).toEqual([[], 1]);
+  });
+
+  it("is this vault's when the server has the same, or cannot give it", async () => {
+    vi.mocked(target.picture).mockResolvedValueOnce(null);
+    vi.mocked(target.picture).mockRejectedValueOnce(new Error("gone"));
+    await follow();
+    act(() => root.render(card([IMAGE.path, "b.png"])));
+    await settle();
+    expect(shown()).toHaveLength(2);
+    expect(shown().every((src) => src.startsWith("asset://"))).toBe(true);
+    // one that failed is asked for again when the chat is followed again; the other is known
+    following(false);
+    following(true);
+    await settle();
+    expect(vi.mocked(target.picture).mock.calls.map(([, path]) => path)).toEqual([
+      IMAGE.path,
+      "b.png",
+      "b.png",
+    ]);
+  });
+
+  it("is fetched once, two at a time", async () => {
+    const answers: ((url: string) => void)[] = [];
+    vi.mocked(target.picture).mockImplementation(() => new Promise((r) => answers.push(r)));
+    await follow();
+    act(() => root.render(card(["a.png", "b.png", "c.png"])));
+    await settle();
+    expect(answers).toHaveLength(2);
+    // a connection that comes and goes asks for nothing twice
+    following(false);
+    following(true);
+    await settle();
+    expect(answers).toHaveLength(2);
+    await act(async () => answers[0]!("data:image/png;base64,AAAA"));
+    await settle();
+    expect(answers).toHaveLength(3);
+    await act(async () => answers.slice(1).forEach((a) => a("data:image/png;base64,BBBB")));
+    await settle();
+    expect(shown()).toHaveLength(3);
+    following(false);
+    act(() => root.render(<p />));
+    act(() => root.render(card(["a.png", "b.png", "c.png"])));
+    following(true);
+    await settle();
+    expect(shown()[0]).toBe("data:image/png;base64,AAAA");
+    expect(answers).toHaveLength(3);
   });
 });

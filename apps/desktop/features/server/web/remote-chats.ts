@@ -129,23 +129,27 @@ const targetFor = (
     message: RemoteChatMessage,
     onProgress: (sent: number, total: number) => void,
   ): Promise<RemoteAnswer> {
-    // not waited for: the message goes at once, whatever becomes of the listener
-    const listening = ipc
+    // there before the first byte goes; without it the message goes all the same
+    const off = await ipc
       .listenChatSendProgress((p) => {
         if (p.messageId === message.messageId) onProgress(p.sent, p.total);
       })
-      .catch(() => () => {});
+      .catch((e: unknown) => {
+        logger.warn("server", `the progress of a message cannot be shown: ${String(e)}`);
+        return () => {};
+      });
     try {
       return await ipc.chatSend(host.id, {
         ...message,
         context: message.context as ipc.ChatMessage["context"],
       });
     } finally {
-      void listening.then((off) => off());
+      off();
     }
   },
   cancelSend: (messageId: string): Promise<boolean> => ipc.chatSendCancel(messageId),
-  picture: (chatId: string, path: string): Promise<string> =>
+  fileStamps: (paths: string[]): Promise<(string | null)[]> => ipc.chatFileStamps(paths),
+  picture: (chatId: string, path: string): Promise<string | null> =>
     ipc.chatPicture(host.id, chatId, path),
   async enterSecret(name: string): Promise<void> {
     await ipc.secretEnter(host.id, name);

@@ -11,18 +11,19 @@ use crate::agent::files::{self, FileKind, FileRefused};
 use crate::commands::blocking;
 use crate::control::commands::CHAT_SEND_TIMEOUT;
 use crate::control::protocol::{
-    ChatFileGetArgs, ChatFileGetReply, ChatFilePutArgs, ChatFilePutReply, ChatSendArgs,
-    ChatSendReply, ControlError, ControlErrorCode,
+    ChatFileDropArgs, ChatFileGetArgs, ChatFileGetReply, ChatFilePutArgs, ChatFilePutReply,
+    ChatSendArgs, ChatSendReply, ControlError, ControlErrorCode,
 };
 use crate::error::AppError;
 use base64::Engine as _;
 use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, UNIX_EPOCH};
 use tauri::{Emitter, Manager, Runtime};
 
 pub(crate) const SEND_PROGRESS: &str = "server:chat-send-progress";
@@ -33,6 +34,11 @@ const TOO_OLD: &str = "Update the server to reply from here.";
 /// the connection's write limit, on a slow line too, and the progress moves.
 const PIECE: usize = 256 * 1024;
 const PUT_WAIT: Duration = Duration::from_secs(30);
+const DROP_WAIT: Duration = Duration::from_secs(5);
+/// A whole picture, however slowly its pieces come.
+const PICTURE_WAIT: Duration = Duration::from_secs(120);
+/// How many cancels are kept for a message that is not known yet.
+const EARLY_CANCELS: usize = 8;
 /// The server's own limit and an answer.
 const SEND_WAIT: Duration = CHAT_SEND_TIMEOUT.saturating_add(Duration::from_secs(5));
 /// How often in a row a message is tried without an answer. A call made while there is no connection
@@ -107,6 +113,8 @@ struct Going {
     stages: HashMap<String, Stage>,
     /// The hosts a message brings files to: a connection holds those of one message.
     busy: HashSet<String>,
+    /// Cancelled before their send was seen here: the two calls of the page can come in either order.
+    early: VecDeque<String>,
 }
 
 /// One message on its way, until it is dropped.
@@ -118,13 +126,21 @@ struct Sending {
 }
 
 impl Sends {
-    /// `None`: this message is on its way already.
-    fn begin(self: &Arc<Self>, message_id: &str) -> Option<Sending> {
+    /// `None`: this message is on its way already. `again`: it was before, so a cancel from then says
+    /// nothing of this try.
+    fn begin(self: &Arc<Self>, message_id: &str, again: bool) -> Option<Sending> {
         let mut going = self.going.lock();
         if going.stages.contains_key(message_id) {
             return None;
         }
-        going.stages.insert(message_id.into(), Stage::Before);
+        let early = going.early.iter().position(|id| id == message_id);
+        let cancelled = early.and_then(|at| going.early.remove(at)).is_some() && !again;
+        let stage = if cancelled {
+            Stage::Cancelled
+        } else {
+            Stage::Before
+        };
+        going.stages.insert(message_id.into(), stage);
         Some(Sending {
             sends: Arc::clone(self),
             message_id: message_id.into(),
@@ -132,10 +148,15 @@ impl Sends {
         })
     }
 
-    /// True: the message will not be sent. False: it is out, or not on its way.
+    /// True: the message will not be sent. False: it is out, or not on its way (one that only comes now
+    /// is cancelled as it begins).
     fn cancel(&self, message_id: &str) -> bool {
         let mut going = self.going.lock();
         let Some(stage) = going.stages.get_mut(message_id) else {
+            going.early.push_back(message_id.into());
+            if going.early.len() > EARLY_CANCELS {
+                going.early.pop_front();
+            }
             return false;
         };
         if *stage == Stage::Before {
@@ -200,6 +221,8 @@ impl Drop for Sending {
 trait Server {
     fn put(&self, args: &ChatFilePutArgs) -> Result<ChatFilePutReply, ControlError>;
     fn send(&self, args: &ChatSendArgs) -> Result<ChatSendReply, ControlError>;
+    /// The message will not go: what it brought is let go. Nobody waits for more than the call.
+    fn let_go(&self, args: &ChatFileDropArgs);
 }
 
 impl Server for PersistentClient {
@@ -210,33 +233,64 @@ impl Server for PersistentClient {
     fn send(&self, args: &ChatSendArgs) -> Result<ChatSendReply, ControlError> {
         self.call_typed("chat.send", Some(args), Some(SEND_WAIT))
     }
+
+    fn let_go(&self, args: &ChatFileDropArgs) {
+        // (a server from before the call lets them go by time)
+        let done =
+            self.call_typed::<serde_json::Value, _>("chat.file.drop", Some(args), Some(DROP_WAIT));
+        if let Err(e) = done {
+            log::debug!(target: "server", "server: the files of a message wait there ({})", e.code.as_str());
+        }
+    }
 }
 
-/// A file of the message, in the vault.
+/// A file of the message, by its place in the vault. It is opened when the server needs it: one that
+/// was sent before is asked about also when the file is gone by now.
 struct Outgoing {
     id: String,
-    name: String,
-    at: PathBuf,
+    root: PathBuf,
     path: String,
+}
+
+/// An [`Outgoing`] as it is now.
+struct Opened<'a> {
+    file: &'a Outgoing,
+    name: String,
+    from: std::fs::File,
     size: u64,
 }
 
 impl Outgoing {
-    fn of(root: &Path, path: &str) -> Result<Self, FileRefused> {
-        let missing = || FileRefused::Missing { path: path.into() };
-        let at = crate::vault_ops::confine(root, path)
-            .map_err(|_| missing())?
-            .abs;
-        let file = crate::open_folder::open(&at).map_err(|_| missing())?;
-        let name = at.file_name().and_then(|n| n.to_str());
-        Ok(Self {
+    fn of(root: &Path, path: &str) -> Self {
+        Self {
             id: uuid::Uuid::new_v4().to_string(),
-            name: name.ok_or_else(missing)?.into(),
-            size: file.metadata().map_err(|_| missing())?.len(),
+            root: root.into(),
             path: path.into(),
-            at,
+        }
+    }
+
+    fn missing(&self) -> FileRefused {
+        FileRefused::Missing {
+            path: self.path.clone(),
+        }
+    }
+
+    fn open(&self) -> Result<Opened<'_>, FileRefused> {
+        let (from, at) = open_in(&self.root, &self.path).ok_or_else(|| self.missing())?;
+        let name = at.file_name().and_then(|n| n.to_str());
+        Ok(Opened {
+            name: name.ok_or_else(|| self.missing())?.into(),
+            size: from.metadata().map_err(|_| self.missing())?.len(),
+            file: self,
+            from,
         })
     }
+}
+
+/// A file of the vault, no link followed.
+fn open_in(root: &Path, path: &str) -> Option<(std::fs::File, PathBuf)> {
+    let at = crate::vault_ops::confine(root, path).ok()?.abs;
+    Some((crate::open_folder::open(&at).ok()?, at))
 }
 
 /// Why the files did not get there.
@@ -246,28 +300,29 @@ enum NotBrought {
     Failed(ControlError),
 }
 
-/// Brings every file, one after the other.
+/// Brings every file, one after the other. `there`: some of them may wait on the server.
 fn bring(
     server: &dyn Server,
     sending: &Sending,
     message: &ChatSendArgs,
     files: &[Outgoing],
-    progress: &dyn Fn(u64),
+    there: &Cell<bool>,
+    progress: &dyn Fn(u64, u64),
 ) -> Result<(), NotBrought> {
+    let refused = |why: FileRefused| NotBrought::Refused(why.to_string());
+    let opened = files.iter().map(Outgoing::open);
+    let opened: Vec<_> = opened.collect::<Result<_, _>>().map_err(refused)?;
+    let total = opened.iter().map(|f| f.size).sum();
     let mut brought = 0;
-    for file in files {
-        let gone = || {
-            let path = file.path.clone();
-            NotBrought::Refused(FileRefused::Missing { path }.to_string())
-        };
-        let mut from = crate::open_folder::open(&file.at).map_err(|_| gone())?;
+    for mut file in opened {
+        let gone = || refused(file.file.missing());
         let mut offset = 0;
         loop {
             if sending.is_cancelled() {
                 return Err(NotBrought::Cancelled);
             }
             let mut bytes = Vec::with_capacity(PIECE);
-            (&mut from)
+            (&mut file.from)
                 .take(PIECE as u64)
                 .read_to_end(&mut bytes)
                 .map_err(|_| gone())?;
@@ -276,10 +331,11 @@ fn bring(
             if offset + came > file.size || (came == 0 && offset < file.size) {
                 return Err(gone());
             }
+            there.set(true);
             let put = server.put(&ChatFilePutArgs {
                 chat_id: message.chat_id.clone(),
                 message_id: message.message_id.clone(),
-                upload_id: file.id.clone(),
+                upload_id: file.file.id.clone(),
                 name: file.name.clone(),
                 size: file.size,
                 offset,
@@ -291,21 +347,12 @@ fn bring(
                 ChatFilePutReply::Whole { .. } => break,
                 ChatFilePutReply::More => {}
             }
-            progress(brought + offset);
+            progress(brought + offset, total);
         }
         brought += file.size;
-        progress(brought);
+        progress(brought, total);
     }
     Ok(())
-}
-
-/// Nobody knows what the call came to: it was lost, or the server still works on it.
-fn no_answer(e: &ControlError) -> bool {
-    match e.code {
-        ControlErrorCode::Timeout => true,
-        ControlErrorCode::Unavailable => !e.answered,
-        _ => false,
-    }
 }
 
 fn deliver(
@@ -314,8 +361,18 @@ fn deliver(
     message: &ChatSendArgs,
     files: &[Outgoing],
     again: bool,
-    progress: &dyn Fn(u64),
+    progress: &dyn Fn(u64, u64),
 ) -> ChatSent {
+    let there = Cell::new(false);
+    let let_go = |sent: ChatSent| {
+        if there.get() {
+            server.let_go(&ChatFileDropArgs {
+                chat_id: message.chat_id.clone(),
+                message_id: message.message_id.clone(),
+            });
+        }
+        sent
+    };
     // a `chat.send` whose answer never came: until the server says that it has no such message, "not
     // sent" cannot be said
     let mut out = again;
@@ -330,29 +387,35 @@ fn deliver(
         },
     };
     loop {
+        // the server has not got the files (any more)
+        let gone;
         let error = if to_bring {
-            match bring(server, sending, message, files, progress) {
+            match bring(server, sending, message, files, &there, progress) {
                 Ok(()) => {
                     to_bring = false;
                     continue;
                 }
-                Err(NotBrought::Cancelled) => return ChatSent::Cancelled,
-                Err(NotBrought::Refused(message)) if out => return ChatSent::Unknown { message },
-                Err(NotBrought::Refused(message)) => return ChatSent::Refused { message },
-                Err(NotBrought::Failed(e)) => e,
+                Err(NotBrought::Cancelled) => return let_go(ChatSent::Cancelled),
+                Err(NotBrought::Refused(message)) => return let_go(ChatSent::Refused { message }),
+                Err(NotBrought::Failed(e)) => {
+                    // a new connection starts with nothing: a file that was half there starts over
+                    gone = e.code == ControlErrorCode::Conflict;
+                    e
+                }
             }
         } else {
             if !sending.goes_out() {
-                return ChatSent::Cancelled;
+                return let_go(ChatSent::Cancelled);
             }
             match server.send(message) {
                 Ok(ChatSendReply::Taken) => return ChatSent::Taken,
                 Ok(ChatSendReply::Refused { message }) => return ChatSent::Refused { message },
                 Err(e) => {
                     // the server does not know this message and has not its files (any more)
-                    to_bring = e.code == ControlErrorCode::Conflict;
-                    out = !to_bring && (out || no_answer(&e));
-                    if to_bring {
+                    gone = e.code == ControlErrorCode::Conflict;
+                    to_bring = gone;
+                    out = !gone && (out || e.may_be_done());
+                    if gone {
                         sending.is_not_out();
                     }
                     e
@@ -360,7 +423,7 @@ fn deliver(
             }
         };
         tries += 1;
-        if tries >= TRIES || !(to_bring || no_answer(&error)) {
+        if tries >= TRIES || !(gone || error.may_be_done()) {
             return ended(out, error);
         }
         std::thread::sleep(BEFORE_RETRY);
@@ -395,32 +458,23 @@ pub async fn server_chat_send<R: Runtime>(
     app: tauri::AppHandle<R>,
 ) -> Result<ChatSent, AppError> {
     let window = webview.label().to_string();
+    let again = message.again;
+    // before it waits for a thread: a cancel finds it
+    let Some(mut sending) = sends_of(&app)?.begin(&message.message_id, again) else {
+        return Err(AppError::Refused("The message is being sent.".into()));
+    };
     blocking(move || {
-        let Some(mut sending) = sends_of(&app)?.begin(&message.message_id) else {
-            return Err(AppError::Refused("The message is being sent.".into()));
-        };
-        let again = message.again;
-        let files = if message.files.is_empty() {
+        let files: Vec<_> = if message.files.is_empty() {
             Vec::new()
         } else {
             let root = vault_of(&app, &window)?;
             let files = message.files.iter().map(|path| Outgoing::of(&root, path));
-            match files.collect::<Result<Vec<_>, _>>() {
-                Ok(files) => files,
-                Err(why) => {
-                    let message = why.to_string();
-                    return Ok(match again {
-                        true => ChatSent::Unknown { message },
-                        false => ChatSent::Refused { message },
-                    });
-                }
-            }
+            files.collect()
         };
         let client = ensure_connection(&app, &host_id)?;
         if !files.is_empty() && !sending.take_place(&host_id) {
             return Ok(ChatSent::Cancelled);
         }
-        let total = files.iter().map(|f| f.size).sum();
         let args = ChatSendArgs {
             chat_id: message.chat_id,
             message_id: message.message_id,
@@ -429,7 +483,7 @@ pub async fn server_chat_send<R: Runtime>(
             context: message.context,
             files: files.iter().map(|f| f.id.clone()).collect(),
         };
-        let progress = |sent| {
+        let progress = |sent, total| {
             let progress = ChatSendProgress {
                 message_id: args.message_id.clone(),
                 sent,
@@ -458,43 +512,103 @@ pub async fn server_chat_send_cancel<R: Runtime>(
     blocking(move || Ok(sends_of(&app)?.cancel(&message_id))).await
 }
 
-/// A picture that the chat's note names and this vault has not, as a `data:` URL. It is never written
-/// here.
+/// A picture that the chat's note names, as the server has it: a `data:` URL, never written here.
+/// `None`: this vault has the same one at that path. Another picture can be there under the same name.
 #[tauri::command]
 pub async fn server_chat_picture<R: Runtime>(
     host_id: String,
     chat_id: String,
     path: String,
+    webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
-) -> Result<String, AppError> {
+) -> Result<Option<String>, AppError> {
+    let window = webview.label().to_string();
     blocking(move || {
         let Some((FileKind::Image, media)) = files::native_type(&path) else {
             return Err(AppError::Refused("not a picture".into()));
         };
         let client = ensure_connection(&app, &host_id)?;
-        let bytes = fetch(files::limits().file_max_bytes(FileKind::Image), |offset| {
-            let args = ChatFileGetArgs {
-                chat_id: chat_id.clone(),
-                path: path.clone(),
-                offset,
-            };
-            client.call_typed("chat.file.get", Some(&args), Some(PUT_WAIT))
-        })
+        let root = vault_of(&app, &window)?;
+        let until = Instant::now() + PICTURE_WAIT;
+        let max = files::limits().file_max_bytes(FileKind::Image);
+        let bytes = fetch(
+            max,
+            until,
+            |first| is_here(&root, &path, first),
+            |offset| {
+                let args = ChatFileGetArgs {
+                    chat_id: chat_id.clone(),
+                    path: path.clone(),
+                    offset,
+                };
+                client.call_typed("chat.file.get", Some(&args), Some(PUT_WAIT))
+            },
+        )
         .map_err(control_err)?;
-        let data = base64::engine::general_purpose::STANDARD.encode(bytes);
-        Ok(format!("data:{media};base64,{data}"))
+        let encode = |bytes| base64::engine::general_purpose::STANDARD.encode(bytes);
+        Ok(bytes.map(|bytes| format!("data:{media};base64,{}", encode(bytes))))
     })
     .await
 }
 
-/// The whole file, piece by piece, at most `max` bytes of it whatever the server says.
+/// Each of these files of the vault as it is now, to tell whether one changed; `None`: it is not there.
+#[tauri::command]
+pub async fn server_chat_file_stamps<R: Runtime>(
+    paths: Vec<String>,
+    webview: tauri::Webview<R>,
+    app: tauri::AppHandle<R>,
+) -> Result<Vec<Option<String>>, AppError> {
+    let window = webview.label().to_string();
+    blocking(move || {
+        let root = vault_of(&app, &window)?;
+        let stamp = |path: &String| {
+            let meta = open_in(&root, path)?.0.metadata().ok()?;
+            let changed = meta.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
+            Some(format!("{}-{}", meta.len(), changed.as_nanos()))
+        };
+        Ok(paths
+            .iter()
+            .take(files::limits().max_files)
+            .map(stamp)
+            .collect())
+    })
+    .await
+}
+
+/// The vault has this very file at `path`, as far as the server's first piece of it and its size say.
+fn is_here(root: &Path, path: &str, first: &ChatFileGetReply) -> bool {
+    let Some((file, _)) = open_in(root, path) else {
+        return false;
+    };
+    let mut bytes = Vec::new();
+    file.metadata().is_ok_and(|m| m.len() == first.size)
+        && file
+            .take(first.bytes.len() as u64)
+            .read_to_end(&mut bytes)
+            .is_ok()
+        && bytes == first.bytes
+}
+
+/// The whole file, piece by piece, at most `max` bytes of it whatever the server says, and not after
+/// `until`. `None`: `known`, which is asked with the first piece, has it.
 fn fetch(
     max: u64,
+    until: Instant,
+    known: impl Fn(&ChatFileGetReply) -> bool,
     get: impl Fn(u64) -> Result<ChatFileGetReply, ControlError>,
-) -> Result<Vec<u8>, ControlError> {
+) -> Result<Option<Vec<u8>>, ControlError> {
     let mut bytes = Vec::new();
     loop {
+        if Instant::now() >= until {
+            return Err(ControlError::new(
+                ControlErrorCode::Timeout,
+                "the picture takes too long",
+            ));
+        }
         let piece = get(bytes.len() as u64)?;
+        if bytes.is_empty() && known(&piece) {
+            return Ok(None);
+        }
         if piece.size > max || bytes.len() as u64 + piece.bytes.len() as u64 > piece.size {
             return Err(ControlError::new(
                 ControlErrorCode::TooLarge,
@@ -504,7 +618,7 @@ fn fetch(
         let over = piece.bytes.is_empty();
         bytes.extend_from_slice(&piece.bytes);
         if bytes.len() as u64 == piece.size {
-            return Ok(bytes);
+            return Ok(Some(bytes));
         }
         if over {
             return Err(ControlError::unavailable("the picture is not whole"));
@@ -525,6 +639,7 @@ mod tests {
         sends: RefCell<VecDeque<Result<ChatSendReply, ControlError>>>,
         pieces: RefCell<Vec<ChatFilePutArgs>>,
         sent: RefCell<Vec<ChatSendArgs>>,
+        let_go: Cell<usize>,
         on_send: Option<Box<dyn Fn()>>,
     }
 
@@ -551,6 +666,11 @@ mod tests {
             let next = self.sends.borrow_mut().pop_front();
             next.unwrap_or(Ok(ChatSendReply::Taken))
         }
+
+        fn let_go(&self, args: &ChatFileDropArgs) {
+            assert_eq!(args.message_id, "message");
+            self.let_go.set(self.let_go.get() + 1);
+        }
     }
 
     fn lost() -> ControlError {
@@ -576,14 +696,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         std::fs::write(root.join("a.png"), bytes).unwrap();
-        let file = Outgoing::of(&root, "a.png").unwrap();
+        let file = Outgoing::of(&root, "a.png");
         (dir, vec![file])
     }
 
     fn run(script: &Script, files: &[Outgoing]) -> ChatSent {
         let sends = Arc::new(Sends::default());
-        let sending = sends.begin("message").unwrap();
-        deliver(script, &sending, &message(files), files, false, &|_| {})
+        let sending = sends.begin("message", false).unwrap();
+        deliver(script, &sending, &message(files), files, false, &|_, _| {})
     }
 
     #[test]
@@ -593,10 +713,18 @@ mod tests {
         let script = Script::default();
         let seen = RefCell::new(Vec::new());
         let sends = Arc::new(Sends::default());
-        let sending = sends.begin("message").unwrap();
-        let sent = deliver(&script, &sending, &message(&files), &files, false, &|n| {
-            seen.borrow_mut().push(n);
-        });
+        let sending = sends.begin("message", false).unwrap();
+        let sent = deliver(
+            &script,
+            &sending,
+            &message(&files),
+            &files,
+            false,
+            &|n, of| {
+                assert_eq!(of, bytes.len() as u64);
+                seen.borrow_mut().push(n);
+            },
+        );
         assert_eq!(sent, ChatSent::Taken);
         let pieces = script.pieces.borrow();
         assert_eq!(pieces.len(), 3);
@@ -647,8 +775,8 @@ mod tests {
         let (_dir, files) = vault(b"png");
         let sends = Arc::new(Sends::default());
         let again = |script: &Script| {
-            let sending = sends.begin("message").unwrap();
-            deliver(script, &sending, &message(&files), &files, true, &|_| {})
+            let sending = sends.begin("message", false).unwrap();
+            deliver(script, &sending, &message(&files), &files, true, &|_, _| {})
         };
         let script = Script::default();
         assert_eq!(again(&script), ChatSent::Taken);
@@ -666,7 +794,7 @@ mod tests {
         };
         assert_eq!(again(&script), refused);
 
-        let sending = sends.begin("message").unwrap();
+        let sending = sends.begin("message", false).unwrap();
         assert!(sending.goes_out() && !sends.cancel("message"));
         sending.is_not_out();
         assert!(sends.cancel("message"));
@@ -688,6 +816,11 @@ mod tests {
         let why = run(&script, &files);
         assert_eq!(why, refused("the connection was lost"));
         assert!(script.sent.borrow().is_empty());
+        assert_eq!(
+            script.let_go.get(),
+            0,
+            "there is no connection to say it on"
+        );
 
         let script = Script::default();
         *script.sends.borrow_mut() = [Err(lost()), Err(lost()), Err(lost())].into();
@@ -712,7 +845,7 @@ mod tests {
 
         for (error, says) in [
             (answered(ControlErrorCode::Unavailable), "no"),
-            (ControlError::unknown_command(), TOO_OLD),
+            (ControlError::unknown_command().answered(), TOO_OLD),
         ] {
             let script = Script::default();
             *script.sends.borrow_mut() = [Err(error)].into();
@@ -726,29 +859,145 @@ mod tests {
         .into();
         assert_eq!(run(&script, &files), refused("too large"));
         assert!(script.sent.borrow().is_empty());
+        assert_eq!(script.let_go.get(), 1);
+    }
+
+    /// The host may have done it: an answer that could not be read, and one that says that something
+    /// went wrong in it.
+    #[test]
+    fn an_answer_that_says_nothing_of_the_message_is_not_a_no() {
+        let unread = || ControlError::internal("the host's answer could not be read");
+        for error in [unread(), unread().answered()] {
+            let script = Script::default();
+            *script.sends.borrow_mut() = [(); TRIES as usize].map(|()| Err(error.clone())).into();
+            let why = run(&script, &[]);
+            assert!(matches!(why, ChatSent::Unknown { .. }), "{why:?}");
+            assert_eq!(script.sent.borrow().len(), TRIES as usize);
+        }
+    }
+
+    /// A no to a piece ends it at once; a server that has lost the file's start gets it again.
+    #[test]
+    fn a_piece_is_brought_again_only_when_that_can_help() {
+        let (_dir, files) = vault(b"png");
+        let script = Script::default();
+        *script.puts.borrow_mut() = [Err(answered(ControlErrorCode::BadRequest))].into();
+        assert!(matches!(run(&script, &files), ChatSent::Refused { .. }));
+        assert_eq!(script.pieces.borrow().len(), 1);
+
+        let script = Script::default();
+        *script.puts.borrow_mut() = [Err(answered(ControlErrorCode::Conflict))].into();
+        assert_eq!(run(&script, &files), ChatSent::Taken);
+        assert_eq!(script.pieces.borrow().len(), 2);
+    }
+
+    /// What may have gone is asked about also when its file is not here any more.
+    #[test]
+    fn a_file_that_is_gone_does_not_keep_the_server_from_being_asked() {
+        let (dir, files) = vault(b"png");
+        std::fs::remove_file(dir.path().join("a.png")).unwrap();
+        let sends = Arc::new(Sends::default());
+        let again = |script: &Script| {
+            let sending = sends.begin("message", true).unwrap();
+            deliver(script, &sending, &message(&files), &files, true, &|_, _| {})
+        };
+        assert_eq!(again(&Script::default()), ChatSent::Taken);
+        let script = Script::default();
+        *script.sends.borrow_mut() = [Err(answered(ControlErrorCode::Conflict))].into();
+        let why = again(&script);
+        assert!(matches!(&why, ChatSent::Refused { message } if message.contains("a.png")));
+    }
+
+    #[test]
+    fn a_cancel_that_overtakes_its_send_still_counts() {
+        let (_dir, files) = vault(b"png");
+        let sends = Arc::new(Sends::default());
+        assert!(!sends.cancel("message"));
+        let sending = sends.begin("message", false).unwrap();
+        let script = Script::default();
+        let sent = deliver(
+            &script,
+            &sending,
+            &message(&files),
+            &files,
+            false,
+            &|_, _| {},
+        );
+        assert_eq!(sent, ChatSent::Cancelled);
+        assert!(script.pieces.borrow().is_empty() && script.sent.borrow().is_empty());
+        drop(sending);
+        // it counts once, and not for a later try of a message that was out
+        assert!(!sends.begin("message", false).unwrap().is_cancelled());
+        assert!(!sends.cancel("message"));
+        assert!(!sends.begin("message", true).unwrap().is_cancelled());
+        for n in 0..EARLY_CANCELS + 1 {
+            sends.cancel(&n.to_string());
+        }
+        assert_eq!(sends.going.lock().early.len(), EARLY_CANCELS);
+    }
+
+    /// A cancel in the middle of the files frees them on the server; one of a message that brought
+    /// nothing asks nothing.
+    #[test]
+    fn a_cancel_lets_the_servers_memory_go() {
+        let (_dir, files) = vault(&vec![1; PIECE * 2]);
+        let sends = Arc::new(Sends::default());
+        let sending = sends.begin("message", false).unwrap();
+        let script = Script::default();
+        let sent = deliver(
+            &script,
+            &sending,
+            &message(&files),
+            &files,
+            false,
+            &|_, _| {
+                assert!(sends.cancel("message"));
+            },
+        );
+        assert_eq!(sent, ChatSent::Cancelled);
+        assert_eq!((script.pieces.borrow().len(), script.let_go.get()), (1, 1));
+        drop(sending);
+        let sending = sends.begin("message", false).unwrap();
+        assert!(sends.cancel("message"));
+        let script = Script::default();
+        deliver(
+            &script,
+            &sending,
+            &message(&files),
+            &files,
+            false,
+            &|_, _| {},
+        );
+        assert_eq!(script.let_go.get(), 0);
     }
 
     #[test]
     fn a_cancel_before_the_send_keeps_it_from_going_and_one_after_says_so() {
         let (_dir, files) = vault(b"png");
         let sends = Arc::new(Sends::default());
-        assert!(!sends.cancel("message"), "not on its way");
-        let sending = sends.begin("message").unwrap();
-        assert!(sends.begin("message").is_none(), "one at a time");
+        let sending = sends.begin("message", false).unwrap();
+        assert!(sends.begin("message", false).is_none(), "one at a time");
         assert!(sends.cancel("message") && sends.cancel("message"));
         let script = Script::default();
-        let sent = deliver(&script, &sending, &message(&files), &files, false, &|_| {});
+        let sent = deliver(
+            &script,
+            &sending,
+            &message(&files),
+            &files,
+            false,
+            &|_, _| {},
+        );
         assert_eq!(sent, ChatSent::Cancelled);
         assert!(script.pieces.borrow().is_empty() && script.sent.borrow().is_empty());
         drop(sending);
 
-        let sending = sends.begin("message").unwrap();
+        let sending = sends.begin("message", false).unwrap();
         let too_late = Arc::clone(&sends);
         let script = Script {
             on_send: Some(Box::new(move || assert!(!too_late.cancel("message")))),
             ..Script::default()
         };
-        let sent = deliver(&script, &sending, &message(&[]), &[], false, &|_| {});
+        let sent = deliver(&script, &sending, &message(&[]), &[], false, &|_, _| {});
         assert_eq!(sent, ChatSent::Taken);
     }
 
@@ -756,12 +1005,12 @@ mod tests {
     #[test]
     fn one_message_at_a_time_brings_files_to_a_host() {
         let sends = Arc::new(Sends::default());
-        let mut first = sends.begin("first").unwrap();
+        let mut first = sends.begin("first", false).unwrap();
         assert!(first.take_place("host"));
-        let mut elsewhere = sends.begin("elsewhere").unwrap();
+        let mut elsewhere = sends.begin("elsewhere", false).unwrap();
         assert!(elsewhere.take_place("another host"));
         let waits = |id: &str| {
-            let mut next = sends.begin(id).unwrap();
+            let mut next = sends.begin(id, false).unwrap();
             std::thread::spawn(move || (next.take_place("host"), next))
         };
         let second = waits("second");
@@ -786,10 +1035,33 @@ mod tests {
                 })
             }
         };
-        assert_eq!(fetch(10, serve(10)).unwrap(), file);
-        assert!(fetch(9, serve(10)).is_err());
-        assert!(fetch(99, serve(5)).is_err(), "more came than it said");
-        assert!(fetch(99, serve(20)).is_err(), "it ends before");
+        let soon = Instant::now() + Duration::from_secs(60);
+        let all = |max, size| fetch(max, soon, |_| false, serve(size));
+        assert_eq!(all(10, 10).unwrap().unwrap(), file);
+        assert!(all(9, 10).is_err());
+        assert!(all(99, 5).is_err(), "more came than it said");
+        assert!(all(99, 20).is_err(), "it ends before");
+        let late = fetch(10, Instant::now(), |_| false, serve(10)).unwrap_err();
+        assert_eq!(late.code, ControlErrorCode::Timeout);
+        assert!(fetch(10, soon, |_| true, serve(10)).unwrap().is_none());
+    }
+
+    /// The same path can hold another picture here.
+    #[test]
+    fn a_picture_is_this_vaults_only_when_its_size_and_its_start_are_the_servers() {
+        let (dir, _) = vault(b"0123456789");
+        let root = dir.path().canonicalize().unwrap();
+        let says = |size: u64, bytes: &[u8]| {
+            let bytes = bytes.to_vec();
+            is_here(&root, "a.png", &ChatFileGetReply { size, bytes })
+        };
+        assert!(says(10, b"0123"));
+        assert!(!says(10, b"0124") && !says(11, b"0123"));
+        let gone = ChatFileGetReply {
+            size: 10,
+            bytes: b"0123".to_vec(),
+        };
+        assert!(!is_here(&root, "b.png", &gone));
     }
 }
 
@@ -834,6 +1106,9 @@ mod host_tests {
                 _ => Ok(answer),
             }
         }
+        fn let_go(&self, args: &ChatFileDropArgs) {
+            self.0.let_go(args);
+        }
     }
 
     #[test]
@@ -863,7 +1138,7 @@ mod host_tests {
         let image = [picture(), vec![7; PIECE * 2]].concat();
         std::fs::write(root.join("a.png"), &image).unwrap();
         std::fs::write(root.join("b.pdf"), pdf()).unwrap();
-        let files = ["a.png", "b.pdf"].map(|path| Outgoing::of(&root, path).unwrap());
+        let files = ["a.png", "b.pdf"].map(|path| Outgoing::of(&root, path));
         let message = ChatSendArgs {
             chat_id: chat.chat_id.clone(),
             message_id: uuid::Uuid::new_v4().to_string(),
@@ -873,9 +1148,9 @@ mod host_tests {
             files: files.iter().map(|f| f.id.clone()).collect(),
         };
         let sends = Arc::new(Sends::default());
-        let sending = sends.begin(&message.message_id).unwrap();
+        let sending = sends.begin(&message.message_id, false).unwrap();
         let server = Loses(&client, Default::default());
-        let sent = deliver(&server, &sending, &message, &files, false, &|_| {});
+        let sent = deliver(&server, &sending, &message, &files, false, &|_, _| {});
         assert_eq!(sent, ChatSent::Taken);
         assert_eq!(server.1.get(), 2);
         h.written(&chat, "FAKE-CLAUDE-REPLY: look at both");

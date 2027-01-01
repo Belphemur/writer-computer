@@ -10,7 +10,7 @@
 //! `gateway.config.set`, `gateway.login`, `gateway.pairing.code`, `gateway.status`,
 //! `gateway.verification.accept` / `.reject`) and the version history's (`git.status`, `git.setup`,
 //! `git.sync`, `git.remote.remove`), the chat rows (`follow.*`, `chat.*`, `ownership.*`; a message
-//! with its files is `chat.file.put`, `chat.send` and `chat.file.get`). Anything else is refused as
+//! with its files is `chat.file.put`, `chat.file.drop`, `chat.send` and `chat.file.get`). Anything else is refused as
 //! `unknown_command`. The reply
 //! shapes shared with the desktop `server` feature are `HostInfo`, `GatewayStatus`, `HostAgent`,
 //! `CredentialsStatusReply` and `AgentsInstallReply` (no second copy).
@@ -25,12 +25,12 @@ use super::protocol::{
     OwnershipTakeCancelReply, OwnershipTakeReply,
 };
 use super::protocol::{
-    ChatFileGetArgs, ChatFileGetReply, ChatFilePutArgs, ChatFilePutReply, ChatSendArgs,
-    ChatSendReply, ChatTakes,
+    ChatFileDropArgs, ChatFileGetArgs, ChatFileGetReply, ChatFilePutArgs, ChatFilePutReply,
+    ChatSendArgs, ChatSendReply, ChatTakes,
 };
-use super::uploads::{self, Uploads};
+use super::uploads::{self, Budget, Uploads};
 use crate::agent::files::FileKind;
-use crate::agent::host_chats::{HostChat, HostChats, HostMessage, SendRefused};
+use crate::agent::host_chats::{HostChat, HostChats, HostMessage, Look};
 use crate::agent::session::SessionOrigin;
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
 use crate::ipc::protocol::{ErrorCode, IpcError};
@@ -65,6 +65,11 @@ pub struct ControlHost {
     on_accepted: Arc<std::sync::OnceLock<OnAccepted>>,
     /// The files a desktop brings for a message: one store for each connection.
     uploads: Arc<Uploads>,
+    /// What the stores of all connections hold together.
+    budget: Arc<Budget>,
+    /// Every store made, so a test sees what its connection left in it.
+    #[cfg(test)]
+    pub(crate) stores: Arc<parking_lot::Mutex<Vec<Arc<Uploads>>>>,
 }
 
 type OnAccepted = Box<dyn Fn() + Send + Sync>;
@@ -89,13 +94,19 @@ impl ControlHost {
             ask_hub: Arc::new(std::sync::OnceLock::new()),
             on_accepted: Arc::default(),
             uploads: Arc::default(),
+            budget: Arc::default(),
+            #[cfg(test)]
+            stores: Arc::default(),
         }
     }
 
     /// This host as one connection has it: everything is shared but what the connection brings.
     pub fn for_session(&self, file_idle: Duration) -> Self {
+        let uploads = Arc::new(Uploads::new(file_idle, Arc::clone(&self.budget)));
+        #[cfg(test)]
+        self.stores.lock().push(Arc::clone(&uploads));
         Self {
-            uploads: Arc::new(Uploads::new(file_idle)),
+            uploads,
             ..self.clone()
         }
     }
@@ -316,7 +327,7 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 37] = [
+static TABLE: [&'static dyn Endpoint; 38] = [
     &HOST_INFO,
     &HOST_ACCEPT,
     &VAULT_INFO,
@@ -349,6 +360,7 @@ static TABLE: [&'static dyn Endpoint; 37] = [
     &CHAT_CARD_VIEW,
     &CHAT_CARD_ANSWER,
     &CHAT_FILE_PUT,
+    &CHAT_FILE_DROP,
     &CHAT_SEND,
     &CHAT_FILE_GET,
     &OWNERSHIP_TAKE,
@@ -1814,7 +1826,7 @@ impl Rpc for FollowSubscribeCmd {
                 let meta = chat_meta(&markdown)?;
                 let takes = host_chats_of(host.as_ref())
                     .map(|chats| chat_takes(&chats, &host_chat(&root, &meta)))
-                    .unwrap_or_default();
+                    .unwrap_or_else(|| ChatTakes::nothing(AGENTS_OFF));
                 let sessions = host.control_chat_sessions();
                 let crate::agent::session::FollowTail {
                     state,
@@ -2182,6 +2194,8 @@ static CHAT_CARD_ANSWER: Adapted<ChatCardAnswerCmd> = Adapted::new(
     },
 );
 
+const AGENTS_OFF: &str = "The agents of this server are off.";
+
 /// The chats this host runs itself; `None` while its agents are off.
 fn host_chats_of(host: &dyn IpcHost) -> Option<Arc<HostChats>> {
     let features = host.feature_host()?.features()?;
@@ -2197,32 +2211,31 @@ fn chat_takes(chats: &HostChats, chat: &HostChat) -> ChatTakes {
     ChatTakes {
         no_images: refused(FileKind::Image).map(String::from),
         no_pdfs: refused(FileKind::Document).map(String::from),
+        no_messages: None,
     }
 }
 
-/// The chat a paired desktop writes to, and its note: this host owns it, runs agents, and it is not put
-/// away.
-fn writable_chat(
-    host: &dyn IpcHost,
-    data_dir: &Path,
-    root: &Path,
-    chat_id: &str,
-) -> Result<(Arc<HostChats>, HostChat, String), IpcError> {
+fn running_chats(host: &dyn IpcHost) -> Result<Arc<HostChats>, IpcError> {
+    host_chats_of(host).ok_or_else(|| IpcError::new(ErrorCode::Unavailable, AGENTS_OFF))
+}
+
+/// The chat a paired desktop writes to: this host owns it, and it is not put away.
+fn writable_chat(data_dir: &Path, root: &Path, chat_id: &str) -> Result<HostChat, IpcError> {
     let host_device = host_device_id(data_dir)?;
     let (_, markdown) = load_host_owned_chat(root, chat_id, &host_device)?;
     let meta = chat_meta(&markdown)?;
     if meta.archived_at.is_some() {
         return Err(IpcError::new(ErrorCode::BadRequest, "the chat is archived"));
     }
-    let chats = host_chats_of(host).ok_or_else(|| {
-        IpcError::new(ErrorCode::Unavailable, "the agents of this server are off")
-    })?;
-    Ok((chats, host_chat(root, &meta), markdown))
+    Ok(host_chat(root, &meta))
 }
 
-/// The note has the message, and the agent took it: also one from before this host started.
-fn note_has_sent(markdown: &str, message_id: &str) -> Result<bool, IpcError> {
-    let (_, body) = crate::agent::chat_store::parse_note(markdown).map_err(map_chat_error)?;
+/// The chat's note has the message, and the agent took it: also one from before this host started,
+/// and whatever became of the chat since.
+fn note_has_sent(root: &Path, chat_id: &str, message_id: &str) -> Result<bool, IpcError> {
+    let (_, markdown) =
+        crate::agent::chat_store::load(root, chat_id).map_err(map_existing_chat(root, chat_id))?;
+    let (_, body) = crate::agent::chat_store::parse_note(&markdown).map_err(map_chat_error)?;
     Ok(body
         .turns
         .iter()
@@ -2258,11 +2271,14 @@ impl Rpc for ChatFilePutCmd {
             blocking(move || {
                 // asked at the start of each file: a chat handed over meanwhile refuses the message
                 let chat = match args.offset {
-                    0 => Some(writable_chat(host.as_ref(), &data_dir, &root, &args.chat_id)?),
+                    0 => Some((
+                        running_chats(host.as_ref())?,
+                        writable_chat(&data_dir, &root, &args.chat_id)?,
+                    )),
                     _ => None,
                 };
                 let takes = |kind| match &chat {
-                    Some((chats, chat, _)) => chats.takes_files(chat, &[kind]),
+                    Some((chats, chat)) => chats.takes_files(chat, &[kind]),
                     None => Ok(()),
                 };
                 let file_id = args.upload_id.clone();
@@ -2284,6 +2300,13 @@ impl Rpc for ChatFilePutCmd {
                             message: why.to_string(),
                         })
                     }
+                    Err(uploads::PutRefused::Busy(why)) => {
+                        log::info!(target: "control", "control: no room for a file of a desktop now");
+                        Ok(ChatFilePutReply::Refused {
+                            message: why.into(),
+                        })
+                    }
+                    Err(uploads::PutRefused::Gone) => Err(files_gone()),
                     Err(uploads::PutRefused::Call(why)) => {
                         Err(IpcError::new(ErrorCode::BadRequest, why))
                     }
@@ -2298,6 +2321,46 @@ static CHAT_FILE_PUT: Adapted<ChatFilePutCmd> = Adapted::new(
     ChatFilePutCmd,
     CommandDescriptor {
         vault: VaultRule::MustBeOpen,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+/// What a desktop brought is not here (any more): it brings it again.
+fn files_gone() -> IpcError {
+    IpcError::new(
+        ErrorCode::Conflict,
+        "the files of the message are not here any more",
+    )
+}
+
+pub struct ChatFileDropCmd;
+
+impl Rpc for ChatFileDropCmd {
+    type Args = ChatFileDropArgs;
+    type Reply = EmptyReply;
+
+    fn name(&self) -> &'static str {
+        "chat.file.drop"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: ChatFileDropArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            session_uploads(&ctx)?.forget(&args.chat_id, &args.message_id);
+            Ok(EmptyReply {})
+        })
+    }
+}
+
+static CHAT_FILE_DROP: Adapted<ChatFileDropCmd> = Adapted::new(
+    ChatFileDropCmd,
+    CommandDescriptor {
+        vault: VaultRule::Optional,
         timeout: DEFAULT_CALL_TIMEOUT,
         feature: None,
         tools: &[],
@@ -2329,39 +2392,41 @@ impl Rpc for ChatSendCmd {
             let store = session_uploads(&ctx)?;
             let host = ctx.host.clone();
             blocking(move || {
-                let answered = |sent: Result<(), SendRefused>| match sent {
+                let chats = running_chats(host.as_ref())?;
+                let (chat_id, message_id) = (args.chat_id.clone(), args.message_id.clone());
+                // looked at only by the first call of this message, and after it is known to be on
+                // its way: a repeat gets that one's answer, whatever the chat is by then
+                let look = || {
+                    if note_has_sent(&root, &args.chat_id, &args.message_id)? {
+                        return Ok(Look::Delivered);
+                    }
+                    let chat = writable_chat(&data_dir, &root, &args.chat_id)?;
+                    let files = store
+                        .take(&args.chat_id, &args.message_id, &args.files)
+                        .ok_or_else(files_gone)?;
+                    let message = HostMessage {
+                        id: args.message_id,
+                        text: args.text,
+                        prompt: args.prompt,
+                        context: args.context,
+                        files,
+                    };
+                    Ok::<_, IpcError>(Look::Send(Box::new((chat, message))))
+                };
+                // who listens to the chat already (its room) goes on
+                let sent = chats.send_once(
+                    &chat_id,
+                    &message_id,
+                    SessionOrigin::HostControl,
+                    None,
+                    look,
+                )?;
+                Ok(match sent {
                     Ok(()) => ChatSendReply::Taken,
                     Err(why) => ChatSendReply::Refused {
                         message: why.to_string(),
                     },
-                };
-                // one whose answer was lost: whatever the chat is now, and without its files again
-                let first = host_chats_of(host.as_ref())
-                    .and_then(|chats| chats.answer_to(&args.chat_id, &args.message_id));
-                if let Some(first) = first {
-                    return Ok(answered(first));
-                }
-                let (chats, chat, markdown) =
-                    writable_chat(host.as_ref(), &data_dir, &root, &args.chat_id)?;
-                if note_has_sent(&markdown, &args.message_id)? {
-                    return Ok(ChatSendReply::Taken);
-                }
-                let Some(files) = store.take(&args.chat_id, &args.message_id, &args.files) else {
-                    return Err(IpcError::new(
-                        ErrorCode::Conflict,
-                        "the files of the message are not here any more",
-                    ));
-                };
-                let message = HostMessage {
-                    id: args.message_id,
-                    text: args.text,
-                    prompt: args.prompt,
-                    context: args.context,
-                    files,
-                };
-                // who listens to the chat already (its room) goes on
-                let sent = chats.send(&chat, SessionOrigin::HostControl, None, message);
-                Ok(answered(sent))
+                })
             })
             .await
         })

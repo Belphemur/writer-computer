@@ -103,8 +103,8 @@ pub async fn server_chat_card_answer<R: Runtime>(
             client.call_typed::<ChatCardAnswerReply, _>("chat.card.answer", Some(&args), None);
         Ok(match given {
             Ok(_) => CardAnswered::Taken,
-            Err(e) if e.answered => refused(worded(e).message),
-            Err(e) => CardAnswered::Unknown { message: e.message },
+            Err(e) if e.may_be_done() => CardAnswered::Unknown { message: e.message },
+            Err(e) => refused(worded(e).message),
         })
     })
     .await

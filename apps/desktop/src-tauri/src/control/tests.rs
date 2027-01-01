@@ -340,9 +340,19 @@ fn the_send_vectors_are_read_as_messages() {
         match serde_json::from_value(case["frame"].clone()).unwrap() {
             ControlFrame::Call(call) => call.args,
             ControlFrame::Reply(reply) => reply.outcome.unwrap(),
+            ControlFrame::Subscribed(subscribed) => subscribed.snapshot,
             _ => panic!("{name}: neither a call nor a reply"),
         }
     };
+    let takes = |name: &str| {
+        let snapshot: protocol::FollowSnapshot = from_wire(wire(name)).unwrap();
+        snapshot.takes.unwrap()
+    };
+    let reads = takes("follow snapshot: what the chat takes");
+    assert_eq!(reads.no_images.as_deref(), Some("words cannot read images"));
+    assert_eq!((reads.no_pdfs, reads.no_messages), (None, None));
+    let now = takes("follow snapshot: nothing can be sent now");
+    assert_eq!(now, protocol::ChatTakes::not_known_now());
     let put: ChatFilePutArgs = from_wire(wire("file put call: a piece")).unwrap();
     assert_eq!((put.size, put.offset), (8, 4));
     assert_eq!(put.bytes, b"\r\n\x1a\n");
@@ -362,12 +372,15 @@ fn the_send_vectors_are_read_as_messages() {
     assert_eq!(sent.files, ["up-1"]);
     assert_eq!(sent.context.len(), 1);
     assert!(sent.prompt.is_some());
+    let sent_id = sent.message_id;
     let sent = |name: &str| -> ChatSendReply { from_wire(wire(name)).unwrap() };
     assert_eq!(sent("chat send reply: taken"), ChatSendReply::Taken);
     assert!(matches!(
         sent("chat send reply: refused"),
         ChatSendReply::Refused { .. }
     ));
+    let back: protocol::ChatFileDropArgs = from_wire(wire("file drop call")).unwrap();
+    assert_eq!(back.message_id, sent_id);
     let get: ChatFileGetArgs = from_wire(wire("file get call")).unwrap();
     assert_eq!((&*get.path, get.offset), ("assets/a.png", 0));
     let got: ChatFileGetReply = from_wire(wire("file get reply")).unwrap();
@@ -3883,6 +3896,7 @@ fn ownership_and_follow_descriptors_cover_their_handlers() {
         "chat.card.answer",
         "chat.file.put",
         "chat.send",
+        "chat.file.drop",
         "chat.file.get",
         "ownership.take",
         "ownership.take_cancel",

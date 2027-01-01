@@ -586,22 +586,21 @@ export async function composeForOwner(
 }
 
 /** The owner has the message: its text leaves the composer, or what waits for the tab to be opened
- *  again, and what was written since stays. */
-export function dropSentText(chatId: ChatId, sent: Draft) {
+ *  again. False: the user wrote something else there since, which stays as it is. */
+export function dropSentText(chatId: ChatId, sent: Draft): boolean {
   const { drafts, setDraft } = useAgentStore.getState();
+  const text = sent.text.trim();
+  const isSent = (d: { text: string }) => d.text.trim() === text;
   const draft = drafts[chatId];
-  const [aside] = draft ? [] : unsaved.take(chatId, (t) => t.draft.text.includes(sent.text));
-  const now = draft ?? aside?.draft;
-  if (!now) return;
+  if (!draft) {
+    const taken = unsaved.take(chatId, (t) => t.messageId === null && isSent(t.draft));
+    return taken.length > 0 || unsaved.of(chatId).length === 0;
+  }
+  if (draft.text.trim() && !isSent(draft)) return false;
   const keys = new Set(sent.mentions.map(contextRefKey));
-  const left = {
-    text: now.text.replace(sent.text, () => "").trim(),
-    mentions: now.mentions.filter((m) => !keys.has(contextRefKey(m))),
-    removedSelections: [],
-  };
-  if (draft) setDraft(chatId, { ...left, parked: [] });
-  else if (left.text || left.mentions.length > 0)
-    unsaved.add(chatId, null, { ...now, ...left }, aside!.at);
+  const mentions = draft.mentions.filter((m) => !keys.has(contextRefKey(m)));
+  setDraft(chatId, { text: "", mentions, parked: [], removedSelections: [] });
+  return true;
 }
 
 /** The selections a message carries besides the live ones: the inline quotes in its text and the

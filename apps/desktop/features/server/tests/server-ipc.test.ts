@@ -91,6 +91,10 @@ describeFeatureIpc({
       call: () => ipc.chatSendCancel("m1"),
       args: { messageId: "m1" },
     },
+    server_chat_file_stamps: {
+      call: () => ipc.chatFileStamps(["a.png"]),
+      args: { paths: ["a.png"] },
+    },
     server_chat_picture: {
       call: () => ipc.chatPicture("h1", "chat-1", "assets/a.png"),
       args: { hostId: "h1", chatId: "chat-1", path: "assets/a.png" },

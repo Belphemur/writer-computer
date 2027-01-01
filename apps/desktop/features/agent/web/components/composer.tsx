@@ -102,6 +102,8 @@ export function placeholder(chat: Chat, startsBranch: boolean): string {
   if (chat.remotePending === "moving-to-server") return "Moving to server…";
   if (chat.remoteInfo) {
     if (takesRemoteMessage(chat)) return "Message this chat, @ to add context";
+    const why = chat.remoteFollowing && chat.remoteTakes?.noMessages;
+    if (why) return why;
     if (chat.remoteInfo.state === "remote-online")
       return chat.remoteFollowing && !chat.remoteTakes
         ? "Update the server to reply from here."
@@ -265,8 +267,9 @@ export function Composer({
   const showsBranchCard = useShowsBranchCard(chatId);
   const waitingForSummary = useBranchLoad(chatId)?.status === "loading";
   const busy = isBusy(chat);
-  // one at a time: the text stays in the composer until the server has it
-  const sending = useIsSendingRemote(chatId);
+  // one at a time: the text stays in the composer, as it is, until the server has it (once the chat is
+  // this device's the composer is the user's again)
+  const sending = useIsSendingRemote(chatId) && chat.ownershipRefused === true;
   // a run of the chat that goes on after its turn is stopped by Stop too
   const stoppable = canStop(chat, useRemoteCards(selectRemoteWaits(chatId)));
   const text = draft.text;
@@ -564,6 +567,7 @@ export function Composer({
     text,
     pills,
     disabled,
+    locked: sending,
     placeholder: placeholder(chat, showsBranchCard),
     aria: {
       "aria-autocomplete": "list",
@@ -679,7 +683,7 @@ export function Composer({
           }}
         />
       )}
-      <RemoteSendLine chatId={chatId} />
+      {chat.ownershipRefused && <RemoteSendLine chatId={chatId} />}
       {cannotRead && (
         <p
           role="status"

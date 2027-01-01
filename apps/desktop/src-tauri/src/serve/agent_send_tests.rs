@@ -5,15 +5,18 @@
 use super::agent_files_tests::{assets, block, has_block, know_models, received, text_of, ASSETS};
 use super::agent_host_tests::{agent_host, AgentHost};
 use super::feature_tests::wait_for;
-use crate::agent::host_chats::HostChat;
+use crate::agent::host_chats::{ChatNews, ChatSink, HostChat, HostChats, HostMessage, Look};
+use crate::agent::session::SessionOrigin;
 use crate::agent::{chat_store, files};
 use crate::control::client::{Connected, ControlClient};
 use crate::control::commands::ControlHost;
 use crate::control::protocol::{
-    ChatFileGetArgs, ChatFileGetReply, ChatFilePutArgs, ChatFilePutReply, ChatSendArgs,
-    ChatSendReply, ControlError, ControlErrorCode, FollowSnapshot, FollowSubscribeArgs, Hello,
+    ChatFileDropArgs, ChatFileGetArgs, ChatFileGetReply, ChatFilePutArgs, ChatFilePutReply,
+    ChatSendArgs, ChatSendReply, ChatTakes, ControlError, ControlErrorCode, ControlFrame,
+    FollowSnapshot, FollowSubscribeArgs, Hello,
 };
 use crate::control::server::{ControlServer, ServerLimits};
+use crate::control::uploads::Uploads;
 use crate::control::{devices, identity};
 use crate::features::HostGuard;
 use crate::ipc::protocol::{from_wire, to_wire};
@@ -39,6 +42,8 @@ pub(crate) struct Listening {
     pub(crate) addr: SocketAddr,
     pub(crate) pin: String,
     pub(crate) token: String,
+    /// The store of files of each connection there was.
+    stores: Arc<parking_lot::Mutex<Vec<Arc<Uploads>>>>,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -49,6 +54,7 @@ impl Listening {
         let served = &h.served;
         let inner = Arc::new(served.host.clone());
         let host = ControlHost::over(inner, served.data.clone(), served.root.clone());
+        let stores = Arc::clone(&host.stores);
         let identity = identity::load_or_create(&served.data).unwrap();
         let token = devices::new_token();
         devices::add(&served.data, "desk-1", "Desk", &token, 1).unwrap();
@@ -72,9 +78,17 @@ impl Listening {
             addr: addr.recv().unwrap(),
             pin,
             token,
+            stores,
             stop: Some(stop),
             thread: Some(thread),
         }
+    }
+}
+
+impl Listening {
+    /// The files that wait for their message, on every connection there was.
+    fn held(&self) -> usize {
+        self.stores.lock().iter().map(|s| s.held_bytes()).sum()
     }
 }
 
@@ -149,6 +163,37 @@ impl Desk {
             stream: None,
         };
         self.call("follow.subscribe", &args).unwrap()
+    }
+
+    /// Follows the chat for good: [`Self::told`] is what comes after the first snapshot.
+    fn subscribe(&mut self, chat: &HostChat) -> FollowSnapshot {
+        let args = FollowSubscribeArgs {
+            chat_id: chat.chat_id.clone(),
+            after_seq: None,
+            stream: None,
+        };
+        let asked = self.client.subscribe("follow", to_wire(&args).unwrap());
+        from_wire(self.runtime.block_on(asked).unwrap().1).unwrap()
+    }
+
+    /// The next snapshot that the host sends by itself.
+    #[track_caller]
+    fn told(&mut self) -> FollowSnapshot {
+        let next = async {
+            loop {
+                match self.client.next_frame().await.unwrap() {
+                    Some(ControlFrame::Subscribed(s)) => {
+                        return Some(from_wire(s.snapshot).unwrap())
+                    }
+                    Some(_) => {}
+                    None => return None,
+                }
+            }
+        };
+        let told = self
+            .runtime
+            .block_on(async { tokio::time::timeout(PATIENCE, next).await });
+        told.ok().flatten().expect("a snapshot nobody asked for")
     }
 }
 
@@ -234,6 +279,18 @@ fn a_desktops_message_brings_its_files_once() {
         note.replace(&sent.message_id, &before.message_id)
     });
     let again: ChatSendReply = desk.call("chat.send", &before).unwrap();
+    assert_eq!(again, ChatSendReply::Taken);
+    // also when the chat was put away since
+    let later = uuid::Uuid::new_v4().to_string();
+    edit_note(&h, &chat, &|note| {
+        let note = note.replace(&before.message_id, &later);
+        note.replacen("---\n", "---\nwriter-chat-archived-at: 5\n", 1)
+    });
+    let late = ChatSendArgs {
+        message_id: later,
+        ..sent.clone()
+    };
+    let again: ChatSendReply = desk.call("chat.send", &late).unwrap();
     assert_eq!(again, ChatSendReply::Taken);
     let got = received(&h);
     assert_eq!(got.len(), 1);
@@ -332,7 +389,7 @@ fn what_the_chat_cannot_take_is_refused_with_its_sentence() {
     let why = desk
         .call::<ChatFilePutReply>("chat.file.put", &wrong)
         .unwrap_err();
-    assert_eq!(why.code, ControlErrorCode::BadRequest);
+    assert_eq!(why.code, ControlErrorCode::Conflict, "it starts over");
     // a message never goes with fewer files than it names
     let why = desk.call::<ChatSendReply>("chat.send", &sent).unwrap_err();
     assert_eq!(why.code, ControlErrorCode::Conflict);
@@ -478,7 +535,19 @@ fn files_nobody_sends_go_with_time_the_connection_and_the_device() {
     assert_eq!(desk.put(&sent, file, 1000).unwrap(), whole("a"));
     let mut other = Desk::connect(&host).unwrap();
     gone(&mut other, &sent);
+    assert_eq!(host.held(), image.len());
     drop(desk);
+    wait_for("what it brought is gone", || host.held() == 0);
+
+    // taken back: nothing waits for the time to pass
+    assert_eq!(other.put(&sent, file, 1000).unwrap(), whole("a"));
+    let back = ChatFileDropArgs {
+        chat_id: sent.chat_id.clone(),
+        message_id: sent.message_id.clone(),
+    };
+    let _: serde_json::Value = other.call("chat.file.drop", &back).unwrap();
+    assert_eq!(host.held(), 0);
+    gone(&mut other, &sent);
 
     assert_eq!(other.put(&sent, file, 1000).unwrap(), whole("a"));
     assert!(devices::revoke(&h.served.data, "desk-1").unwrap());
@@ -491,6 +560,19 @@ fn files_nobody_sends_go_with_time_the_connection_and_the_device() {
         "{why}"
     );
     assert!(Desk::connect(&host).is_err());
+    wait_for("what it brought is gone", || host.held() == 0);
+    // a call of it that is still at work there finds the store closed
+    let store = host.stores.lock().last().cloned().unwrap();
+    let late = crate::control::uploads::Piece {
+        chat_id: sent.chat_id.clone(),
+        message_id: sent.message_id.clone(),
+        upload_id: "a".into(),
+        name: "a.png".into(),
+        size: image.len() as u64,
+        offset: 0,
+        bytes: image.clone(),
+    };
+    assert!(store.put(late, |_| Ok(())).is_err());
     assert_eq!(assets(&h), [""; 0]);
     assert!(received(&h).is_empty());
 }
@@ -555,4 +637,303 @@ fn the_debug_of_the_calls_says_sizes_only() {
     let bytes = fields.iter().find(|(k, _)| k.as_str() == Some("bytes"));
     assert!(matches!(bytes, Some((_, rmpv::Value::Binary(_)))));
     assert_eq!(from_wire::<ChatFilePutArgs>(wire).unwrap(), piece);
+}
+
+/// What the chat's model reads changes: who follows it is told without asking.
+#[test]
+fn who_follows_is_told_when_the_model_or_what_it_reads_changes() {
+    let Some(h) = agent_host() else { return };
+    know_models(&h);
+    let chat = h.chat();
+    set_model(&h, &chat, "words");
+    let host = Listening::of(&h, ServerLimits::default());
+    let mut desk = Desk::connect(&host).unwrap();
+    assert!(desk.subscribe(&chat).takes.unwrap().no_images.is_some());
+    let on = |model: &str| HostChat {
+        model: Some(model.into()),
+        ..chat.clone()
+    };
+    h.chats().set_model(&on("quiet")).unwrap();
+    let told = desk.told();
+    assert!(told.resync);
+    assert_eq!(told.takes, Some(ChatTakes::default()));
+
+    h.chats().set_model(&on("words")).unwrap();
+    assert!(desk.subscribe(&chat).takes.unwrap().no_images.is_some());
+    // the list of now has no model that says no
+    let listed = serde_json::json!({"type": "control_response", "response": {
+        "subtype": "success", "request_id": "models", "response": {
+            "models": [{"value": "opus", "displayName": "Opus"}]}}});
+    let program = h.log.with_file_name("claude");
+    let lists = format!("#!/bin/sh\nread line\necho '{listed}'\n");
+    crate::test_script::write_program(&program, &lists);
+    h.chats().fetch_models("claude").unwrap();
+    assert_eq!(desk.told().takes, Some(ChatTakes::default()));
+    // the same list again says nothing new
+    let mut other = Desk::connect(&host).unwrap();
+    other.subscribe(&chat);
+    let hub = h.chats().sessions().follow_hub();
+    assert_eq!(hub.followed().len(), 1);
+    h.chats().fetch_models("claude").unwrap();
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(hub.subscriber_count(&chat.chat_id), 1, "it follows on");
+}
+
+/// With the agents off nothing can be sent, and the follower knows before it tries.
+#[test]
+fn a_server_whose_agents_are_off_takes_no_message() {
+    let Some(h) = agent_host() else { return };
+    let chat = h.chat();
+    let host = Listening::of(&h, ServerLimits::default());
+    let mut desk = Desk::connect(&host).unwrap();
+    h.served.switch("agent", false);
+    let why = desk.follow(&chat).takes.unwrap().no_messages.unwrap();
+    let sent = message(&chat, "look", &[]);
+    let refused = desk.call::<ChatSendReply>("chat.send", &sent).unwrap_err();
+    assert_eq!(refused.code, ControlErrorCode::Unavailable);
+    assert!(refused.to_string().contains(&why), "{refused}");
+}
+
+/// The host stopped between writing the message down and giving it to the agent: the same message again
+/// has one turn and one copy of its file.
+#[test]
+fn a_message_the_note_has_unsent_is_sent_in_its_place() {
+    let Some(h) = agent_host() else { return };
+    let chat = h.chat();
+    let image = || files::NewFile {
+        name: "a.png".into(),
+        bytes: picture(),
+    };
+    let look = HostMessage {
+        files: vec![image()],
+        ..HostMessage::text("look")
+    };
+    let handoff = h.chats().sessions().begin_handoff(&chat.chat_id).unwrap();
+    let first = h
+        .chats()
+        .send(&chat, SessionOrigin::HostControl, None, look.clone());
+    assert!(first.is_err());
+    drop(handoff);
+    h.chats().close_vault(crate::serve::SERVE_LABEL);
+    assert_eq!(h.note(&chat).matches("\"unsent\":true").count(), 1);
+    assert_eq!(assets(&h), ["a.png"]);
+
+    let again = HostChats::new(
+        Arc::new(h.served.host.clone()),
+        crate::serve::SERVE_LABEL,
+        Arc::clone(h.chats().sessions()),
+        crate::features::scope::Spawner::detached(),
+    );
+    again
+        .send(&chat, SessionOrigin::HostControl, None, look.clone())
+        .unwrap();
+    let note = h.written(&chat, "FAKE-CLAUDE-REPLY: look");
+    let turns = note.matches(&format!("\"id\":\"{}\"", look.id)).count();
+    assert_eq!(turns, 1, "{note}");
+    assert!(!note.contains("\"unsent\":true"), "{note}");
+    assert_eq!(note.matches(&format!("![[{ASSETS}/a.png]]")).count(), 1);
+    assert_eq!(assets(&h), ["a.png"]);
+    let got = received(&h);
+    assert_eq!(got.len(), 1);
+    assert!(has_block(&got[0], &block("image", "image/png", &picture())));
+    again.shutdown();
+}
+
+/// A repeat on a new connection, which has none of the files, comes while the first is on its way: it
+/// waits for that one's answer.
+#[test]
+fn a_repeat_waits_for_the_message_that_has_its_files() {
+    let Some(h) = agent_host() else { return };
+    let (chat, chats) = (h.chat(), h.chats());
+    let host = Listening::of(&h, ServerLimits::default());
+    let mut desk = Desk::connect(&host).unwrap();
+    let mut other = Desk::connect(&host).unwrap();
+    let sent = message(&chat, "look", &["a"]);
+    desk.put(&sent, ("a", "a.png", &picture()), 1000).unwrap();
+    let (at, held) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let (at, wait) = (parking_lot::Mutex::new(at), parking_lot::Mutex::new(wait));
+    chats.set_ready_hook(Some(Arc::new(move || {
+        at.lock().send(()).unwrap();
+        let _ = wait.lock().recv_timeout(PATIENCE);
+    })));
+    let answers = std::thread::scope(|s| {
+        let first = s.spawn(|| desk.call::<ChatSendReply>("chat.send", &sent));
+        held.recv_timeout(PATIENCE).unwrap();
+        let second = s.spawn(|| other.call::<ChatSendReply>("chat.send", &sent));
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!second.is_finished(), "it waits");
+        go.send(()).unwrap();
+        [first.join().unwrap(), second.join().unwrap()]
+    });
+    chats.set_ready_hook(None);
+    for answer in answers {
+        assert_eq!(answer.unwrap(), ChatSendReply::Taken);
+    }
+    h.written(&chat, "FAKE-CLAUDE-REPLY: look");
+    assert_eq!(received(&h).len(), 1);
+}
+
+/// Between looking and sending nobody else has the message: a repeat then waits, and when the first
+/// finds nothing to send the repeat looks itself.
+#[test]
+fn a_look_that_finds_nothing_leaves_the_message_to_the_next_one() {
+    let Some(h) = agent_host() else { return };
+    let (chat, chats) = (h.chat(), h.chats());
+    let id = uuid::Uuid::new_v4().to_string();
+    let once = |look: &dyn Fn() -> Result<Look, &'static str>| {
+        chats.send_once(&chat.chat_id, &id, SessionOrigin::HostControl, None, look)
+    };
+    let (at, held) = std::sync::mpsc::channel();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let looked = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|s| {
+        let once = &once;
+        let first = s.spawn(move || {
+            once(&|| {
+                at.send(()).unwrap();
+                let _ = wait.recv_timeout(PATIENCE);
+                Err("no files")
+            })
+        });
+        held.recv_timeout(PATIENCE).unwrap();
+        let second = s.spawn(|| {
+            once(&|| {
+                looked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Look::Delivered)
+            })
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(looked.load(std::sync::atomic::Ordering::SeqCst), 0);
+        go.send(()).unwrap();
+        assert_eq!(first.join().unwrap(), Err("no files"));
+        assert_eq!(second.join().unwrap(), Ok(Ok(())));
+    });
+    assert_eq!(once(&|| Err("not asked")), Ok(Ok(())), "it is remembered");
+}
+
+/// A chat that is handed over while a message for it is on its way gets no session here, by whatever
+/// door the message came.
+#[test]
+fn a_chat_handed_over_under_a_message_starts_nothing_here() {
+    let Some(h) = agent_host() else { return };
+    let (chat, chats) = (h.chat(), h.chats());
+    let own = crate::device::existing_id(&h.served.data).unwrap();
+    let to = |id: &str| format!("{}: {id}\n", chat_store::K_OWNER);
+    let hand_over = || {
+        edit_note(&h, &chat, &|note| {
+            assert!(note.contains(&to(&own)), "{note}");
+            note.replace(&to(&own), &to("another"))
+        });
+    };
+    let look = || HostMessage {
+        files: vec![files::NewFile {
+            name: "a.png".into(),
+            bytes: picture(),
+        }],
+        ..HostMessage::text("look")
+    };
+    let door = SessionOrigin::HostGateway;
+    // one that was handed over before is not even written down
+    hand_over();
+    let why = chats.send(&chat, door, None, look()).unwrap_err();
+    assert_eq!(why.to_string(), "another device owns the chat");
+    assert_eq!(assets(&h), [""; 0]);
+
+    // after every check, right before its session starts; `given`: the note had the message by then, so
+    // the other device has its file too
+    for given in [false, true] {
+        edit_note(&h, &chat, &|note| note.replace(&to("another"), &to(&own)));
+        let (root, id) = (h.served.root.clone(), chat.chat_id.clone());
+        let (from, into) = (to(&own), to("another"));
+        let of_hook = Arc::clone(&chats);
+        chats.set_start_hook(Some(Arc::new(move || {
+            if given {
+                of_hook.flush(&id).unwrap();
+            }
+            let (summary, note) = chat_store::load(&root, &id).unwrap();
+            std::fs::write(root.join(&summary.path), note.replace(&from, &into)).unwrap();
+        })));
+        let why = chats.send(&chat, door, None, look()).unwrap_err();
+        chats.set_start_hook(None);
+        assert_eq!(why.to_string(), "another device owns the chat");
+        wait_for("no session is left", || {
+            chats.sessions().by_chat(&chat.chat_id).is_none()
+        });
+        assert!(received(&h).is_empty());
+        assert_eq!(assets(&h), vec!["a.png"; usize::from(given)]);
+        assert_eq!(h.note(&chat).contains("a.png"), given);
+    }
+}
+
+/// Who listens to the chat (its room) hears of a message by whatever door it came, once it is taken.
+#[test]
+fn who_listens_hears_of_a_desktops_message() {
+    let Some(h) = agent_host() else { return };
+    let chat = h.chat();
+    let heard = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let into = Arc::clone(&heard);
+    let sink: ChatSink = Arc::new(move |news| {
+        if let ChatNews::Sent {
+            origin,
+            message_id,
+            text,
+            files,
+        } = news
+        {
+            let said = (origin, message_id.to_string(), text.to_string(), files);
+            into.lock().push(said);
+        }
+    });
+    h.chats().set_sink(&chat.chat_id, sink);
+    let host = Listening::of(&h, ServerLimits::default());
+    let mut desk = Desk::connect(&host).unwrap();
+    let sent = message(&chat, "look", &["a"]);
+    desk.put(&sent, ("a", "a.png", &picture()), 1000).unwrap();
+    for _ in 0..2 {
+        let taken: ChatSendReply = desk.call("chat.send", &sent).unwrap();
+        assert_eq!(taken, ChatSendReply::Taken);
+    }
+    let mut wrong = message(&chat, "no", &[]);
+    wrong.context = vec![crate::agent::events::ContextRef::Note {
+        path: "../secret.md".into(),
+    }];
+    let _: ChatSendReply = desk.call("chat.send", &wrong).unwrap();
+    let door = SessionOrigin::HostControl;
+    assert_eq!(
+        *heard.lock(),
+        [(door, sent.message_id, "look".to_string(), 1)]
+    );
+}
+
+/// The files of a message together, over the channel and not only in the store.
+#[test]
+fn files_over_the_total_are_refused_over_the_channel() {
+    let Some(h) = agent_host() else { return };
+    let chat = h.chat();
+    let host = Listening::of(&h, ServerLimits::default());
+    let mut desk = Desk::connect(&host).unwrap();
+    let limits = files::limits();
+    let each = limits.file_max_bytes(files::FileKind::Image);
+    let sent = message(&chat, "look", &[]);
+    let mut image = picture();
+    image.resize(each as usize, 7);
+    let fit = limits.max_received_bytes / each;
+    for n in 0..fit {
+        let id = n.to_string();
+        let put = desk.put(
+            &sent,
+            (&id, "a.png", &image),
+            crate::control::uploads::PIECE_BYTES,
+        );
+        assert_eq!(put.unwrap(), whole(&id));
+    }
+    let left = limits.max_received_bytes - fit * each;
+    let over = piece_of(&sent, "over", "a.png", left as usize + 1, 0, &picture());
+    let put: ChatFilePutReply = desk.call("chat.file.put", &over).unwrap();
+    let all = vec![(files::FileKind::Image, each); fit as usize];
+    let all = [all, vec![(files::FileKind::Image, left + 1)]].concat();
+    let why = limits.refuse_declared(&all).unwrap_err();
+    assert_eq!(put, refused(&why.to_string()));
+    assert_eq!(host.held() as u64, fit * each);
 }

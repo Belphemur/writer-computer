@@ -51,6 +51,7 @@
       "server_chat_card_answer",
       "server_chat_send",
       "server_chat_send_cancel",
+      "server_chat_file_stamps",
       "server_chat_picture",
       "server_ownership_take",
       "server_ownership_take_cancel",
