@@ -104,6 +104,8 @@ describeFeatureIpc({
       call: () => ipc.secretEnter("h1", "JIRA_TOKEN"),
       args: { id: "h1", name: "JIRA_TOKEN" },
     },
+    server_secrets_send_open: { call: () => ipc.secretsSendOpen("h1"), args: { id: "h1" } },
+    server_secrets_import_open: { call: () => ipc.secretsImportOpen("h1"), args: { id: "h1" } },
     server_secrets_delete: {
       call: () => ipc.secretsDelete("h1", "JIRA_TOKEN"),
       args: { id: "h1", name: "JIRA_TOKEN" },

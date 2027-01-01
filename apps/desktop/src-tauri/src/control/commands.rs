@@ -3,7 +3,8 @@
 //! local IPC/CLI registry.
 //!
 //! Rows implemented here: `host.info`, `host.accept`, `vault.info`, `logs.tail`, `devices.list` /
-//! `devices.revoke`, `secrets.list` / `secrets.put` / `secrets.delete`, `credentials.put` /
+//! `devices.revoke`, `secrets.list` / `secrets.put` / `secrets.delete`,
+//! `secrets.import` (`secrets_import.rs`), `credentials.put` /
 //! `credentials.status` / `credentials.delete` (the Claude and OpenCode login rows: `CREDENTIAL_CLAUDE_KEY`,
 //! `CREDENTIAL_OPENCODE_KEY`, and the OpenCode import marker recorded by `serve::agents`),
 //! `agents.install` / `agents.update`, and the gateway rows (`gateway.config.get` /
@@ -281,13 +282,13 @@ impl IpcHost for ControlHost {
     }
 }
 
-fn call_data_dir(call: &Call) -> Result<PathBuf, IpcError> {
+pub(super) fn call_data_dir(call: &Call) -> Result<PathBuf, IpcError> {
     call.host
         .data_dir()
         .ok_or_else(|| IpcError::new(ErrorCode::Internal, "the host has no data directory"))
 }
 
-fn call_device_id(call: &Call) -> String {
+pub(super) fn call_device_id(call: &Call) -> String {
     match &call.origin {
         Origin::Control { device_id } => device_id.clone(),
         _ => String::new(),
@@ -307,7 +308,7 @@ fn vault_name(root: &Path) -> String {
         .to_string()
 }
 
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, IpcError> + Send + 'static,
 ) -> Result<T, IpcError> {
     #[cfg(test)]
@@ -327,7 +328,7 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 38] = [
+static TABLE: [&'static dyn Endpoint; 39] = [
     &HOST_INFO,
     &HOST_ACCEPT,
     &VAULT_INFO,
@@ -337,6 +338,7 @@ static TABLE: [&'static dyn Endpoint; 38] = [
     &SECRETS_LIST,
     &SECRETS_PUT,
     &SECRETS_DELETE,
+    &super::secrets_import::SECRETS_IMPORT,
     &CREDENTIALS_PUT,
     &CREDENTIALS_STATUS,
     &CREDENTIALS_DELETE,
@@ -739,7 +741,7 @@ static DEVICES_REVOKE: Adapted<DevicesRevokeCmd> =
 
 // ----- secrets.list / secrets.put / secrets.delete -----
 
-fn store_unavailable() -> IpcError {
+pub(super) fn store_unavailable() -> IpcError {
     IpcError::new(
         ErrorCode::Unavailable,
         "the host secret store is unavailable",
@@ -789,7 +791,7 @@ fn secret_name_kinds(host: &dyn IpcHost, name: &str) -> Result<SecretNameKinds, 
 
 /// A refused secret write: the agent consumer's `EINVAL` rule is the caller's arguments; any
 /// other store failure stays a masked `internal` (never a value or path).
-fn secret_write_error(error: String) -> IpcError {
+pub(super) fn secret_write_error(error: String) -> IpcError {
     if error.starts_with("EINVAL") {
         IpcError::invalid_args(error)
     } else {
@@ -870,6 +872,25 @@ impl std::fmt::Debug for SecretsPutArgs {
     }
 }
 
+/// Answers every chat that waits for the agent's secret `name`, which is stored by now, once each may
+/// use it in its project: one that began to wait during the write has no access yet. `false`: none
+/// waits.
+pub(super) fn answer_waiting(
+    host: &dyn IpcHost,
+    secrets: &crate::plugin_secrets::PluginSecrets,
+    name: &str,
+) -> Result<bool, IpcError> {
+    let consumer = &crate::pysandbox::secrets::CONSUMER;
+    for (.., project) in host.pending_secret_targets(name) {
+        if project.is_some() {
+            secrets
+                .grant_existing(name, consumer, project.as_deref())
+                .map_err(secret_write_error)?;
+        }
+    }
+    Ok(host.answer_agent_secret(name))
+}
+
 pub struct SecretsPutCmd;
 
 impl Rpc for SecretsPutCmd {
@@ -911,7 +932,7 @@ impl Rpc for SecretsPutCmd {
                             .host_agent_set(&name, value.expose(), project.as_deref())
                             .map_err(secret_write_error)?;
                     }
-                    if !host.answer_agent_secret(&name) {
+                    if !answer_waiting(&*host, secrets, &name)? {
                         return Err(IpcError::new(
                             ErrorCode::Internal,
                             "the request is no longer pending",

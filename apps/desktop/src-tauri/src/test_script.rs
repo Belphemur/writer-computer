@@ -5,6 +5,8 @@
 //! makes delays every other test (and lane) in the queue. Therefore:
 //!
 //! - [`write_program`] is how a test makes an executable. It also saves macOS's `/bin/sh` detour.
+//!   A test that writes one itself fails now and then on Linux ([`write_executable`] says why);
+//!   [`tests::only_this_file_writes_programs`] finds it.
 //! - A fake uses what the shell has built in (`read`, `case`, `${x#y}`, `: > file`),
 //!   not `cat`, `sed`, `touch`, `dirname` or `grep`.
 //! - A fake that waits for its test uses a [`Gate`], never `while ...; do sleep 0.1; done`: that
@@ -18,7 +20,7 @@ use std::fs::File;
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
 /// How long a test waits for something that will happen, before it says that it did not. A limit on
@@ -32,8 +34,34 @@ pub(crate) const HANG: &str = "exec sleep 300";
 
 /// Writes `body` to `path` as an executable program (its folder must be there).
 pub(crate) fn write_program(path: &Path, body: &str) {
-    std::fs::write(path, direct_shell(body, cfg!(target_os = "macos"))).unwrap();
-    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    write_executable(path, &direct_shell(body, cfg!(target_os = "macos")));
+}
+
+/// [`write_program`] for a script whose text is what the test is about: written as it is. A program
+/// that is there is replaced whole: what starts it meanwhile gets the old one or the new one.
+///
+/// On Linux a program that any process holds open for writing does not start (`ETXTBSY`), and a
+/// program another test starts at this moment holds what this process has open until its own
+/// `exec`. So there this process never opens the file for writing: a child writes it, and is gone.
+pub(crate) fn write_executable(path: &Path, text: &str) {
+    let new = path.with_file_name(format!("{}.new", uuid::Uuid::new_v4().simple()));
+    if cfg!(target_os = "linux") {
+        write_by_a_child(&new, text);
+    } else {
+        std::fs::write(&new, text).unwrap();
+    }
+    std::fs::set_permissions(&new, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::rename(&new, path).unwrap();
+}
+
+fn write_by_a_child(path: &Path, text: &str) {
+    let mut tee = Command::new("tee");
+    tee.arg(path).stdin(Stdio::piped()).stdout(Stdio::null());
+    let mut child = tee.spawn().unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin.write_all(text.as_bytes()).unwrap();
+    drop(stdin);
+    assert!(child.wait().unwrap().success(), "write {}", path.display());
 }
 
 /// A new folder `dir` with programs that only fail: what a test puts first on a `PATH` in place of
@@ -152,7 +180,6 @@ impl Gate {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Stdio;
     use std::time::{Duration, Instant};
 
     #[test]
@@ -185,6 +212,51 @@ mod tests {
         if cfg!(target_os = "macos") {
             assert_eq!(printed("echo 'a\\nb' \"$1\""), b"a\nb c\n");
         }
+    }
+
+    /// Tests write programs and start them at the same time: each starts. (Linux only, where a
+    /// program that somebody holds open for writing does not start; 800 starts cost minutes on a
+    /// Mac.) On a slow machine it ends after the starts of 20 seconds.
+    #[test]
+    fn a_program_starts_while_other_tests_start_theirs() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        let start = |t: usize, i: usize| {
+            let path = dir.path().join(format!("{t}-{i}"));
+            write_program(&path, "#!/bin/sh\n:\n");
+            let started = Command::new(&path).stdin(Stdio::null()).status();
+            started.map(drop).map_err(|e| format!("{e:?}"))
+        };
+        let starts: Vec<Result<(), String>> = std::thread::scope(|s| {
+            let of = |t| {
+                let in_time = move |_: &usize| Instant::now() < end;
+                move || {
+                    let turns = (0..100).take_while(in_time);
+                    turns.map(|i| start(t, i)).collect::<Vec<_>>()
+                }
+            };
+            let threads: Vec<_> = (0..8).map(|t| s.spawn(of(t))).collect();
+            let done = threads.into_iter().map(|t| t.join().unwrap());
+            done.flatten().collect()
+        });
+        let mut failed = std::collections::BTreeMap::new();
+        for why in starts.iter().filter_map(|r| r.as_ref().err()) {
+            *failed.entry(why).or_insert(0) += 1;
+        }
+        let all = starts.len();
+        assert!(failed.is_empty(), "of {all} starts failed: {failed:?}");
+    }
+
+    #[test]
+    fn a_program_a_child_writes_is_the_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("it's a program");
+        write_by_a_child(&path, "#!/bin/sh\n: \\n %s\n");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "#!/bin/sh\n: \\n %s\n");
     }
 
     /// Runs `script` and returns the child once it said it is there.
@@ -269,6 +341,17 @@ mod tests {
     /// was found running after three days). A bounded loop (`for i in ...`) is fine.
     #[test]
     fn no_fake_polls_with_sleep() {
+        let mut found = Vec::new();
+        for (path, text) in sources() {
+            let polls = text.lines().enumerate();
+            let polls = polls.filter(|(_, l)| polls_with_sleep(l));
+            found.extend(polls.map(|(i, _)| format!("{}:{}", path.display(), i + 1)));
+        }
+        assert!(found.is_empty(), "wait at a Gate or run HANG: {found:?}");
+    }
+
+    /// Every Rust file but this one.
+    fn sources() -> Vec<(PathBuf, String)> {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let mut found = Vec::new();
         let mut dirs = vec![
@@ -285,16 +368,71 @@ mod tests {
                     && !path.ends_with("src/test_script.rs")
                 {
                     let text = std::fs::read_to_string(&path).unwrap();
-                    found.extend(
-                        text.lines()
-                            .enumerate()
-                            .filter(|(_, l)| polls_with_sleep(l))
-                            .map(|(i, _)| format!("{}:{}", path.display(), i + 1)),
-                    );
+                    found.push((path, text));
                 }
             }
         }
-        assert!(found.is_empty(), "wait at a Gate or run HANG: {found:?}");
+        found
+    }
+
+    /// A program a test writes itself does not always start on Linux: see [`write_executable`].
+    /// What is found is the usual shape, a script's text in the write or an executable mode given
+    /// right after it.
+    #[test]
+    fn only_this_file_writes_programs() {
+        // three programs of the version history's tests, still to be moved to `write_program`
+        let known = [
+            "src/git/sync_tests.rs",
+            "src/git/vouch_tests.rs",
+            "features/git/rust/tests.rs",
+        ];
+        let mut found = Vec::new();
+        for (path, text) in sources() {
+            if !known.iter().any(|k| path.ends_with(k)) {
+                let lines = writes_of_programs(&text);
+                found.extend(lines.iter().map(|l| format!("{}:{l}", path.display())));
+            }
+        }
+        assert!(found.is_empty(), "use write_program: {found:?}");
+    }
+
+    /// The lines where `text` writes a file that is a program.
+    fn writes_of_programs(text: &str) -> Vec<usize> {
+        let found = text.match_indices("fs::write(").filter(|(at, call)| {
+            let rest = &text[at + call.len()..];
+            let Some((write, after)) = rest.split_once(";\n") else {
+                return false;
+            };
+            let after = after.trim_start();
+            let after = match after.split_once(";\n") {
+                Some((first, next)) if first.starts_with("use ") => next.trim_start(),
+                _ => after,
+            };
+            let next = after.split(";\n").next().unwrap_or_default();
+            let executable =
+                next.contains("fs::set_permissions(") && next.contains("from_mode(0o7");
+            write.contains("\"#!/") || executable
+        });
+        found
+            .map(|(at, _)| text[..at].matches('\n').count() + 1)
+            .collect()
+    }
+
+    #[test]
+    fn a_written_program_is_told_from_another_file() {
+        let program = "\nfs::write(&p, \"#!/bin/sh\\n\").unwrap();\n";
+        let raw = "fs::write(\n  &p,\n  format!(\n    r#\"#!/bin/sh\nx\"#),\n).unwrap();\n";
+        let by_mode = "fs::write(&p, text).unwrap();\n  use x::PermissionsExt;\n  \
+            fs::set_permissions(&p, Permissions::from_mode(0o700)).unwrap();\n";
+        assert_eq!(writes_of_programs(program), [2]);
+        assert_eq!(writes_of_programs(raw), [1]);
+        assert_eq!(writes_of_programs(by_mode), [1]);
+        for other in [
+            "fs::write(&p, \"x\").unwrap();\nlet s = \"#!/bin/sh\";\n",
+            &by_mode.replace("0o700", "0o644"),
+        ] {
+            assert_eq!(writes_of_programs(other), [0usize; 0], "{other}");
+        }
     }
 
     fn polls_with_sleep(line: &str) -> bool {

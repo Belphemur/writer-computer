@@ -12,9 +12,9 @@ import { errorMessage } from "@/lib/error-message";
 export const SECRET_ENTRY_DONE = "secret-entry:done";
 
 /** What the secret-entry window does (Rust `Task`). */
-export type SecretEntryTask = "save" | "export" | "import";
+export type SecretEntryTask = "save" | "export" | "import" | "send";
 
-/** The event the opener hears when a save, an export or an import the user had cancelled meanwhile
+/** The event the opener hears when a save, an export, an import or a send the user had cancelled meanwhile
  *  failed: the window that would have shown it is closed. Never a value. */
 export const SECRET_ENTRY_FAILED = "secret-entry:failed";
 export interface SecretEntryFailed {
@@ -27,7 +27,7 @@ export interface SecretEntryFailed {
 const withoutClass = (e: unknown): string => errorMessage(e).replace(/^IO error:\s*/i, "");
 
 /** Whether a server did not answer a value it was sent: it may have stored it. Rust puts the code in
- *  front (`shared/secret-errors.json`, read by both); only a put ends so. */
+ *  front (`shared/secret-errors.json`, read by both); only a write to a server ends so. */
 const maybeSaved = (e: unknown): boolean => withoutClass(e).startsWith(`${codes.maybeStored}:`);
 
 /** What to show of a secret or folder command's rejection: its words, without the error class or the
@@ -39,17 +39,24 @@ export const secretErrorText = (e: unknown): string => withoutClass(e).replace(/
 export const sentSecretErrorText = (e: unknown): string =>
   maybeSaved(e) ? "It may have been saved: check the server." : secretErrorText(e);
 
+/** The same where many were sent. */
+export const sentSecretsErrorText = (e: unknown): string =>
+  maybeSaved(e) ? "The secrets may have been saved: check the server." : secretErrorText(e);
+
 /** The same for a save that is over and whose window is gone: it names the secret. */
 export const secretSaveFailedText = (name: string, e: unknown): string =>
   maybeSaved(e)
     ? `"${name}" may have been saved: check the server.`
     : `"${name}" was not saved: ${secretErrorText(e)}`;
 
+const DONE_WORD = { export: "exported", import: "imported", send: "sent" } as const;
+
 /** What to show of a `SECRET_ENTRY_FAILED`. */
-export const secretEntryFailedText = ({ task, name, message }: SecretEntryFailed): string =>
-  task === "save"
-    ? secretSaveFailedText(name ?? "", message)
-    : `The secrets were not ${task}ed: ${secretErrorText(message)}`;
+export function secretEntryFailedText({ task, name, message }: SecretEntryFailed): string {
+  if (task === "save") return secretSaveFailedText(name ?? "", message);
+  const why = sentSecretsErrorText(message);
+  return maybeSaved(message) ? why : `The secrets were not ${DONE_WORD[task]}: ${why}`;
+}
 
 /** The rules for a secret's name and value are one shared file, `shared/secret-rules.json`, read
  *  by Rust (`secret_consumers.rs`) and here; its cases pin both. */

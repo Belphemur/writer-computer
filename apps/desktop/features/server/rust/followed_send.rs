@@ -414,7 +414,7 @@ fn deliver(
                     // the server does not know this message and has not its files (any more)
                     gone = e.code == ControlErrorCode::Conflict;
                     to_bring = gone;
-                    out = !gone && (out || e.may_be_done());
+                    out = !gone && (out || e.may_be_half_done());
                     if gone {
                         sending.is_not_out();
                     }
@@ -423,7 +423,7 @@ fn deliver(
             }
         };
         tries += 1;
-        if tries >= TRIES || !(gone || error.may_be_done()) {
+        if tries >= TRIES || !(gone || error.unsent || error.may_be_half_done()) {
             return ended(out, error);
         }
         std::thread::sleep(BEFORE_RETRY);

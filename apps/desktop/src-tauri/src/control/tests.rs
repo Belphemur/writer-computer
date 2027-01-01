@@ -893,6 +893,9 @@ fn control_never_names_a_feature_module() {
     assert!(named_feature_modules("crate::features::registry()").is_empty());
 }
 
+#[path = "secrets_import_tests.rs"]
+mod secrets_import;
+
 // ----- control server / client integration (loopback) -----
 
 use crate::control::client::{Connected, ControlClient};

@@ -258,6 +258,15 @@ describe("one close path", () => {
     // an import and an export name no secret
     MENU_EVENT_HANDLERS[SECRET_ENTRY_FAILED]!({ task: "import", name: null, message: "EIO: full" });
     expect(useEditorNoticeStore.getState().message).toBe("The secrets were not imported: full");
+    MENU_EVENT_HANDLERS[SECRET_ENTRY_FAILED]!({ task: "send", name: null, message: "EIO: full" });
+    expect(useEditorNoticeStore.getState().message).toBe("The secrets were not sent: full");
+    for (const task of ["send", "import"]) {
+      const message = "ETIMEDOUT: no answer in time";
+      MENU_EVENT_HANDLERS[SECRET_ENTRY_FAILED]!({ task, name: null, message });
+      expect(useEditorNoticeStore.getState().message).toBe(
+        "The secrets may have been saved: check the server.",
+      );
+    }
   });
 
   it("a registered flusher settles before the window is destroyed", async () => {

@@ -1,15 +1,17 @@
 // The secret-entry window's commands (`plugin:secret-entry|*`, granted to this window only by
 // `capabilities/secret-entry.json`). A value goes out of the window by `submit` and a password by
 // `export` and `preview`, each to Rust, and nothing returns one: `info` says what is asked, and an
-// import what it would do, by name.
+// import or a send what it would do, by name.
 import { invoke } from "@tauri-apps/api/core";
 import type { SecretEntryTask } from "@/lib/secrets-client";
 
 export interface EntryInfo {
   /** What this window does: which form it shows. */
   task: SecretEntryTask;
-  /** The names an export can choose from. */
+  /** The names an export or a send can choose from. */
   names: string[];
+  /** Those ticked at first. */
+  ticked: string[];
   /** The fixed name, or null when this window asks for it (a token found in the composer). */
   name: string | null;
   suggested: string | null;
@@ -33,6 +35,8 @@ export interface EntryInfo {
 export interface ImportPlan {
   added: string[];
   replaced: string[];
+  /** What the server's agent could not use: left out. */
+  skipped: string[];
 }
 
 export interface EntryClient {
@@ -48,7 +52,9 @@ export interface EntryClient {
   chooseFile(): Promise<string | null>;
   /** Opens the chosen file and says what importing it would do. Writes nothing. */
   preview(password: string): Promise<ImportPlan>;
-  /** Imports what the preview showed; the window closes itself. A plan: the secrets changed since,
+  /** Asks the window's server what sending these would do. Writes nothing. */
+  previewSend(names: string[]): Promise<ImportPlan>;
+  /** Imports or sends what the preview showed; the window closes itself. A plan: the secrets changed since,
    *  nothing was written, and this is what an import would do now. */
   import(): Promise<ImportPlan | null>;
   /** Empties the clipboard after a paste into the value field took what it held, so a secret
@@ -76,6 +82,7 @@ export const tauriEntryClient: EntryClient = {
     invoke("plugin:secret-entry|export", { names, password, repeated }),
   chooseFile: () => invoke("plugin:secret-entry|choose_file"),
   preview: (password) => invoke("plugin:secret-entry|preview", { password }),
+  previewSend: (names) => invoke("plugin:secret-entry|preview_send", { names }),
   import: () => invoke("plugin:secret-entry|import"),
   clearClipboard: () => invoke("plugin:clipboard-manager|clear"),
 };

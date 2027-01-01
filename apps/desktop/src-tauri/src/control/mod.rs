@@ -12,6 +12,7 @@ pub mod devices;
 pub mod identity;
 pub mod pairing;
 pub mod protocol;
+pub mod secrets_import;
 pub mod server;
 pub mod tls;
 pub mod uploads;

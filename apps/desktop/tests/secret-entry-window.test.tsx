@@ -131,6 +131,7 @@ describe("the window's entry point", () => {
 const INFO: EntryInfo = {
   task: "save",
   names: [],
+  ticked: [],
   name: "JIRA_TOKEN",
   suggested: null,
   hasPrefill: false,
@@ -154,6 +155,7 @@ describe("the window", () => {
     exported: [string[], string, string][];
     chosen: number;
     previewed: string[];
+    asked: string[][];
     imported: number;
   };
   let client: EntryClient;
@@ -192,7 +194,11 @@ describe("the window", () => {
       },
       preview: async (password) => {
         calls.previewed.push(password);
-        return { added: ["NEW_A", "NEW_B"], replaced: ["JIRA_TOKEN"] };
+        return { added: ["NEW_A", "NEW_B"], replaced: ["JIRA_TOKEN"], skipped: [] };
+      },
+      previewSend: async (names) => {
+        calls.asked.push(names);
+        return { added: ["JIRA_TOKEN"], replaced: ["OTHER"], skipped: ["TINY"] };
       },
       import: async () => {
         calls.imported += 1;
@@ -212,6 +218,7 @@ describe("the window", () => {
       exported: [],
       chosen: 0,
       previewed: [],
+      asked: [],
       imported: 0,
     };
     container = document.createElement("div");
@@ -395,8 +402,17 @@ describe("the window", () => {
     agent: false,
     folder: null,
     names: ["JIRA_TOKEN", "OTHER", "plug"],
+    ticked: ["JIRA_TOKEN", "OTHER", "plug"],
   };
-  const IMPORT: EntryInfo = { ...EXPORT, task: "import", names: [] };
+  const IMPORT: EntryInfo = { ...EXPORT, task: "import", names: [], ticked: [] };
+  const STUDIO = { server: "Studio", serverAddress: "studio:8443" };
+  const SEND: EntryInfo = {
+    ...EXPORT,
+    ...STUDIO,
+    task: "send",
+    names: ["JIRA_TOKEN", "OTHER", "TINY"],
+    ticked: ["JIRA_TOKEN"],
+  };
   const PASSWORD = "correct horse battery";
   const input = (sel: string) => container.querySelector<HTMLInputElement>(sel)!;
   const click = (label: string) => act(async () => button(label).click());
@@ -489,7 +505,7 @@ describe("the window", () => {
   });
 
   it("says nothing of new secrets when there are none", async () => {
-    await readyToImport({ preview: async () => ({ added: [], replaced: ["A"] }) });
+    await readyToImport({ preview: async () => ({ added: [], replaced: ["A"], skipped: [] }) });
     await click("Continue");
     expect($('[data-entry-plan="Adds"]')).toBeNull();
     expect(container.textContent).not.toContain("no access");
@@ -520,9 +536,13 @@ describe("the window", () => {
   });
 
   it("shows what an import would do now when the secrets changed since the preview", async () => {
-    let answer: ImportPlan | null = { added: [], replaced: ["JIRA_TOKEN", "NEW_A"] };
+    let answer: ImportPlan | null = {
+      added: [],
+      replaced: ["JIRA_TOKEN", "NEW_A"],
+      skipped: [],
+    };
     await readyToImport({
-      preview: async () => ({ added: ["NEW_A"], replaced: ["JIRA_TOKEN"] }),
+      preview: async () => ({ added: ["NEW_A"], replaced: ["JIRA_TOKEN"], skipped: [] }),
       import: async () => {
         calls.imported += 1;
         return answer;
@@ -537,6 +557,71 @@ describe("the window", () => {
     await click("Import");
     expect(calls.imported).toBe(2);
     expect($("[data-entry-problem]")).toBeNull();
+  });
+
+  it("sends the ticked secrets to the server, after what it says it would do", async () => {
+    await mount(SEND);
+    const ticks = () =>
+      [...container.querySelectorAll("[data-entry-choose]:checked")].map((b) =>
+        b.getAttribute("data-entry-choose"),
+      );
+    // what the agent here may use is ticked at first; no password is asked for
+    expect(ticks()).toEqual(["JIRA_TOKEN"]);
+    expect(container.querySelector('[type="password"]')).toBeNull();
+    const to = "Stored on Studio (studio:8443), for its agent.";
+    expect($("[data-entry-where]")?.textContent).toBe(to);
+    await act(async () => input("[data-entry-all]").click());
+    await act(async () => input("[data-entry-all]").click());
+    expect((button("Continue") as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => input('[data-entry-choose="OTHER"]').click());
+    await act(async () => input('[data-entry-choose="TINY"]').click());
+    await click("Continue");
+    expect(calls.asked).toEqual([["OTHER", "TINY"]]);
+    const plan = [...container.querySelectorAll("[data-entry-plan]")].map((p) => p.textContent);
+    expect(plan).toEqual(["Replaces 1OTHER", "Adds 1JIRA_TOKEN", "Skipped 1TINY"]);
+    expect($("[data-entry-where]")?.textContent).toBe(to);
+    expect(container.textContent).toContain(
+      "New secrets work in every project. The agent cannot use the skipped ones.",
+    );
+    expect(calls.imported).toBe(0);
+    await click("Send");
+    expect(calls.imported).toBe(1);
+  });
+
+  it("sends nothing when there is nothing the server's agent could use", async () => {
+    await mount({ ...SEND, names: [], ticked: [] });
+    expect(container.textContent).toContain("No secret here is one an agent can use.");
+    expect((button("Continue") as HTMLButtonElement).disabled).toBe(true);
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await mount(SEND, {
+      previewSend: async () => ({ added: [], replaced: [], skipped: ["JIRA_TOKEN"] }),
+    });
+    await click("Continue");
+    expect((button("Send") as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("imports a file on the server with its password, and names the server at each step", async () => {
+    await mount({ ...IMPORT, ...STUDIO });
+    expect($("[data-entry-where]")?.textContent).toContain("Studio (studio:8443)");
+    await click("Choose file…");
+    await type(input("[data-entry-password]"), PASSWORD);
+    await click("Continue");
+    expect(calls.previewed).toEqual([PASSWORD]);
+    expect($("[data-entry-where]")?.textContent).toContain("Studio (studio:8443)");
+    expect(container.textContent).toContain("New secrets work in every project.");
+    expect(container.textContent).not.toContain("no access");
+    await click("Import");
+    expect(calls.imported).toBe(1);
+  });
+
+  it("says that sent secrets may have been saved when the server did not answer", async () => {
+    await mount(SEND, { import: () => Promise.reject(`${codes.maybeStored}: no answer in time`) });
+    await click("Continue");
+    await click("Send");
+    expect($("[data-entry-problem]")?.textContent).toBe(
+      "The secrets may have been saved: check the server.",
+    );
   });
 
   it("hears Escape after a button pressed by keyboard was disabled or went away", async () => {
@@ -611,6 +696,15 @@ describe("the window", () => {
           await click("Continue");
         },
       ],
+      ["Continue", "Checking…", () => mount(SEND, { previewSend: slow })],
+      [
+        "Send",
+        "Sending…",
+        async () => {
+          await mount(SEND, { import: slow });
+          await click("Continue");
+        },
+      ],
     ];
     for (const [label, says, open] of steps) {
       calls.cancel = started = 0;
@@ -665,6 +759,7 @@ describe("the client", () => {
     await tauriEntryClient.export(["A_KEY"], "one", "two");
     await tauriEntryClient.chooseFile();
     await tauriEntryClient.preview("one");
+    await tauriEntryClient.previewSend(["A_KEY"]);
     await tauriEntryClient.import();
     await tauriEntryClient.clearClipboard();
     expect(invoke.mock.calls).toEqual([
@@ -674,6 +769,7 @@ describe("the client", () => {
       ["plugin:secret-entry|export", { names: ["A_KEY"], password: "one", repeated: "two" }],
       ["plugin:secret-entry|choose_file"],
       ["plugin:secret-entry|preview", { password: "one" }],
+      ["plugin:secret-entry|preview_send", { names: ["A_KEY"] }],
       ["plugin:secret-entry|import"],
       ["plugin:clipboard-manager|clear"],
     ]);

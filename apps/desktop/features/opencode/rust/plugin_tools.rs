@@ -695,7 +695,7 @@ console.log(JSON.stringify([
         let r: Vec<Value> = serde_json::from_slice(&out.stdout).unwrap();
         assert_eq!(r[0]["error"], "Writer could not check this shell command");
         // a gate that does not answer is killed after its time, and the call is rejected
-        std::fs::write(&writer, "#!/bin/sh\nsleep 30\n").unwrap();
+        crate::test_script::write_program(&writer, "#!/bin/sh\nsleep 30\n");
         let slow = std::fs::read_to_string(dir.path().join("plugin.mjs"))
             .unwrap()
             .replace(

@@ -76,6 +76,10 @@ export const secretsList = (id: string) => commands.serverSecretsList(id);
 /** Opens the secret-entry window for a name the host lists; the window sends the value to the host
  *  and tells `secret-entry:done`. */
 export const secretEnter = (id: string, name: string) => commands.serverSecretEnter(id, name);
+/** Opens that window to choose secrets of this computer for the host's agent. */
+export const secretsSendOpen = (id: string) => commands.serverSecretsSendOpen(id);
+/** Opens it to import an exported file on the host. */
+export const secretsImportOpen = (id: string) => commands.serverSecretsImportOpen(id);
 export const secretsDelete = (id: string, name: string) => commands.serverSecretsDelete(id, name);
 export const forwardLogin = (id: string, backend: string) =>
   commands.serverForwardLogin(id, backend);

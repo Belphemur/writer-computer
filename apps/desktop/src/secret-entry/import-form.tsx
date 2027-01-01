@@ -1,17 +1,18 @@
 import { useEffect, useRef, useState } from "react";
-import { secretErrorText } from "@/lib/secrets-client";
+import { sentSecretsErrorText } from "@/lib/secrets-client";
 import { emptyClipboard, type EntryFormProps, type ImportPlan } from "./client";
 import { EntryFrame, messageOf, useWork } from "./entry-frame";
+import { PlanStep, ServerNote } from "./plan-step";
 import { SecretField } from "./secret-field";
 
-const textOf = messageOf("Writer could not import the secrets.", secretErrorText);
-
-/** The password field, and the focus in it, goes away when the preview comes. */
-const focusWhenShown = (el: HTMLElement | null) => el?.focus();
+const textOf = messageOf("Writer could not import the secrets.", sentSecretsErrorText);
+const TITLE = "Import secrets";
 
 /** The secrets of an encrypted file (ADR 2026-12-31): the file and its password, then what the
- *  import would do, then the import. Rust holds the file and opens it; this page gets names. */
-export function ImportForm({ client, onCancel }: EntryFormProps) {
+ *  import would do, then the import, on this computer or on the window's server. Rust holds the
+ *  file; this page gets names. */
+export function ImportForm(props: EntryFormProps) {
+  const { client, info, onCancel } = props;
   const [file, setFile] = useState<string | null>(null);
   const [password, setPassword] = useState("");
   const [plan, setPlan] = useState<ImportPlan | null>(null);
@@ -38,53 +39,14 @@ export function ImportForm({ client, onCancel }: EntryFormProps) {
     field.current?.focus();
   }
 
-  async function importAll() {
-    const changed = await client.import();
-    if (!changed) return;
-    setPlan(changed);
-    work.setProblem("The secrets changed. Check the list.");
-  }
-
   if (plan) {
-    const parts = [
-      ["Replaces", plan.replaced],
-      ["Adds", plan.added],
-    ] as const;
-    return (
-      <EntryFrame
-        title="Import secrets"
-        work={work}
-        action="Import"
-        onAction={() => void work.run("Importing…", importAll, textOf)}
-        onCancel={onCancel}
-      >
-        <div className="names" tabIndex={0} ref={focusWhenShown}>
-          {parts.map(
-            ([does, names]) =>
-              names.length > 0 && (
-                <section key={does} data-entry-plan={does}>
-                  <h2>
-                    {does} {names.length}
-                  </h2>
-                  <ul>
-                    {names.map((name) => (
-                      <li key={name}>
-                        <code>{name}</code>
-                      </li>
-                    ))}
-                  </ul>
-                </section>
-              ),
-          )}
-        </div>
-        {plan.added.length > 0 && <p className="note">New secrets start with no access.</p>}
-      </EntryFrame>
-    );
+    const step = { ...props, work, plan, onPlan: setPlan, textOf };
+    return <PlanStep {...step} title={TITLE} action="Import" says="Importing…" />;
   }
 
   return (
     <EntryFrame
-      title="Import secrets"
+      title={TITLE}
       work={work}
       action="Continue"
       ready={!!file && !!password}
@@ -108,6 +70,7 @@ export function ImportForm({ client, onCancel }: EntryFormProps) {
         onPasted={emptyClipboard(client)}
         data-entry-password
       />
+      <ServerNote info={info} />
     </EntryFrame>
   );
 }
