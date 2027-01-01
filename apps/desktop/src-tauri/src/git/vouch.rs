@@ -75,6 +75,11 @@ pub const ENV_SOCKET: &str = "WRITER_GIT_CREDENTIAL";
 /// The run's nonce, in git's environment.
 pub const ENV_NONCE: &str = "WRITER_GIT_NONCE";
 
+/// The stored token.
+pub const TOKEN: &str = "features.git.token";
+/// The token a server was given to take its place, until it was seen to work.
+pub const NEXT_TOKEN: &str = "features.git.token-next";
+
 /// How long a connection may take to say its piece, and how long the answer may wait for the git
 /// pid to be recorded (the spawn returns before git's first request, but not atomically).
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -89,7 +94,7 @@ pub const MAX_CONNECTIONS: usize = 8;
 
 /// Where the secrets are read, at the moment of an answer.
 pub trait Secrets: Send + Sync {
-    /// The secret `features.git.token`.
+    /// The stored token ([`TOKEN`], or the one that is to take its place while it is checked).
     fn token(&self) -> Option<String>;
     /// The forge CLI's token for a host: [`Forge::token`].
     fn cli(&self, forge: &Forge, host: &str) -> Option<String>;
@@ -105,6 +110,7 @@ pub trait Secrets: Send + Sync {
 /// half done). A server's machine is nobody's login: no forge CLI is asked there.
 struct HostSecrets {
     host: Arc<dyn Host>,
+    token: &'static str,
     exec: Exec,
 }
 
@@ -120,7 +126,7 @@ impl HostSecrets {
 
 impl Secrets for HostSecrets {
     fn token(&self) -> Option<String> {
-        self.stored("features.git.token")
+        self.stored(self.token)
     }
 
     fn deploy_key(&self, slot: ssh::Slot) -> Option<String> {
@@ -146,9 +152,15 @@ pub struct Ports {
 impl Ports {
     /// `host`'s store and the system process table.
     pub fn of(host: &dyn Host) -> Ports {
+        Ports::with_token(host, TOKEN)
+    }
+
+    /// The same with the secret `token` in the place of the token.
+    pub fn with_token(host: &dyn Host, token: &'static str) -> Ports {
         Ports {
             secrets: Arc::new(HostSecrets {
                 host: host.clone_host(),
+                token,
                 exec: Exec::new(Spawner::detached()),
             }),
             procs: Arc::new(peer::SystemProcesses),

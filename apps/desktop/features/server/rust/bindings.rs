@@ -77,6 +77,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             git_setup::server_git_can_add::<Wry>,
             git_setup::server_git_key_add::<Wry>,
             git_setup::server_git_tidy::<Wry>,
+            git_setup::server_git_keys_left::<Wry>,
             git_setup::server_git_remove::<Wry>,
         ])
 }

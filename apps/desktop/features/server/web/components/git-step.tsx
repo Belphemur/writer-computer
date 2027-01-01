@@ -10,14 +10,22 @@ import { errorMessage } from "@/lib/error-message";
 import { openExternal } from "@/lib/link-activation";
 import { newestQuestion } from "@/lib/newest";
 import * as ipc from "../ipc";
-import { gitLine, hostKeyWaits, isBusy, keyWaits, shownKey } from "../lib/git-state";
+import {
+  gitLine,
+  hostKeyWaits,
+  isBusy,
+  isRemote,
+  keyWaits,
+  NEXT_TOKEN_SECRET,
+  shownKey,
+  TOKEN_SECRET,
+} from "../lib/git-state";
 import { BUTTON, INPUT, LINK, MUTED } from "../lib/ui";
 import { useServerGit } from "../hooks/use-server-git";
 import { showKeysLeft, type GitJob } from "../stores/server-git-store";
 import { GitLineText, KeysLeft } from "./git-row";
 
 const HINT = "text-[12px] text-[var(--text-muted)]";
-const TOKEN_SECRET = "features.git.token";
 
 const ROWS = [
   ["host-key", "Host key"],
@@ -132,7 +140,8 @@ export function GitStep({
 
   const readToken = useCallback(async () => {
     const listed = await ipc.secretsList(host.id).catch(() => []);
-    setTokenSet(listed.some((s) => s.name === TOKEN_SECRET && s.set));
+    const names = [TOKEN_SECRET, NEXT_TOKEN_SECRET];
+    setTokenSet(listed.some((s) => names.includes(s.name) && s.set));
   }, [host.id]);
   useEffect(() => void readToken(), [readToken]);
   useSecretEntryDone(readToken);
@@ -202,29 +211,28 @@ export function GitStep({
   /** What the button does: a key the forge does not publish is asked about by the app itself. */
   const mayCheck = fingerprints.length > 0 && (accepted || view?.hostKey === "mismatch");
 
-  const check = (byItself = false) =>
-    run("check", async () => {
-      if (!ssh) return null;
-      setNotAdded(null);
-      setPatient(byItself);
-      const mounted = shownKey(view!)?.source === "mounted";
-      return setup(
-        { auth: mounted ? "mounted-key" : "deploy-key", hostKeys: fingerprints, byItself },
-        ssh.url,
-      );
-    });
+  const checkKey = async (byItself: boolean) => {
+    if (!ssh) return null;
+    setNotAdded(null);
+    setPatient(byItself);
+    const mounted = shownKey(view!)?.source === "mounted";
+    return setup(
+      { auth: mounted ? "mounted-key" : "deploy-key", hostKeys: fingerprints, byItself },
+      ssh.url,
+    );
+  };
+  const check = (byItself = false) => run("check", () => checkKey(byItself));
 
-  const add = async () => {
-    let added = false;
-    await run("add", async () => {
-      if (!ssh || !toAdd) return;
+  /** One job with its check: closing the dialog in between ends neither. */
+  const add = () =>
+    run("add", async () => {
+      if (!ssh || !toAdd) return null;
       // null: they said no to the app
       const done = await ipc.gitKeyAdd(host.id, ssh.url, toAdd);
-      added = done !== null && !done.line;
-      setNotAdded(done?.line ? done : null);
+      if (done && !done.line) return checkKey(false);
+      setNotAdded(done);
+      return null;
     });
-    if (added) await check();
-  };
 
   const scanAgain = (newKey: boolean) =>
     run(newKey ? "new-key" : "continue", async () => {
@@ -235,8 +243,18 @@ export function GitStep({
 
   const remove = () => run("remove", unlink);
 
-  const enterToken = () =>
-    run("token", () => ipc.secretEnter(host.id, TOKEN_SECRET).then(() => {}));
+  /** The token in use stays until the new one is seen to work. An older server has one place only. */
+  const enterToken = () => {
+    const name = status?.sshReady == null ? TOKEN_SECRET : NEXT_TOKEN_SECRET;
+    return run("token", () => ipc.secretEnter(host.id, name).then(() => {}));
+  };
+
+  /** No repository is an answer too: the versions begin on the server, also when it is not waited for. */
+  const next = () => {
+    const alone = stage === "form" && !waits && status?.kind === "not-set-up" && !url.trim();
+    if (alone && !busy && (own || formError)) void goOn();
+    onNext();
+  };
 
   // ---- the forge ---------------------------------------------------------------------------------
 
@@ -514,7 +532,7 @@ export function GitStep({
             )}
             {button("Change", "change", () => {
               // (the server says where its `https` remote is without the scheme)
-              const same = own?.https?.includes(`//${status.remote}`) ? own.https : null;
+              const same = own?.https && isRemote(own.https, status.remote!) ? own.https : null;
               setUrl(ssh?.url ?? same ?? `https://${status.remote}`);
               if (status.auth) setAccess(status.auth);
               setEditing(true);
@@ -540,7 +558,7 @@ export function GitStep({
         <button type="button" className={LINK} onClick={onClose}>
           Close
         </button>
-        <button type="button" className={BUTTON} data-test="server-git-next" onClick={onNext}>
+        <button type="button" className={BUTTON} data-test="server-git-next" onClick={next}>
           Next
         </button>
       </div>

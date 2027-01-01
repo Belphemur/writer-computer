@@ -157,11 +157,15 @@ export const commands = {
 	 */
 	serverGitKeyAdd: (id: string, url: string, publicKey: string, options?: InvokeOptions) => __TAURI_INVOKE<KeyAdded | null>("plugin:server|server_git_key_add", { id, url, publicKey }, options),
 	/**
-	 * Once the server works with a new key, or without one: those it had are taken off the forge. The
-	 * key the user added by hand is kept on record, so that they are told of it when it is of no use.
+	 * Once the server works with a new key, or without one: those it had are taken off the forge.
 	 * `dismissed`: the public halves of those they were told of and need to hear no more about.
 	 */
 	serverGitTidy: (id: string, dismissed: string[], options?: InvokeOptions) => __TAURI_INVOKE<KeyLeft[]>("plugin:server|server_git_tidy", { id, dismissed }, options),
+	/**
+	 * The keys that servers which are not here any more left on a forge: each is tried again, and those
+	 * the user has to delete are said. `dismissed`: as for [`server_git_tidy`].
+	 */
+	serverGitKeysLeft: (dismissed: string[], options?: InvokeOptions) => __TAURI_INVOKE<KeyLeft[]>("plugin:server|server_git_keys_left", { dismissed }, options),
 	/** Unlinks the server's vault, on the user's yes. `None`: they said no, or are being asked. */
 	serverGitRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<RemoteRemoved | null>("plugin:server|server_git_remove", { id }, options),
 };

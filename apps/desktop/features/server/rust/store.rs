@@ -267,7 +267,8 @@ pub struct HostsFile {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setups: Vec<String>,
     /// `host id -> the deploy keys its server has or had`, public halves: what the desktop added on
-    /// a forge, it takes away. By the host's own id, so that pairing it again keeps them.
+    /// a forge, it takes away. By the host's own id, so that pairing it again keeps them. Those of a
+    /// server that was removed stay until they are off their forge or the user knows of them.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub deploy_keys: BTreeMap<String, Vec<DeployKey>>,
     /// Keys this version does not know, written back as they were.
@@ -293,6 +294,15 @@ pub struct DeployKey {
 pub fn deploy_keys(data_dir: &Path, host_id: &str) -> Result<Vec<DeployKey>, String> {
     let mut file = read_file(data_dir)?;
     Ok(file.deploy_keys.remove(host_id).unwrap_or_default())
+}
+
+/// The keys of the servers that are not here any more, by host id.
+pub fn orphan_keys(data_dir: &Path) -> Result<BTreeMap<String, Vec<DeployKey>>, String> {
+    let mut file = read_file(data_dir)?;
+    for host in &file.hosts {
+        file.deploy_keys.remove(&host.host_id);
+    }
+    Ok(file.deploy_keys)
 }
 
 /// Puts `key` on record, once: added here is what counts for one the user added before.
@@ -455,9 +465,7 @@ pub fn upsert(data_dir: &Path, record: HostRecord) -> Result<HostRecord, String>
 fn remove_locked(data_dir: &Path, id: &str) -> Result<(), String> {
     let id = id.trim();
     let mut file = read_file(data_dir)?;
-    for host in file.hosts.extract_if(.., |h| h.id == id) {
-        file.deploy_keys.remove(&host.host_id);
-    }
+    file.hosts.retain(|h| h.id != id);
     file.paired_addresses.remove(id);
     write_file(data_dir, &file)
 }

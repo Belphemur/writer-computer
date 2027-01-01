@@ -212,6 +212,10 @@ describeFeatureIpc({
       call: () => ipc.gitTidy("h1", ["ssh-ed25519 AAAA"]),
       args: { id: "h1", dismissed: ["ssh-ed25519 AAAA"] },
     },
+    server_git_keys_left: {
+      call: () => ipc.gitKeysLeft(["ssh-ed25519 AAAA"]),
+      args: { dismissed: ["ssh-ed25519 AAAA"] },
+    },
     server_git_remove: { call: () => ipc.gitRemove("h1"), args: { id: "h1" } },
     server_gateway_verification_accept: {
       call: () => ipc.gatewayVerificationAccept("h1", "flow-1"),

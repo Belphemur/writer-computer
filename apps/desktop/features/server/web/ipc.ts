@@ -201,9 +201,10 @@ export const gitCanAdd = (id: string) => commands.serverGitCanAdd(id);
 /** Adds the key that was shown to the repository that was shown. Null: the user said no to the app. */
 export const gitKeyAdd = (id: string, url: string, publicKey: string) =>
   commands.serverGitKeyAdd(id, url, publicKey);
-/** Takes the keys that are of no use off their forge; answers those the user has to delete. */
 /** Takes the old keys off the forge and answers with those it cannot, less the `dismissed` ones. */
 export const gitTidy = (id: string, dismissed: string[]) => commands.serverGitTidy(id, dismissed);
+/** The same of the keys of servers that were removed. */
+export const gitKeysLeft = (dismissed: string[]) => commands.serverGitKeysLeft(dismissed);
 /** The app asks first. Null: the user said no, or is being asked. */
 export const gitRemove = (id: string) => commands.serverGitRemove(id);
 

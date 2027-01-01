@@ -111,6 +111,12 @@
         "hostMade": true
       },
       {
+        "key": "features.git.token-next",
+        "label": "New Git token",
+        "description": "Replaces a server's Git token once it was checked.",
+        "serverOnly": true
+      },
+      {
         "key": "features.git.token",
         "label": "Git token",
         "description": "The personal access token used for HTTPS remotes (SSH uses your own keys)."

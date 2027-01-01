@@ -70,6 +70,7 @@ const ipc = vi.hoisted(() => ({
   gitCanAdd: vi.fn(),
   gitKeyAdd: vi.fn(),
   gitTidy: vi.fn(),
+  gitKeysLeft: vi.fn(),
   gitRemove: vi.fn(),
 }));
 vi.mock("../web/ipc", () => ({ ...ipc, dataVolume: "writer-data", vaultVolume: "writer-vault" }));
@@ -150,6 +151,7 @@ beforeEach(() => {
   // the Git step has its own tests (git-step.test.tsx)
   ipc.gitView.mockResolvedValue({ status: { kind: "not-set-up" }, unpublished: [] });
   ipc.gitTidy.mockResolvedValue([]);
+  ipc.gitKeysLeft.mockResolvedValue([]);
   ipc.gitDefaults.mockResolvedValue({ deployKey: true, tokenHint: "" });
   ipc.secretsList.mockResolvedValue([]);
   ipc.gatewayConfigGet.mockResolvedValue({
@@ -1564,6 +1566,16 @@ describe("server feature", () => {
     expect(at("[data-server-keys-left]")!.textContent).toContain(other);
     act(() => at("[data-server-keys-left] > button")!.click());
     expect(at("[data-server-keys-left]")).toBeNull();
+    expect(ipc.gitKeysLeft).toHaveBeenLastCalledWith(["ssh-ed25519 A", "ssh-ed25519 B"]);
+  });
+
+  it("names them again when Settings is opened later, until they are dismissed", async () => {
+    const line = "Delete the deploy key “Writer: Studio” on GitHub";
+    ipc.gitKeysLeft.mockResolvedValue([{ line, page: null, public: "ssh-ed25519 A" }]);
+    render(<ServerSection />);
+    await flush();
+    expect(ipc.gitKeysLeft.mock.calls).toEqual([[[]]]);
+    expect(at("[data-server-keys-left]")!.textContent).toContain(line);
   });
 
   it("opens the gateway of a configured host from its row", async () => {

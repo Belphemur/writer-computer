@@ -32,6 +32,8 @@ const CARD =
   "overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]";
 const ROW = "flex items-center justify-between gap-4 px-4 py-3 text-[13px]";
 const MUTED = "text-[var(--text-muted)]";
+const isNotIn = (keys: readonly ipc.KeyLeft[]) => (key: ipc.KeyLeft) =>
+  !keys.some((k) => k.public === key.public);
 const STATUS_LABEL: Record<string, string> = {
   connected: "Connected",
   offline: "Offline",
@@ -71,8 +73,24 @@ export function ServerSection() {
   const [logsBusyFor, setLogsBusyFor] = useState<string | null>(null);
   const unusedContexts = useUnusedContexts();
   const [secretsFor, setSecretsFor] = useState<string | null>(null);
-  /** The deploy keys of removed servers that the user has to delete. */
+  /** The deploy keys of removed servers that the user has to delete. The app keeps them, and tries
+   *  each again, until they are gone or dismissed. */
   const [keysLeft, setKeysLeft] = useState<readonly ipc.KeyLeft[]>([]);
+  useEffect(() => {
+    let open = true;
+    void ipc
+      .gitKeysLeft([])
+      .then((left) => open && setKeysLeft((was) => [...left.filter(isNotIn(was)), ...was]))
+      .catch(() => {});
+    return () => {
+      open = false;
+    };
+  }, []);
+  const dismissKeys = () => {
+    // (a word that does not arrive is asked for again the next time)
+    void ipc.gitKeysLeft(keysLeft.map((k) => k.public)).catch(() => {});
+    setKeysLeft([]);
+  };
 
   /** What this page is doing, by server: one action on a server never holds another server. */
   const busy = useByKey<Action>();
@@ -551,7 +569,7 @@ export function ServerSection() {
           </button>
         </div>
       ))}
-      <KeysLeft keys={keysLeft} onDismiss={() => setKeysLeft([])} />
+      <KeysLeft keys={keysLeft} onDismiss={dismissKeys} />
       {failedLate && (
         <div className="px-1" data-server-failed-late>
           {failedLate.context === undefined ? (

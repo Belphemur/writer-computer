@@ -87,6 +87,8 @@ export interface FeatureSecretDecl {
   description?: string;
   /** A headless host makes it itself: nobody enters it, and no page lists it. */
   hostMade?: boolean;
+  /** Only a Writer server has it: the desktop enters one for a server and has no row for its own. */
+  serverOnly?: boolean;
 }
 
 /** Everything a feature registers while active; `dispose` tears it down in reverse order. */

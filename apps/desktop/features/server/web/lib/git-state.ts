@@ -2,6 +2,17 @@
 // vault over SSH", decision 2): one state for the row in Settings and for the dialog's step.
 import type { GitView } from "../ipc";
 
+/** The server's token, and the one that takes its place once it was seen to work. */
+export const TOKEN_SECRET = "features.git.token";
+export const NEXT_TOKEN_SECRET = "features.git.token-next";
+
+/** Is `url` the `https` address of `remote`, which a server says without the scheme and `.git`? */
+export const isRemote = (url: string, remote: string) =>
+  url
+    .replace(/^https:\/\//, "")
+    .replace(/\/+$/, "")
+    .replace(/\.git$/, "") === remote;
+
 /** What the server does right now, if anything. */
 export const isBusy = ({ status }: GitView) =>
   Boolean(status.syncing || status.cloning || status.step);

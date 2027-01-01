@@ -15,8 +15,8 @@ use crate::git::host::{self as engine_host, Route, ONLY_SHOWN};
 use crate::git::location::{self, Decided};
 use crate::git::remote_url::{self, RemoteUrl, Scheme};
 use crate::git::ssh::{self, Key, Known, Slot};
-use crate::git::transport::{self, Access, Exec, Transport, TransportError};
-use crate::git::{config_write, forge_hosts, sync as engine};
+use crate::git::transport::{self, Access, Exec, Helper, Source, Transport, TransportError};
+use crate::git::{config_write, forge_hosts, state, sync as engine, vouch};
 use crate::ipc::protocol::IpcError;
 use std::path::Path;
 
@@ -29,6 +29,17 @@ pub(super) struct Way {
     host_keys: Vec<String>,
     /// This key was already seen to open this repository.
     works: bool,
+    new_token: NewToken,
+}
+
+/// The token that was entered for this setup and is to take the place of the one there is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NewToken {
+    None,
+    /// No remote works with the one there is: it takes over at once.
+    Now,
+    /// The one there is opens a remote that works: it stays until the new one was seen to work.
+    Checked,
 }
 
 /// The way to a remote that worked, for when the one that was to take its place does not.
@@ -39,10 +50,12 @@ pub(super) struct Before {
 }
 
 impl Before {
-    /// The way there is, when `next` leads to another address and this one worked.
+    /// The way there is, when `next` leads to another address, or has another token, and this one
+    /// worked.
     pub(super) fn of(root: &Path, next: Option<&Way>) -> Option<Before> {
-        let route = engine_host::route(root)?;
-        if next?.url.text() == route.url || waits(root) {
+        let (route, next) = (engine_host::route(root)?, next?);
+        let same = next.url.text() == route.url && next.new_token != NewToken::Checked;
+        if same || waits(root) {
             return None;
         }
         let known = Known::read(root).ok()?;
@@ -56,8 +69,11 @@ impl Before {
         Known::update(root, |k| *k = self.known.clone()).map(drop)
     }
 
-    /// What is said of the failure `e` of the other way.
-    pub(super) fn line(&self, e: &TransportError) -> String {
+    /// What is said of the failure `e` of the other `way`.
+    pub(super) fn line(&self, e: &TransportError, way: &Way) -> String {
+        if self.route.url == way.url.text() {
+            return e.line.clone();
+        }
         let kept = remote_url::display(&self.route.url);
         format!("{}. The remote is still {kept}.", e.line)
     }
@@ -129,12 +145,44 @@ pub(super) fn way(root: &Path, args: &GitSetupArgs) -> Result<Option<Way>, IpcEr
         slot,
         host_keys: args.host_keys.clone(),
         works,
+        new_token: NewToken::None,
     };
     way.accept(known)?;
     Ok(Some(way))
 }
 
 impl Way {
+    /// With the token that waits in the store, if there is one.
+    pub(super) fn with_new_token(mut self, host: &dyn Host, root: &Path) -> Way {
+        if self.slot.is_none() && stored(host, vouch::NEXT_TOKEN).is_ok_and(|t| t.is_some()) {
+            let works =
+                engine_host::route(root).is_some_and(|r| remote_url::https_host(&r.url).is_some());
+            self.new_token = match works {
+                true => NewToken::Checked,
+                false => NewToken::Now,
+            };
+        }
+        self
+    }
+
+    /// Does this setup bring a token? The one there is stays bound to its own host then.
+    pub(super) fn has_new_token(&self) -> bool {
+        self.new_token != NewToken::None
+    }
+
+    /// The new token is the one in use, for the host of this way. The token goes first: the one before
+    /// is never for the new host.
+    fn take_token(&self, host: &dyn Host, root: &Path) -> Result<(), TransportError> {
+        let failed = || TransportError::line("The server could not keep the token");
+        let new = stored(host, vouch::NEXT_TOKEN)?.ok_or_else(failed)?;
+        secrets::set_with(store(host)?, runtime::ID, vouch::TOKEN, new.expose())
+            .map_err(|_| failed())?;
+        state::set_token_host(root, self.url.https_host().map(String::from))
+            .map_err(|_| failed())?;
+        forget_new_token(host);
+        Ok(())
+    }
+
     /// `known` with the host keys this setup accepts, or the refusal: there are none yet, or not these.
     fn accept(&self, mut known: Known) -> Result<Known, IpcError> {
         if self.slot.is_none() {
@@ -149,12 +197,15 @@ impl Way {
     }
 
     /// The remote is `self`'s from here on.
-    pub(super) fn begin(&self, root: &Path) -> Result<(), IpcError> {
+    pub(super) fn begin(&self, host: &dyn Host, root: &Path) -> Result<(), IpcError> {
         let Some(slot) = self.slot else {
             // the SSH setup is no longer what is asked for: it is kept until the token is seen to
             // work, and not shown
             if Known::read(root).is_ok_and(|k| k.url.is_some()) {
                 Known::update(root, |k| k.url = None).map_err(told)?;
+            }
+            if self.new_token == NewToken::Now {
+                self.take_token(host, root).map_err(told)?;
             }
             return Ok(());
         };
@@ -162,18 +213,19 @@ impl Way {
         Known::update(root, |k| {
             k.accepted = accepted;
             k.url = Some(self.url.text().to_string());
-            match slot {
-                // the key there is goes on with its own repository until the new one is seen to work
-                Slot::Next if k.in_use != Some(Slot::Next) => {
-                    let same = k.keys.get(&Slot::Made);
-                    k.verified &= same.is_some_and(|m| m.repo == self.url.repo_id());
-                }
-                slot => {
-                    k.in_use = Some(slot);
-                    // (a check that gets no answer says nothing against a key that worked)
-                    k.verified = self.works;
-                }
+            // the key there is goes on with its own repository until the new one is seen to work
+            let another = k.in_use.filter(|used| *used != slot);
+            let opens = another.and_then(|used| k.keys.get(&used));
+            let goes_on = k.verified && opens.is_some_and(|o| o.repo == self.url.repo_id());
+            if goes_on {
+                return;
             }
+            // (a new key has the old one's place only once it works)
+            if slot != Slot::Next || another.is_none() {
+                k.in_use = Some(slot);
+            }
+            // (a check that gets no answer says nothing against a key that worked)
+            k.verified = self.works;
         })
         .map(drop)
         .map_err(told)
@@ -188,6 +240,7 @@ impl Way {
             slot: known.in_use,
             host_keys: Vec::new(),
             works: false,
+            new_token: NewToken::None,
         })
     }
 
@@ -201,10 +254,18 @@ impl Way {
         root: &Path,
     ) -> Result<(), TransportError> {
         let stopped = || TransportError::line(Skip::Stopped.line());
-        let exec = sync::exec_of(host)
+        let mut exec = sync::exec_of(host)
             .ok_or_else(stopped)?
             .with_ssh_key(self.slot);
-        let helper = sync::helper_for(host, root);
+        let mut helper = sync::helper_for(host, root);
+        if self.new_token == NewToken::Checked {
+            exec = exec.with_vouch_ports(vouch::Ports::with_token(host, vouch::NEXT_TOKEN));
+            helper = std::env::current_exe().ok().map(|exe| Helper {
+                exe,
+                source: Source::Token,
+                host: self.url.https_host().map(String::from),
+            });
+        }
         let step = |half| {
             let step = match half {
                 Access::Read => HostGitStep::Read,
@@ -222,6 +283,9 @@ impl Way {
         .map_err(|e| sync::said(e, root, helper.as_ref()))?;
         match self.slot {
             None => {
+                if self.new_token == NewToken::Checked {
+                    self.take_token(host, root)?;
+                }
                 forget(host, root);
                 Ok(())
             }
@@ -267,8 +331,7 @@ fn settle(host: &dyn Host, root: &Path) -> Result<(), TransportError> {
     if Known::read(root)?.in_use != Some(Slot::Next) {
         return Ok(());
     }
-    let kept = secrets::secret_with(store(host)?, runtime::ID, secret(Slot::Next));
-    let new = kept.map_err(|_| not_kept())?.ok_or_else(not_kept)?;
+    let new = stored(host, secret(Slot::Next))?.ok_or_else(not_kept)?;
     save(host, Slot::Made, new.expose())?;
     Known::update(root, |k| {
         if let Some(next) = k.keys.remove(&Slot::Next) {
@@ -290,6 +353,10 @@ fn store(host: &dyn Host) -> Result<&crate::plugin_secrets::PluginSecrets, Trans
     host.secrets().ok_or_else(not_kept)
 }
 
+fn stored(host: &dyn Host, name: &str) -> Result<Option<secrets::SecretValue>, TransportError> {
+    secrets::secret_with(store(host)?, runtime::ID, name).map_err(|_| not_kept())
+}
+
 /// The name in the store of a key that the server made.
 fn secret(slot: Slot) -> &'static str {
     slot.secret().unwrap_or_default()
@@ -300,9 +367,18 @@ fn save(host: &dyn Host, slot: Slot, key: &str) -> Result<(), TransportError> {
 }
 
 fn drop_secret(host: &dyn Host, slot: Slot) {
-    let done = store(host).map(|s| secrets::delete_with(s, runtime::ID, secret(slot)));
+    drop_named(host, secret(slot));
+}
+
+/// The token that was to be the next one is not wanted any more.
+pub(super) fn forget_new_token(host: &dyn Host) {
+    drop_named(host, vouch::NEXT_TOKEN);
+}
+
+fn drop_named(host: &dyn Host, name: &str) {
+    let done = store(host).map(|s| secrets::delete_with(s, runtime::ID, name));
     if !matches!(done, Ok(Ok(()))) {
-        log::warn!(target: "git", "git: a deploy key was not removed from the secret store");
+        log::warn!(target: "git", "git: {name} was not removed from the secret store");
     }
 }
 

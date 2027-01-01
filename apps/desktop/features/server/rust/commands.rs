@@ -3404,7 +3404,7 @@ fn remove_on_yes<R: Runtime>(
     Ok(Some(match done? {
         // last: a key that goes first would cut off a server that stays
         Ok(()) => RemovalEnd::Removed {
-            keys_left: super::git_setup::take_away(app, &deploy_keys),
+            keys_left: super::git_setup::retire(app, &data, &now.host_id, &deploy_keys),
         },
         Err(error) => RemovalEnd::Failed {
             error,

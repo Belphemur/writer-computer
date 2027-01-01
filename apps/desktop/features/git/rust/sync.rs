@@ -43,7 +43,7 @@ pub const CLOSE_BUDGET: Duration = crate::close::FEATURE_BUDGET;
 /// the network).
 pub const CLOSE_GRACE: Duration = crate::close::FEATURE_GRACE;
 /// The secret the token source answers from.
-pub const TOKEN_KEY: &str = "features.git.token";
+pub const TOKEN_KEY: &str = vouch::TOKEN;
 
 /// May this vault sync: set up, a remote linked, no merge or rebase under way, and (for the
 /// cadence) not paused. `explicit` is "Sync now".

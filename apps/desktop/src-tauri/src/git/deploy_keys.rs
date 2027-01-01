@@ -268,6 +268,11 @@ pub fn add(
     }
 }
 
+/// Is the key on the forge, whoever added it?
+pub fn is_there(http: &dyn Http, at: &ForgeRepo<'_>, public: &str) -> Result<bool, KeyError> {
+    listed(http, at, public).map(|there| there.is_some())
+}
+
 /// Takes the key away that Writer added as `title`; one that is not there is gone already. `User`: it
 /// is there by somebody's hand, and stays.
 pub fn remove(

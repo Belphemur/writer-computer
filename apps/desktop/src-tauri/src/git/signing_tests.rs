@@ -3,7 +3,7 @@
 //! configuration; a throwaway `ssh-keygen` key for the real round trip (skipped without
 //! `ssh-keygen`). The fixture repositories are made with `git`; each test skips without it.
 
-use super::repo::{Error, Repo, TEST_EXEC};
+use super::repo::{global_identity, Error, Repo, TEST_EXEC};
 use super::sync::tests::{have_git, pair, remote_file, run_git, Device, World};
 use super::transport::{classify, Exec, Kind, Output};
 use super::{commit_user_with, set_signing, ChatNotes, Lfs};
@@ -1220,5 +1220,34 @@ fn a_default_key_with_config_syntax_in_its_comment_reaches_the_signer_whole() {
     assert_eq!(
         signer.key,
         super::signing::Key::Literal(br#"ssh-ed25519 AAAAfake user#1;x"y"#.to_vec())
+    );
+}
+
+/// Outside of a repository the user's own configuration says who commits.
+#[test]
+fn the_users_own_identity_needs_no_repository() {
+    TEST_EXEC.with(|e| *e.borrow_mut() = None);
+    assert_eq!(global_identity(), None, "a test never reads the user's");
+    let home = tempfile::tempdir().unwrap();
+    let config = home.path().join("config");
+    let var = (
+        "GIT_CONFIG_GLOBAL".to_string(),
+        config.to_str().unwrap().to_string(),
+    );
+    let exec = Exec::new(Spawner::detached()).with_env(vec![var]);
+    TEST_EXEC.with(|e| *e.borrow_mut() = Some(exec));
+    std::fs::write(&config, "[user]\n\tname = Ada Writer\n").unwrap();
+    assert_eq!(global_identity(), None);
+    std::fs::write(
+        &config,
+        "[user]\n\tname = Ada Writer\n\temail = ada@example.test\n",
+    )
+    .unwrap();
+    let who = global_identity();
+    TEST_EXEC.with(|e| *e.borrow_mut() = None);
+    let who = who.unwrap();
+    assert_eq!(
+        (who.name.as_str(), who.email.as_str()),
+        ("Ada Writer", "ada@example.test")
     );
 }

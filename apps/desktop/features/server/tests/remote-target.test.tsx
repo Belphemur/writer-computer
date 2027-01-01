@@ -23,6 +23,7 @@ const ipc = vi.hoisted(() => ({
   remoteCheck: vi.fn(),
   remoteCancel: vi.fn(),
   gitView: vi.fn(),
+  gitKeysLeft: vi.fn(),
   gitDefaults: vi.fn(),
   secretsList: vi.fn(),
 }));
@@ -95,6 +96,7 @@ beforeEach(() => {
   useServerWork.setState({ unusedContexts: [] });
   ipc.setups.mockResolvedValue([]);
   ipc.gitView.mockResolvedValue({ status: { kind: "not-set-up" }, unpublished: [] });
+  ipc.gitKeysLeft.mockResolvedValue([]);
   ipc.gitDefaults.mockResolvedValue({ deployKey: true, tokenHint: "" });
   ipc.secretsList.mockResolvedValue([]);
   ipc.listenHostsChanged.mockResolvedValue(() => {});

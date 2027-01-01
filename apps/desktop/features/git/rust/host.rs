@@ -84,18 +84,22 @@ fn setup(host: &dyn Host, args: &GitSetupArgs) -> Result<(), IpcError> {
     if !v.begin_sync(&label) {
         return Err(not_now(Skip::Busy.line()));
     }
-    let want = engine::Setup {
+    let want = |token_for_url| engine::Setup {
         url: args.url.as_deref().map(str::trim).filter(|u| !u.is_empty()),
         name: args.name.as_deref(),
         email: args.email.as_deref(),
-        token_for_url: args.token_for_url,
+        token_for_url,
     };
     let lock = v.write_lock(&root);
     let next = match lock.try_lock_for(LOCK_WAIT) {
         Some(_write) => host_ssh::way(&root, args).and_then(|way| {
+            let way = way.map(|w| w.with_new_token(host, &root));
             let before = Before::of(&root, way.as_ref());
-            let next = engine::setup(&root, &want).map_err(|e| refused(e.line))?;
-            way.as_ref().map_or(Ok(()), |w| w.begin(&root))?;
+            // the token there is is for its own host until the new one takes over
+            let new = way.as_ref().is_some_and(Way::has_new_token);
+            let next = engine::setup(&root, &want(args.token_for_url && !new))
+                .map_err(|e| refused(e.line))?;
+            way.as_ref().map_or(Ok(()), |w| w.begin(host, &root))?;
             Ok((next, way, before))
         }),
         None => Err(not_now(Skip::Busy.line())),
@@ -170,7 +174,7 @@ fn reached(host: &dyn Host, v: &Vaults, label: &str, way: Option<&Way>, undo: Un
         Undo::Way(before) => match before.restore(&root) {
             Ok(()) => {
                 kept = true;
-                e.line = before.line(&e);
+                e.line = before.line(&e, way);
                 if !before.shows(way) {
                     // it is not about the way that is there
                     e.kind = transport::Kind::Other;
@@ -279,6 +283,7 @@ fn remove_remote(host: &dyn Host) -> Result<(), IpcError> {
     };
     if removed.is_ok() {
         host_ssh::forget(host, &root);
+        host_ssh::forget_new_token(host);
         v.start_clean(&label);
         log::info!(target: "git", "git: remote unlinked");
     }

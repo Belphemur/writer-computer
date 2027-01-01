@@ -300,8 +300,33 @@ impl Rig {
     }
 
     fn put_token(&self) {
-        let args = json!({"name":"features.git.token","value":TOKEN});
+        self.put("token", TOKEN);
+    }
+
+    fn put(&self, name: &str, value: &str) {
+        let args = json!({"name":format!("features.git.{name}"),"value":value});
         self.s.control("secrets.put", args).unwrap();
+    }
+
+    /// A [`Rig::play`] that asks Git's helper for the login of `host` and then does `end`. What it
+    /// got is in [`Rig::answer`].
+    fn asks(&self, host: &str, end: &str) -> String {
+        let (helper, answer) = (std::env::current_exe().unwrap(), self.answer_file());
+        let answer = answer.display();
+        format!(
+            "printf 'protocol=https\\nhost={host}\\n\\n' | WRITER_TEST_HELPER=1 '{}' --exact git::vouch::tests::helper_process --nocapture > '{answer}'; echo 'asked {host}' >> '{answer}'; {end}",
+            helper.display(),
+        )
+    }
+
+    fn answer_file(&self) -> PathBuf {
+        self.s.dir.path().join("answer")
+    }
+
+    fn answer(&self) -> String {
+        let text = std::fs::read_to_string(self.answer_file()).unwrap();
+        std::fs::remove_file(self.answer_file()).unwrap();
+        text
     }
 
     /// The text of a note of the vault, without its stamps.
@@ -1250,7 +1275,23 @@ fn a_mounted_key_is_used_from_memory() {
     let s = r.prepare(mounted.clone());
     assert_eq!(kinds(&s), (json!("mounted"), Value::Null));
     assert_eq!(r.stored("deploy-key"), None);
+    // refused, it changes nothing for the one in use
     r.prepare(made);
+    r.play_ssh(UNKNOWN);
+    let s = r.setup(json!({"url":url,"auth":"deploy-key"}));
+    assert_eq!(
+        (&s["errorKind"], &s["ssh"]["verified"], kinds(&s)),
+        (
+            &json!("auth"),
+            &json!(true),
+            (json!("mounted"), json!("made"))
+        ),
+        "{s}"
+    );
+    r.play_ssh(":");
+    r.held();
+    assert_eq!(r.sync()["error"], Value::Null);
+    assert!(r.held().lines().all(|k| k.ends_with(" mine")));
     let s = r.setup(json!({"url":url,"auth":"deploy-key"}));
     assert_eq!(
         (&s["error"], kinds(&s)),
@@ -1421,30 +1462,19 @@ fn a_url_a_server_does_not_take_is_refused_before_anything_is_made() {
 fn the_token_is_in_the_store_and_reaches_only_gits_helper() {
     let r = Rig::new(&[("Plan.md", "one\n")]);
     r.put_token();
-    let answer = r.s.dir.path().join("answer");
-    let helper = std::env::current_exe().unwrap();
-    let ask = |host: &str| {
-        format!(
-            "printf 'protocol=https\\nhost={host}\\n\\n' | WRITER_TEST_HELPER=1 '{}' --exact git::vouch::tests::helper_process --nocapture > '{}'; echo 'asked {host}' >> '{}'; return 0",
-            helper.display(),
-            answer.display(),
-            answer.display()
-        )
-    };
-    let calls = r.play_noting("env", &ask("forge.test"));
+    let calls = r.play_noting("env", &r.asks("forge.test", "return 0"));
     let lines = crate::git::log_tests::logged(|| {
         r.setup(json!({"url":URL,"tokenForUrl":true}));
         r.run_now();
     });
-    let got = std::fs::read_to_string(&answer).unwrap();
+    let got = r.answer();
     assert!(got.contains(&format!("password={TOKEN}")), "{got}");
     // for that host only
-    r.play(&ask("evil.test"));
+    r.play(&r.asks("evil.test", "return 0"));
     r.run_now();
-    let got = std::fs::read_to_string(&answer).unwrap();
+    let got = r.answer();
     assert!(got.contains("asked evil.test"), "{got}");
     assert!(!got.contains("password"), "{got}");
-    std::fs::remove_file(&answer).unwrap();
     assert!(!format!("{lines:?}").contains(TOKEN), "the log");
     assert!(!r.status().to_string().contains(TOKEN));
     let calls = std::fs::read_to_string(calls).unwrap();
@@ -1462,6 +1492,62 @@ fn the_token_is_in_the_store_and_reaches_only_gits_helper() {
         .map(|(p, ..)| p.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
     assert_eq!(holds, [SECRETS_FILE]);
+}
+
+/// The token that opens the remote there is stays until the one that replaces it opened its own.
+#[test]
+fn a_new_token_takes_over_only_once_it_works() {
+    const NEW: &str = "token-of-the-next-repository";
+    let r = Rig::new(&[("Plan.md", "one\n")]);
+    let kept = || (r.stored("token"), r.stored("token-next"));
+    let (old, new) = (Some(TOKEN.to_string()), Some(NEW.to_string()));
+    // the first one has nothing to wait for
+    r.put("token-next", TOKEN);
+    r.play(&r.asks("forge.test", "return 0"));
+    let s = r.setup(json!({"url":URL,"tokenForUrl":true}));
+    assert_eq!(s["error"], Value::Null, "{s}");
+    assert_eq!(kept(), (old.clone(), None));
+    assert!(r.answer().contains(TOKEN));
+    // (what a sync with a real remote leaves)
+    r.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+
+    // another repository refuses the new one
+    let other = json!({"url":"https://other.test/ada/diary.git","tokenForUrl":true});
+    r.put("token-next", NEW);
+    r.play(&r.asks("other.test", REFUSED));
+    let s = r.setup(other.clone());
+    let line = s["error"].as_str().unwrap();
+    assert!(line.contains("The remote is still forge.test"), "{line}");
+    assert_eq!(s["remote"], "forge.test/ada/vault");
+    let got = r.answer();
+    assert!(got.contains(NEW) && !got.contains(TOKEN), "{got}");
+    assert_eq!(kept(), (old.clone(), new.clone()), "and can be tried again");
+    // the one there is works as before, with its own
+    r.play(&r.asks("forge.test", "return 0"));
+    assert_eq!(r.sync()["error"], Value::Null);
+    let got = r.answer();
+    assert!(got.contains(TOKEN) && !got.contains(NEW), "{got}");
+    // the same when it is the same repository that refuses it
+    r.play(REFUSED);
+    let s = r.setup(json!({"url":URL,"tokenForUrl":true}));
+    assert_eq!(s["error"], "Authentication failed");
+    assert_eq!(kept(), (old, new.clone()));
+
+    r.play(&r.asks("other.test", "return 0"));
+    let s = r.setup(other);
+    assert_eq!(
+        (&s["error"], &s["remote"]),
+        (&Value::Null, &json!("other.test/ada/diary")),
+        "{s}"
+    );
+    assert_eq!(kept(), (new.clone(), None));
+    r.answer();
+    r.sync();
+    assert!(r.answer().contains(NEW), "for its own host from here on");
+    // one that was never used goes with the remote
+    r.put("token-next", "x");
+    r.ask("git.remote.remove", json!({})).unwrap();
+    assert_eq!(kept(), (new, None));
 }
 
 #[test]

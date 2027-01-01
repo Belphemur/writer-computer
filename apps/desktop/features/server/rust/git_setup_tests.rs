@@ -338,7 +338,7 @@ fn the_key_is_added_with_the_users_own_login_and_no_login_reaches_the_server() {
     r.choose(SSH);
     let e = r.add(SSH, PUBLIC).unwrap_err();
     assert!(e.contains("not signed in"), "{e}");
-    assert!(r.recorded().is_empty());
+    assert_eq!(r.recorded()[0].title, None, "shown, so it may be added");
 
     r.sign_in("forge.test");
     // the forge of before is remembered for a while: a new look
@@ -413,7 +413,7 @@ fn a_key_is_added_only_to_the_repository_the_user_chose() {
     r.prepare(other, false);
     let e = r.add(other, PUBLIC).unwrap_err();
     assert!(e.contains("not the repository you chose"), "{e}");
-    assert_eq!((r.posts(), r.recorded().len()), (0, 0));
+    assert_eq!((r.posts(), r.recorded()[0].title.as_ref()), (0, None));
 
     // nothing was chosen since the app started: the user is asked, by the repository's name
     let forges = crate::features::state_of::<MockRuntime, Forges>(r.m.app.handle(), "server");
@@ -527,7 +527,7 @@ fn a_key_that_is_of_no_use_any_more_is_taken_off_its_forge() {
     // one the user added themselves is theirs to delete, and they are told until they say they know
     r.keep(OLD, None);
     let left = json!([{
-        "line": "Delete the deploy key on GitHub",
+        "line": "If you added the server's deploy key on GitHub, delete it",
         "page": "https://forge.test/ada/notes/settings/keys/new",
         "public": OLD
     }]);
@@ -598,6 +598,124 @@ fn a_remote_and_a_server_take_their_key_with_them_on_a_yes() {
         done["keysLeft"][0]["line"],
         "Delete the deploy key \u{201c}Writer: Studio\u{201d} on GitHub"
     );
-    let file = std::fs::read_to_string(store::path(&r.m.data())).unwrap();
-    assert!(!file.contains("AAAAC3Nz"), "{file}");
+    // and stays on record after its server, to be tried again and told of
+    let left = |dismissed: &[&str]| {
+        let args = json!({"dismissed": dismissed});
+        r.call("server_git_keys_left", args).unwrap()
+    };
+    assert_eq!(left(&[]), done["keysLeft"]);
+    assert_eq!(r.on_forge(), [PUBLIC]);
+    r.forge.instead.lock().clear();
+    assert_eq!(left(&[]), json!([]));
+    let file = || std::fs::read_to_string(store::path(&r.m.data())).unwrap();
+    assert!(r.on_forge().is_empty() && !file().contains("AAAAC3Nz"));
+    // one the user knows of is not said again
+    let by_hand = DeployKey {
+        site: "Forge".into(),
+        host: "elsewhere.test".into(),
+        owner: "ada".into(),
+        repo: "notes".into(),
+        public: OLD.into(),
+        title: None,
+    };
+    store::keep_deploy_key(&r.m.data(), "gone", by_hand).unwrap();
+    assert_eq!(left(&[]).as_array().unwrap().len(), 1);
+    assert_eq!(left(&[OLD]), json!([]));
+    assert!(!file().contains("AAAAC3N0"));
+}
+
+/// Another window gives the server a key while this one unlinks it, or asks it what is in use: that key
+/// is not one of those that go.
+#[test]
+fn a_key_that_comes_meanwhile_is_not_taken_away() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let r = Rig::new();
+    r.sign_in("forge.test");
+    let (data, forge) = (r.m.data(), r.forge.clone());
+    let host_id = store::find(&data, "host-1").unwrap().unwrap().host_id;
+    let comes = |cmd: &'static str| {
+        let (data, forge, host_id) = (data.clone(), forge.clone(), host_id.clone());
+        let act = move || {
+            let key = DeployKey {
+                site: "GitHub".into(),
+                host: "forge.test".into(),
+                owner: "ada".into(),
+                repo: "notes".into(),
+                public: PUBLIC.into(),
+                title: Some("Writer: Studio".into()),
+            };
+            store::keep_deploy_key(&data, &host_id, key).unwrap();
+            let there =
+                json!({"id": 9, "title": "Writer: Studio", "key": PUBLIC, "read_only": false});
+            forge.keys.lock().push(there);
+        };
+        let mut during = r.m.stub.during.lock().unwrap();
+        during.insert(cmd, Box::new(act));
+    };
+    let old = with_key(status(SSH, "forge.test", 2222, true), OLD);
+    for cmd in ["git.remote.remove", "git.status"] {
+        r.forge.keys.lock().clear();
+        for key in r.recorded() {
+            store::forget_deploy_key(&data, &host_id, &key.public).unwrap();
+        }
+        r.keep(OLD, Some("Writer: Studio"));
+        let alone = json!({"kind": "private", "sshReady": true});
+        r.on_server("git.status", old.clone());
+        r.on_server("git.remote.remove", alone.clone());
+        ask_in(&r.m.app, true, || {});
+        if cmd == "git.status" {
+            r.on_server("git.status", alone);
+            comes(cmd);
+            assert_eq!(r.tidy(&[]), json!([]));
+        } else {
+            comes(cmd);
+            let args = json!({"id": "host-1"});
+            let done = r.call("server_git_remove", args).unwrap();
+            assert_eq!(done["keysLeft"], json!([]), "{cmd}");
+        }
+        assert_eq!(r.on_forge(), [PUBLIC], "{cmd}");
+        assert_eq!(r.recorded().len(), 1, "{cmd}");
+    }
+}
+
+/// The key was copied and added on the forge, and the setup was given up before it was seen to work.
+#[test]
+fn a_key_that_was_shown_is_one_to_tell_of() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let r = Rig::new();
+    let id = json!({"id": "host-1"});
+    // a key file is to take over for another repository: the address is not the one of the key in use
+    let mut other = status(SSH, "forge.test", 2222, true);
+    other["ssh"]["nextKey"] =
+        json!({"source": "mounted", "public": OLD, "fingerprint": "SHA256:n"});
+    r.on_server("git.status", other);
+    r.call("server_git_view", id.clone()).unwrap();
+    assert!(r.recorded().is_empty());
+    r.on_server("git.status", status(SSH, "forge.test", 2222, false));
+    for _ in 0..2 {
+        r.call("server_git_view", id.clone()).unwrap();
+    }
+    assert_eq!(r.recorded().len(), 1, "once");
+    let alone = json!({"kind": "private", "sshReady": true});
+    r.on_server("git.remote.remove", alone.clone());
+    ask_in(&r.m.app, true, || {});
+    let done = r.call("server_git_remove", id.clone()).unwrap();
+    let line = done["keysLeft"][0]["line"].as_str().unwrap();
+    assert!(line.starts_with("If you added"), "{line}");
+    // signed in, the forge says whether it is there
+    r.on_server("git.status", alone);
+    r.sign_in("forge.test");
+    let forges = crate::features::state_of::<MockRuntime, Forges>(r.m.app.handle(), "server");
+    forges.unwrap().forget();
+    r.forge
+        .keys
+        .lock()
+        .push(json!({"id": 1, "title": "mine", "key": PUBLIC, "read_only": false}));
+    assert_eq!(r.tidy(&[]).as_array().unwrap().len(), 1);
+    assert_eq!(r.on_forge(), [PUBLIC], "the user's to delete");
+    r.forge.keys.lock().clear();
+    assert_eq!(r.tidy(&[]), json!([]));
+    assert!(r.recorded().is_empty());
 }

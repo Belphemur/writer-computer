@@ -7,7 +7,7 @@ import { create } from "zustand";
 import { errorMessage } from "@/lib/error-message";
 import { newestQuestion } from "@/lib/newest";
 import * as ipc from "../ipc";
-import { isBusy, isSettled } from "../lib/git-state";
+import { isBusy, isSettled, keyWaits } from "../lib/git-state";
 
 const ASK_AGAIN_MS = 1000;
 /** How many answers in a row may be missing before nobody asks any more. */
@@ -46,7 +46,7 @@ const newest = newestQuestion<string>();
 interface Watch {
   viewers: number;
   timer?: ReturnType<typeof setTimeout>;
-  /** The key the last tidying was for. */
+  /** The key the last tidying was for; none any more once another key came. */
   tidied: string | null;
 }
 const watches = new Map<string, Watch>();
@@ -78,6 +78,9 @@ function askAgainLater(id: string) {
 }
 
 function arrived(id: string, view: ipc.GitView) {
+  const watch = watches.get(id);
+  // a key that is given up for what worked before is one to tidy too
+  if (watch && keyWaits(view)) watch.tidied = null;
   patch(id, { view, readError: null, misses: 0 });
   askAgainLater(id);
 }

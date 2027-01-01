@@ -268,6 +268,44 @@ describe("the repository of a server", () => {
     expect(url().value).toBe(SSH);
   });
 
+  it("can be none by Next alone, which waits for nothing", async () => {
+    await open();
+    await click("next");
+    expect(ipc.gitSetup).not.toHaveBeenCalled();
+    type("");
+    const answer = later<GitView>(ipc.gitSetup);
+    onNext.mockImplementation(() => root.render(<></>));
+    await click("next");
+    expect(onNext).toHaveBeenCalledTimes(2);
+    expect(ipc.gitSetup.mock.calls[0]![1]).toMatchObject({ url: null, auth: null, name: "Ada" });
+    await answer.ok(view({ kind: "private", identityError: false }));
+    onNext.mockReset();
+    // one that is set up already is left as it is
+    ipc.gitSetup.mockClear();
+    await open(view({ kind: "private", identityError: false }));
+    type("");
+    await click("next");
+    expect(ipc.gitSetup).not.toHaveBeenCalled();
+  });
+
+  it("keeps the token in use while another one is entered, and an older server has one place", async () => {
+    ipc.secretsList.mockResolvedValue([{ name: "features.git.token", set: true }]);
+    ipc.secretEnter.mockResolvedValue(null);
+    for (const [sshReady, name] of [
+      [true, "features.git.token-next"],
+      [null, "features.git.token"],
+    ] as const) {
+      await open(
+        view({ kind: "private", remote: "github.com/ada/notes", auth: "token", sshReady }),
+      );
+      await click("change");
+      expect(button("token")!.textContent).toBe("Replace token…");
+      await click("token");
+      expect(ipc.secretEnter).toHaveBeenLastCalledWith("h1", name);
+      act(() => root.render(<></>));
+    }
+  });
+
   it("with a token goes over https, and waits for the token of the entry window", async () => {
     await open();
     await pick("token");
@@ -277,8 +315,8 @@ describe("the repository of a server", () => {
     expect(button("continue")!.disabled).toBe(true);
     ipc.secretEnter.mockResolvedValue(null);
     await click("token");
-    expect(ipc.secretEnter.mock.calls).toEqual([["h1", "features.git.token"]]);
-    ipc.secretsList.mockResolvedValue([{ name: "features.git.token", set: true }]);
+    expect(ipc.secretEnter.mock.calls).toEqual([["h1", "features.git.token-next"]]);
+    ipc.secretsList.mockResolvedValue([{ name: "features.git.token-next", set: true }]);
     await act(async () => entryDone());
     ipc.gitSetup.mockResolvedValue(view({ ...LINKED, kind: "private", auth: "token" }));
     await click("continue");
@@ -358,6 +396,18 @@ describe("a deploy key that waits", () => {
     await answer.ok({});
     expect(ipc.gitSetup).toHaveBeenCalledTimes(1);
     expect(text("[data-test=server-git-remote]")).toBe("github.com/ada/notes");
+  });
+
+  it("is checked too when everything that shows it was closed while it was added", async () => {
+    ipc.gitCanAdd.mockResolvedValue(true);
+    await open(waiting());
+    const answer = later<object>(ipc.gitKeyAdd);
+    ipc.gitSetup.mockResolvedValue(linked());
+    await click("add");
+    act(() => root.render(<></>));
+    await answer.ok({});
+    expect(ipc.gitSetup).toHaveBeenCalledTimes(1);
+    expect(ipc.gitSetup.mock.calls[0]![1]).toMatchObject({ url: SSH, hostKeys: [PRINT] });
   });
 
   it("is not checked when the user said no to adding it", async () => {
@@ -599,6 +649,31 @@ describe("a server that works", () => {
     await flush();
     expect(ipc.gitTidy).toHaveBeenLastCalledWith("h1", [left.public]);
     expect(at("[data-server-keys-left]")).toBeNull();
+  });
+
+  it("is tidied again when a key that waited is given up for what worked before", async () => {
+    const token = view({ kind: "private", ...LINKED, auth: "token" });
+    await open(token);
+    expect(ipc.gitTidy).toHaveBeenCalledTimes(1);
+    ipc.gitView.mockResolvedValue(waiting({}, {}, { ...LINKED, auth: "token" }));
+    await act(() => readGit("h1"));
+    expect(ipc.gitTidy).toHaveBeenCalledTimes(1);
+    ipc.gitView.mockResolvedValue(token);
+    await act(() => readGit("h1"));
+    expect(ipc.gitTidy).toHaveBeenCalledTimes(2);
+  });
+
+  it("is changed from its own address, not from the one of a repository with a longer name", async () => {
+    for (const [https, shown] of [
+      ["https://github.com/ada/notes-archive.git", "https://github.com/ada/notes"],
+      ["https://github.com/ada/notes.git", "https://github.com/ada/notes.git"],
+    ]) {
+      ipc.gitDefaults.mockResolvedValue({ ...DEFAULTS, https });
+      await open(view({ kind: "private", ...LINKED, auth: "token" }));
+      await click("change");
+      expect(url().value).toBe(shown);
+      act(() => root.render(<></>));
+    }
   });
 
   it("goes on with its job when the dialog closes, and the row says how it ended", async () => {

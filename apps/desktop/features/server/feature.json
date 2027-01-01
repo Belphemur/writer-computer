@@ -69,6 +69,7 @@
       "server_git_can_add",
       "server_git_key_add",
       "server_git_tidy",
+      "server_git_keys_left",
       "server_git_remove"
     ],
     "events": [

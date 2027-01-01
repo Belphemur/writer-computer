@@ -204,23 +204,31 @@ fn empty_defaults() -> GitDefaults {
     }
 }
 
-/// The remote of the vault at `root`, for its server.
-fn vault_defaults(forges: &Forges, root: &Path) -> GitDefaults {
-    let Ok(Some(repo)) = crate::git::Repo::open(root) else {
-        return empty_defaults();
+/// What to offer for a server: the remote of the vault at `root`, and who signs here.
+fn own_defaults(forges: &Forges, root: Option<&Path>) -> GitDefaults {
+    let opened = root.and_then(|root| Some((root, crate::git::Repo::open(root).ok()??)));
+    let mut out = opened
+        .as_ref()
+        .map_or_else(empty_defaults, |(root, _)| remote_defaults(forges, root));
+    let who = match &opened {
+        Some((_, repo)) => repo.identities().ok().map(|who| who.author),
+        None => crate::git::repo::global_identity(),
     };
+    if let Some(who) = who {
+        out.name = Some(who.name);
+        out.email = Some(who.email);
+    }
+    out
+}
+
+fn remote_defaults(forges: &Forges, root: &Path) -> GitDefaults {
     let url = crate::git::config_write::remote_url(root, REMOTE)
         .ok()
         .flatten();
     let url = url
         .and_then(|u| RemoteUrl::read(&u))
         .filter(|u| matches!(u.scheme, Scheme::Https | Scheme::Ssh));
-    let mut out = url.map_or_else(empty_defaults, |u| both_forms(forges, &u));
-    if let Ok(who) = repo.identities() {
-        out.name = Some(who.author.name);
-        out.email = Some(who.author.email);
-    }
-    out
+    url.map_or_else(empty_defaults, |u| both_forms(forges, &u))
 }
 
 /// The repository of the vault in this window, or `url` as it was typed.
@@ -241,7 +249,7 @@ pub async fn server_git_defaults<R: Runtime>(
             None => {
                 let window = app.state::<crate::state::AppState>().get(&label);
                 let root = window.and_then(|w| w.workspace_root.read().clone());
-                Ok(root.map_or_else(empty_defaults, |root| vault_defaults(&forges, &root)))
+                Ok(own_defaults(&forges, root.as_deref()))
             }
         }
     })
@@ -377,9 +385,40 @@ impl<'a, R: Runtime> Setup<'a, R> {
         chosen.insert(self.host.host_id.clone(), url);
     }
 
+    /// `status` as the page shows it. A key of the server's that is not on record gets there now,
+    /// before the user can copy it: one they add by hand, and then give up, is one to tell them of.
     fn view(&self, status: HostGitStatus) -> Result<GitView, AppError> {
-        let recorded = store::deploy_keys(&app_data(self.app)?, &self.host.host_id);
-        Ok(view_of(&self.forges, status, &recorded.map_err(io_err)?))
+        let mut recorded = self.recorded()?;
+        // (the address is the one of the key that is shown, and can be another one than the key in
+        // use has)
+        let shown = keys(&status).next();
+        let shown = shown.filter(|k| k.source == GitKeySource::Made);
+        let new = shown.filter(|key| !recorded.iter().any(|k| k.public == key.public.trim()));
+        if let Some(key) = new.and_then(|key| self.by_hand(&status, key)) {
+            let data = app_data(self.app)?;
+            store::keep_deploy_key(&data, &self.host.host_id, key.clone()).map_err(io_err)?;
+            recorded.push(key);
+        }
+        Ok(view_of(&self.forges, status, &recorded))
+    }
+
+    fn recorded(&self) -> Result<Vec<DeployKey>, AppError> {
+        store::deploy_keys(&app_data(self.app)?, &self.host.host_id).map_err(io_err)
+    }
+
+    /// The record of `key` for the repository of `status`, as one the user adds themselves.
+    fn by_hand(&self, status: &HostGitStatus, key: &HostGitKey) -> Option<DeployKey> {
+        let url = RemoteUrl::read(&status.ssh.as_ref()?.url)?;
+        let (owner, repo) = url.owner_repo()?;
+        let known = self.forges.known(&url);
+        Some(DeployKey {
+            site: known.map_or(url.host(), |k| &k.site).to_string(),
+            host: forge_hosts::web_host(&url),
+            owner: owner.to_string(),
+            repo: repo.to_string(),
+            public: key.public.trim().to_string(),
+            title: None,
+        })
     }
 }
 
@@ -669,20 +708,21 @@ pub struct KeyLeft {
 }
 
 /// Takes `keys` off their forges: those Writer added, with the user's login. What it could not take
-/// away, or the user added, is said.
-pub(super) fn take_away<R: Runtime>(app: &tauri::AppHandle<R>, keys: &[DeployKey]) -> Vec<KeyLeft> {
+/// away, or the user may have added and is not seen to be gone, is said.
+fn take_away<R: Runtime>(app: &tauri::AppHandle<R>, keys: &[DeployKey]) -> Vec<KeyLeft> {
     let Ok(forges) = forges_of(app) else {
         return keys.iter().map(|k| left(None, k)).collect();
     };
     let gone = |key: &DeployKey, url: &RemoteUrl| {
         let mut login = Login::default();
-        let at = forges.signed_in(url, &mut login);
-        let removed = key
-            .title
-            .as_ref()
-            .zip(at)
-            .map(|(title, at)| deploy_keys::remove(&*forges.http(), &at, title, &key.public));
-        matches!(removed, Some(Ok(Owner::Writer)))
+        let Some(at) = forges.signed_in(url, &mut login) else {
+            return false;
+        };
+        let (http, public) = (forges.http(), &key.public);
+        match &key.title {
+            Some(title) => deploy_keys::remove(&*http, &at, title, public) == Ok(Owner::Writer),
+            None => deploy_keys::is_there(&*http, &at, public) == Ok(false),
+        }
     };
     let mut out = Vec::new();
     for key in keys {
@@ -703,32 +743,64 @@ pub(super) fn take_away<R: Runtime>(app: &tauri::AppHandle<R>, keys: &[DeployKey
 }
 
 fn left(page: Option<String>, key: &DeployKey) -> KeyLeft {
-    let named = key
-        .title
-        .as_ref()
-        .map_or_else(String::new, |t| format!(" \u{201c}{t}\u{201d}"));
+    let site = &key.site;
     KeyLeft {
-        line: format!("Delete the deploy key{named} on {}", key.site),
+        line: match &key.title {
+            Some(t) => format!("Delete the deploy key \u{201c}{t}\u{201d} on {site}"),
+            // shown to the user: whether they added it is not known
+            None => format!("If you added the server's deploy key on {site}, delete it"),
+        },
         page,
         public: key.public.clone(),
     }
 }
 
-/// Takes `keys` off their forges and off the record. What is left stays on record, so that the user is
-/// told of it until they dismiss it.
-fn retire<R: Runtime>(s: &Setup<'_, R>, keys: &[DeployKey]) -> Result<Vec<KeyLeft>, AppError> {
-    let data = app_data(s.app)?;
-    let left = take_away(s.app, keys);
+/// Takes `keys` of the host `host_id` off their forges and then off the record. What is left stays on
+/// record, so that it is tried again and the user is told of it until they dismiss it.
+pub(super) fn retire<R: Runtime>(
+    app: &tauri::AppHandle<R>,
+    data: &Path,
+    host_id: &str,
+    keys: &[DeployKey],
+) -> Vec<KeyLeft> {
+    let left = take_away(app, keys);
     for key in keys {
-        if !left.iter().any(|l| l.public == key.public) {
-            store::forget_deploy_key(&data, &s.host.host_id, &key.public).map_err(io_err)?;
+        if left.iter().any(|l| l.public == key.public) {
+            continue;
+        }
+        if let Err(e) = store::forget_deploy_key(data, host_id, &key.public) {
+            // (it is off the forge: the next try finds that, and forgets it)
+            log::warn!(target: "server", "a deploy key was not taken off the record: {e}");
         }
     }
-    Ok(left)
+    left
 }
 
-/// Once the server works with a new key, or without one: those it had are taken off the forge. The
-/// key the user added by hand is kept on record, so that they are told of it when it is of no use.
+/// The keys that servers which are not here any more left on a forge: each is tried again, and those
+/// the user has to delete are said. `dismissed`: as for [`server_git_tidy`].
+#[tauri::command]
+pub async fn server_git_keys_left<R: Runtime>(
+    dismissed: Vec<String>,
+    app: tauri::AppHandle<R>,
+) -> Result<Vec<KeyLeft>, AppError> {
+    blocking(move || {
+        let data = app_data(&app)?;
+        let mut left = Vec::new();
+        for (host_id, keys) in store::orphan_keys(&data).map_err(io_err)? {
+            let (told, keys): (Vec<_>, Vec<_>) = keys
+                .into_iter()
+                .partition(|k| dismissed.contains(&k.public));
+            for key in told {
+                store::forget_deploy_key(&data, &host_id, &key.public).map_err(io_err)?;
+            }
+            left.extend(retire(&app, &data, &host_id, &keys));
+        }
+        Ok(left)
+    })
+    .await
+}
+
+/// Once the server works with a new key, or without one: those it had are taken off the forge.
 /// `dismissed`: the public halves of those they were told of and need to hear no more about.
 #[tauri::command]
 pub async fn server_git_tidy<R: Runtime>(
@@ -739,40 +811,20 @@ pub async fn server_git_tidy<R: Runtime>(
     blocking(move || {
         let s = Setup::of(&app, &id)?;
         let (data, host_id) = (app_data(&app)?, &s.host.host_id);
+        // read before the server is asked: a key that is made and recorded meanwhile is not an old one
+        let recorded = s.recorded()?;
         let status = s.status()?;
-        for key in store::deploy_keys(&data, host_id).map_err(io_err)? {
-            if dismissed.contains(&key.public) && !in_use(&status, &key) {
-                store::forget_deploy_key(&data, host_id, &key.public).map_err(io_err)?;
-            }
+        let mut old: Vec<DeployKey> = recorded
+            .into_iter()
+            .filter(|k| !in_use(&status, k))
+            .collect();
+        for key in old.extract_if(.., |k| dismissed.contains(&k.public)) {
+            store::forget_deploy_key(&data, host_id, &key.public).map_err(io_err)?;
         }
         if !settled(&status) {
             return Ok(Vec::new());
         }
-        let recorded = store::deploy_keys(&data, host_id).map_err(io_err)?;
-        let url = status
-            .ssh
-            .as_ref()
-            .and_then(|ssh| RemoteUrl::read(&ssh.url));
-        if let (Some(key), Some(url)) = (made_key(&status), &url) {
-            let is_new = !recorded.iter().any(|k| k.public == key.public.trim());
-            if let (true, Some((owner, repo))) = (is_new, url.owner_repo()) {
-                let known = s.forges.known(url);
-                let by_hand = DeployKey {
-                    site: known.map_or(url.host(), |k| &k.site).to_string(),
-                    host: forge_hosts::web_host(url),
-                    owner: owner.to_string(),
-                    repo: repo.to_string(),
-                    public: key.public.trim().to_string(),
-                    title: None,
-                };
-                store::keep_deploy_key(&data, host_id, by_hand).map_err(io_err)?;
-            }
-        }
-        let old: Vec<DeployKey> = recorded
-            .into_iter()
-            .filter(|k| !in_use(&status, k))
-            .collect();
-        retire(&s, &old)
+        Ok(retire(&app, &data, host_id, &old))
     })
     .await
 }
@@ -795,17 +847,18 @@ pub async fn server_git_remove<R: Runtime>(
         let s = Setup::of(&app, &id)?;
         let (data, host_id) = (app_data(&app)?, &s.host.host_id);
         connections_of(&app)?.check_free(&super::commands::operation_keys(&s.host))?;
-        let recorded = || store::deploy_keys(&data, host_id).map_err(io_err);
         let now = || {
             let status = s.status()?;
             Ok::<_, AppError>((status.remote, status.ssh.map(|ssh| ssh.url)))
         };
         let asked = now()?;
         let question =
-            questions::remove_remote(&s.host, asked.0.as_deref()).with_keys(&recorded()?);
+            questions::remove_remote(&s.host, asked.0.as_deref()).with_keys(&s.recorded()?);
         if ask(&s, question)? != Some(true) {
             return Ok(None);
         }
+        // those the server has until now: one that another window adds after it is not to go
+        let keys = s.recorded()?;
         // the yes was about the one that was named
         if now()? != asked {
             let line = "The server has another remote now. Look at it again.";
@@ -813,7 +866,7 @@ pub async fn server_git_remove<R: Runtime>(
         }
         let status = s.call("git.remote.remove")?;
         s.forges.chosen.lock().remove(host_id);
-        let keys_left = retire(&s, &recorded()?)?;
+        let keys_left = retire(&app, &data, host_id, &keys);
         let view = s.view(status)?;
         Ok(Some(RemoteRemoved { view, keys_left }))
     })
