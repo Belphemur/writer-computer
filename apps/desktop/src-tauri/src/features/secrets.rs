@@ -218,6 +218,17 @@ pub fn delete_with(store: &PluginSecrets, id: &str, key: &str) -> Result<(), App
     delete_in(store, all_manifests(), id, key)
 }
 
+/// [`delete_with`], if the secret still is `value` ([`PluginSecrets::feature_delete_value`]).
+pub fn delete_value_with(
+    store: &PluginSecrets,
+    id: &str,
+    key: &str,
+    value: &SecretValue,
+) -> Result<(), AppError> {
+    declared(all_manifests(), id, key)?;
+    store.feature_delete_value(key, value.expose()).map_err(io)
+}
+
 pub fn set_secret<R: Runtime>(
     app: &AppHandle<R>,
     id: &str,

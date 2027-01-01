@@ -52,8 +52,9 @@ export interface FeatureManifest {
    *  fragment stays out of the desktop schema and UI (SPECs/server-mode-spec.md 2.2). */
   hostOnly?: boolean;
   /** Every host feature says whether it starts an agent's program. Those children run in the host's
-   *  agent confinement, without its secrets; a feature that starts none, or whose children have a
-   *  sandbox of their own (`python`), says `false` (SPECs/server-mode-spec.md 2.2). */
+   *  agent confinement, which keeps its secrets from them as far as the machine allows (`host.info`
+   *  says which one is in force); a feature that starts none, or whose children have a sandbox of
+   *  their own (`python`), says `false` (SPECs/server-mode-spec.md 2.2, 5.4). */
   spawnsAgentChildren?: boolean;
   /** Activation events: `onStartup`, `onWorkspaceOpen`, `onFileKind:<kind>`, ... */
   activation?: string[];

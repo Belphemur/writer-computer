@@ -1386,6 +1386,18 @@ impl PluginSecrets {
         self.remove(key, Who::Feature)
     }
 
+    /// Deletes it if it still is `value`: one that was stored since is somebody's newer answer.
+    pub fn feature_delete_value(&self, key: &str, value: &str) -> Result<(), String> {
+        check_feature_key(key)?;
+        let mut g = self.cache.lock();
+        let mut next = self.loaded(&mut g)?.clone();
+        if next.secrets.get(key).is_none_or(|stored| stored != value) {
+            return Ok(());
+        }
+        next.forget(key);
+        self.commit(&mut g, next)
+    }
+
     /// Makes `values` the feature secrets whose key starts with `prefix`, in one write: each is
     /// stored, and any other is removed, but for one that `keep` names. `wanted` is asked last, right before the write (`false`: it
     /// was not, and nothing is written).

@@ -1206,6 +1206,21 @@ impl TransportError {
         TransportError::new(Kind::Other, line, String::new())
     }
 
+    /// Did the remote refuse the login itself, so that no other try with it can work? That is a 401 to a
+    /// request that had it, which git puts in these words of its own. [`Kind::Auth`] says less: a 403
+    /// is there too, where the remote knows the login and refuses this request (single sign-on or an
+    /// approval that is missing, no right on the repository, a limit), and so is a helper that gave
+    /// git no login. What the remote adds (`remote: …`) is anybody's text and is not read.
+    pub fn login_refused(&self) -> bool {
+        const SAID: [&str; 2] = ["authentication failed for", "returned error: 401"];
+        let of_git = |line: &str| !line.trim_start().starts_with("remote:");
+        self.kind == Kind::Auth
+            && self.details.lines().filter(|l| of_git(l)).any(|l| {
+                let line = l.to_ascii_lowercase();
+                SAID.iter().any(|said| line.contains(said))
+            })
+    }
+
     pub(super) fn new(kind: Kind, line: &str, details: String) -> TransportError {
         TransportError {
             kind,

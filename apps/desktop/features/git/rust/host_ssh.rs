@@ -10,7 +10,9 @@ use crate::control::protocol::{
     GitAuth, GitKeySource, GitSetupArgs, GitSshPrepareArgs, HostGitHostKey, HostGitKey, HostGitSsh,
     HostGitStep,
 };
-use crate::features::{secrets, Host};
+use crate::error::AppError;
+use crate::features::secrets::{self, SecretValue};
+use crate::features::Host;
 use crate::git::host::{self as engine_host, Route, ONLY_SHOWN};
 use crate::git::location::{self, Decided};
 use crate::git::remote_url::{self, RemoteUrl, Scheme};
@@ -183,16 +185,19 @@ impl Way {
         }
     }
 
-    /// The new token is the one in use, for the host of this way. The token goes first: the one before
-    /// is never for the new host.
-    fn take_token(&self, host: &dyn Host, root: &Path) -> Result<(), TransportError> {
-        let failed = || TransportError::line("The server could not keep the token");
-        let new = stored(host, vouch::NEXT_TOKEN)?.ok_or_else(failed)?;
+    /// `new` is the token in use, for the host of this way. The token goes first: the one before is
+    /// never for the new host.
+    fn take_token(
+        &self,
+        host: &dyn Host,
+        root: &Path,
+        new: &SecretValue,
+    ) -> Result<(), TransportError> {
         secrets::set_with(store(host)?, runtime::ID, vouch::TOKEN, new.expose())
-            .map_err(|_| failed())?;
+            .map_err(|_| no_token())?;
         state::set_token_host(root, self.url.https_host().map(String::from))
-            .map_err(|_| failed())?;
-        forget_new_token(host);
+            .map_err(|_| no_token())?;
+        drop_waiting(host, new);
         Ok(())
     }
 
@@ -218,7 +223,8 @@ impl Way {
                 Known::update(root, |k| k.url = None).map_err(told)?;
             }
             if self.new_token == NewToken::Now {
-                self.take_token(host, root).map_err(told)?;
+                let new = waiting_token(host).map_err(told)?;
+                self.take_token(host, root, &new).map_err(told)?;
             }
             return Ok(());
         };
@@ -271,8 +277,14 @@ impl Way {
             .ok_or_else(stopped)?
             .with_ssh_key(self.slot);
         let mut helper = sync::helper_for(host, root);
-        if self.new_token == NewToken::Checked {
-            exec = exec.with_vouch_ports(vouch::Ports::with_token(host, vouch::NEXT_TOKEN));
+        // what is asked with here is what is taken or dropped below, whatever is entered meanwhile
+        let checked = match self.new_token {
+            NewToken::Checked => Some(waiting_token(host)?),
+            NewToken::Now | NewToken::None => None,
+        };
+        if let Some(new) = &checked {
+            let new = SecretValue::new(new.expose().to_string());
+            exec = exec.with_vouch_ports(vouch::Ports::with_token(host, new));
             helper = std::env::current_exe().ok().map(|exe| Helper {
                 exe,
                 source: Source::Token,
@@ -294,17 +306,17 @@ impl Way {
         }
         .check_access(&step)
         .map_err(|e| {
-            // no other setup is to be tried with a login that was refused; any other failure says
-            // nothing of it, and it is there for another try
-            if self.new_token == NewToken::Checked && e.kind == transport::Kind::Auth {
-                forget_new_token(host);
+            // no other setup is to be tried with a login that was refused; any other failure, a 403
+            // among them, says nothing of it, and it is there for another try
+            if let Some(new) = checked.as_ref().filter(|_| e.login_refused()) {
+                drop_waiting(host, new);
             }
             sync::said(e, root, helper.as_ref())
         })?;
         match self.slot {
             None => {
-                if self.new_token == NewToken::Checked {
-                    self.take_token(host, root)?;
+                if let Some(new) = &checked {
+                    self.take_token(host, root, new)?;
                 }
                 forget(host, root);
                 Ok(())
@@ -373,7 +385,7 @@ fn store(host: &dyn Host) -> Result<&crate::plugin_secrets::PluginSecrets, Trans
     host.secrets().ok_or_else(not_kept)
 }
 
-fn stored(host: &dyn Host, name: &str) -> Result<Option<secrets::SecretValue>, TransportError> {
+fn stored(host: &dyn Host, name: &str) -> Result<Option<SecretValue>, TransportError> {
     secrets::secret_with(store(host)?, runtime::ID, name).map_err(|_| not_kept())
 }
 
@@ -382,7 +394,7 @@ fn secret(slot: Slot) -> &'static str {
     slot.secret().unwrap_or_default()
 }
 
-fn save(host: &dyn Host, slot: Slot, key: &secrets::SecretValue) -> Result<(), TransportError> {
+fn save(host: &dyn Host, slot: Slot, key: &SecretValue) -> Result<(), TransportError> {
     secrets::set_with(store(host)?, runtime::ID, secret(slot), key.expose()).map_err(|_| not_kept())
 }
 
@@ -390,13 +402,37 @@ fn drop_secret(host: &dyn Host, slot: Slot) {
     drop_named(host, secret(slot));
 }
 
-/// The token that was to be the next one is not wanted any more.
+fn no_token() -> TransportError {
+    TransportError::line("The server could not keep the token")
+}
+
+/// The token that is to take the place of the one in use.
+fn waiting_token(host: &dyn Host) -> Result<SecretValue, TransportError> {
+    stored(host, vouch::NEXT_TOKEN)?.ok_or_else(no_token)
+}
+
+/// The token that was to be the next one is not wanted any more, whichever it is.
 pub(super) fn forget_new_token(host: &dyn Host) {
     drop_named(host, vouch::NEXT_TOKEN);
 }
 
+/// `token` waits no longer: it was taken or refused. One that was entered since goes on waiting.
+fn drop_waiting(host: &dyn Host, token: &SecretValue) {
+    let name = vouch::NEXT_TOKEN;
+    dropped(
+        name,
+        store(host).map(|s| secrets::delete_value_with(s, runtime::ID, name, token)),
+    );
+}
+
 fn drop_named(host: &dyn Host, name: &str) {
-    let done = store(host).map(|s| secrets::delete_with(s, runtime::ID, name));
+    dropped(
+        name,
+        store(host).map(|s| secrets::delete_with(s, runtime::ID, name)),
+    );
+}
+
+fn dropped(name: &str, done: Result<Result<(), AppError>, TransportError>) {
     if !matches!(done, Ok(Ok(()))) {
         log::warn!(target: "git", "git: {name} was not removed from the secret store");
     }
