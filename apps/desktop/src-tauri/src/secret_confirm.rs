@@ -129,11 +129,13 @@ pub fn replace_values(confirm: &dyn Confirm, names: &[String]) -> Result<(), Str
     ask_to(confirm, "Replace", message)
 }
 
-/// Secrets that go to the paired server `server`: `count` of them, of which `replaced` have a value
-/// there. Always asked: its agent may use them.
+/// Secrets that go to the paired server `(its name, its address)`, as two can have one name: `count`
+/// of them, of which `replaced` have a value there. Always asked: its agent may use them, a new one in
+/// every project, a replaced one where it could before and for the chats that wait for it
+/// (`plugin_secrets::ImportFor::Agent`).
 pub fn send_to_server(
     confirm: &dyn Confirm,
-    server: &str,
+    (server, address): (&str, &str),
     count: usize,
     replaced: usize,
 ) -> Result<(), String> {
@@ -141,13 +143,21 @@ pub fn send_to_server(
         1 => ("1 secret".to_string(), "it"),
         n => (format!("{n} secrets"), "them"),
     };
+    let reach = match count - replaced {
+        0 => them.to_string(),
+        _ if replaced == 0 => format!("{them} in every project"),
+        _ => "the new ones in every project".into(),
+    };
     let over = match replaced {
         0 => String::new(),
-        1 => " 1 is replaced.".into(),
-        n => format!(" {n} are replaced."),
+        1 => " 1 is replaced and keeps any project limit; a chat waiting for it can use it too."
+            .into(),
+        n => format!(
+            " {n} are replaced and keep any project limit; a chat waiting for one can use it too."
+        ),
     };
     let message = format!(
-        "Send {secrets} to {}? Its agent can use {them} in every project.{over}",
+        "Send {secrets} to {} at {address}? Its agent can use {reach}.{over}",
         quoted(server)
     );
     ask_to(confirm, "Send", message)
@@ -530,18 +540,21 @@ mod tests {
     #[test]
     fn sending_to_a_server_is_always_asked_and_says_what_its_agent_gets() {
         let (no, yes) = (fake(false), fake(true));
-        assert_eq!(send_to_server(&no, "Box", 1, 0).unwrap_err(), DECLINED);
-        send_to_server(&yes, "Home \"x\"", 4, 2).unwrap();
-        send_to_server(&yes, "Box", 1, 1).unwrap();
+        let to = ("Box", "box:8443");
+        assert_eq!(send_to_server(&no, to, 1, 0).unwrap_err(), DECLINED);
+        send_to_server(&yes, ("Home \"x\"", "10.0.0.2:1"), 4, 2).unwrap();
+        send_to_server(&yes, to, 1, 1).unwrap();
+        send_to_server(&yes, to, 3, 3).unwrap();
         assert_eq!(
             no.asked.lock()[0],
-            "Send 1 secret to \"Box\"? Its agent can use it in every project."
+            "Send 1 secret to \"Box\" at box:8443? Its agent can use it in every project."
         );
         assert_eq!(
             *yes.asked.lock(),
             [
-                r#"Send 4 secrets to "Home \"x\""? Its agent can use them in every project. 2 are replaced."#,
-                "Send 1 secret to \"Box\"? Its agent can use it in every project. 1 is replaced."
+                r#"Send 4 secrets to "Home \"x\"" at 10.0.0.2:1? Its agent can use the new ones in every project. 2 are replaced and keep any project limit; a chat waiting for one can use it too."#,
+                "Send 1 secret to \"Box\" at box:8443? Its agent can use it. 1 is replaced and keeps any project limit; a chat waiting for it can use it too.",
+                "Send 3 secrets to \"Box\" at box:8443? Its agent can use them. 3 are replaced and keep any project limit; a chat waiting for one can use it too."
             ]
         );
     }

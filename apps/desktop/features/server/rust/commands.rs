@@ -555,6 +555,16 @@ pub(crate) fn maybe_stored() -> &'static str {
     &codes.maybe_stored
 }
 
+/// Why a write to a server failed, for the person. A write the server may have done begins with
+/// [`maybe_stored`], so nobody is told that it was not.
+pub(super) fn write_failed(error: ControlError) -> String {
+    if error.may_be_done() {
+        format!("{}: {}", maybe_stored(), error.message)
+    } else {
+        error.message
+    }
+}
+
 /// A server as it was when something for it began: a value typed, printed or exported later goes to
 /// this address, with this certificate, or nowhere. The record can be rewritten meanwhile by
 /// anything that runs in the main window, so it is never resolved again by its id alone.
@@ -650,8 +660,7 @@ impl Target {
     }
 
     /// Send a value that was given for this server: refused when the record names another one now.
-    /// A server that did not answer in time may have stored it: that error begins with
-    /// [`maybe_stored`], so nobody is told that it was not.
+    /// The error is [`write_failed`]'s.
     fn send_value<R: Runtime, A: Serialize>(
         &self,
         app: &tauri::AppHandle<R>,
@@ -662,12 +671,7 @@ impl Target {
         self.unchanged(app)?
             .call_typed::<serde_json::Value, _>(limit, cmd, Some(args))
             .map(|_| ())
-            .map_err(|e| {
-                AppError::Refused(match e.code {
-                    ControlErrorCode::Timeout => format!("{}: {}", maybe_stored(), e.message),
-                    _ => e.message,
-                })
-            })
+            .map_err(|e| AppError::Refused(write_failed(e)))
     }
 }
 

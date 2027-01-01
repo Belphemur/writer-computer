@@ -214,6 +214,9 @@ pub struct Ctx<'a> {
 /// A request, and how far it is.
 struct Open {
     request: Request,
+    /// Other windows that asked for the same server while this one was open: they hear what the opener
+    /// does.
+    joined: Vec<String>,
     /// Work is under way (a save, a file dialog): its result settles the request, also after a cancel.
     busy: bool,
     /// The window was cancelled or closed during the work.
@@ -221,6 +224,25 @@ struct Open {
     /// The file an import chose, and what the page was shown of it once its password opened it.
     file: Option<Arc<[u8]>>,
     previewed: Option<transfer::Previewed>,
+}
+
+impl Open {
+    fn new(request: Request) -> Self {
+        Self {
+            request,
+            joined: Vec::new(),
+            busy: false,
+            cancelled: false,
+            file: None,
+            previewed: None,
+        }
+    }
+
+    /// Every window that hears how it ends.
+    fn openers(&self) -> Vec<String> {
+        let opener = std::iter::once(&self.request.opener);
+        opener.chain(&self.joined).cloned().collect()
+    }
 }
 
 /// The windows that are open and what each was opened for.
@@ -260,32 +282,36 @@ impl Entries {
         for l in &stale {
             cancel_in(&mut open, l);
         }
-        open.insert(
-            label,
-            Open {
-                request,
-                busy: false,
-                cancelled: false,
-                file: None,
-                previewed: None,
-            },
-        );
+        open.insert(label, Open::new(request));
         stale
     }
 
-    /// The window `opener` has open or is opening, else the one anybody has open to send to the
-    /// server of `purpose`.
-    pub fn open_for(&self, opener: &str, purpose: &Purpose) -> Option<String> {
-        let server = purpose.receiver().map(|to| &to.id);
-        let open = self.open.lock();
+    /// Registers `request` for the window `label`, unless its opener has a window open or is opening
+    /// one, or anybody has for the same server: then that one's label is returned, and its opener and
+    /// this one both hear how it ends. One step, so of two that ask at once one opens it. A window that
+    /// was cancelled is not one of them, also while its question is still up: a yes to it sends nothing.
+    pub fn open_for(&self, label: String, request: Request) -> Option<String> {
+        let server = request.purpose.receiver().map(|to| to.id.clone());
+        let mut open = self.open.lock();
         let find = |is_it: &dyn Fn(&Request) -> bool| {
             open.iter()
                 .find(|(_, o)| !o.cancelled && is_it(&o.request))
                 .map(|(label, _)| label.clone())
         };
-        find(&|r| r.opener == opener).or_else(|| {
-            find(&|r| server.is_some() && r.purpose.receiver().map(|to| &to.id) == server)
-        })
+        let found = find(&|r| r.opener == request.opener).or_else(|| {
+            let of = |r: &Request| r.purpose.receiver().map(|to| to.id.clone());
+            find(&|r| server.is_some() && of(r) == server)
+        });
+        let Some(found) = found else {
+            open.insert(label, Open::new(request));
+            return None;
+        };
+        if let Some(entry) = open.get_mut(&found) {
+            if !entry.openers().contains(&request.opener) {
+                entry.joined.push(request.opener);
+            }
+        }
+        Some(found)
     }
 
     /// Starts one piece of work for the window `label`: `accept` takes what it needs from the
@@ -314,11 +340,11 @@ impl Entries {
         label: &str,
         done: bool,
         keep: impl FnOnce(&mut Open),
-    ) -> Result<Option<Request>, String> {
+    ) -> Result<Option<Open>, String> {
         let mut open = self.open.lock();
         let mut entry = open.remove(label).ok_or(GONE)?;
         if done || entry.cancelled {
-            return Ok(Some(entry.request));
+            return Ok(Some(entry));
         }
         entry.busy = false;
         keep(&mut entry);
@@ -327,7 +353,7 @@ impl Entries {
     }
 
     /// [`Entries::end`] for work that closes the window when it did what was asked (`Ok(Some)`).
-    /// `Ok(None)` changed nothing. A failure keeps the window asking, or is told to the opener as
+    /// `Ok(None)` changed nothing. A failure keeps the window asking, or is told to its openers as
     /// `failed` when the window is no longer there to show it.
     fn settle<T>(
         &self,
@@ -335,14 +361,16 @@ impl Entries {
         result: Result<Option<T>, String>,
         ctx: &Ctx<'_>,
         failed: impl FnOnce(String) -> Failed,
-    ) -> Result<Option<(T, Request)>, String> {
+    ) -> Result<Option<(T, Open)>, String> {
         let over = self.end(label, matches!(result, Ok(Some(_))), |_| {})?;
         match (result, over) {
-            (Ok(Some(what)), Some(request)) => Ok(Some((what, request))),
+            (Ok(Some(what)), Some(open)) => Ok(Some((what, open))),
             (Ok(_), _) => Ok(None),
-            (Err(message), Some(request)) => {
+            (Err(message), Some(open)) => {
                 let failed = failed(message);
-                (ctx.failed)(&request.opener, &failed);
+                for opener in open.openers() {
+                    (ctx.failed)(&opener, &failed);
+                }
                 Err(failed.message)
             }
             (Err(message), None) => Err(message),
@@ -456,9 +484,9 @@ impl Entries {
             name: Some(name.clone()),
             message,
         })?;
-        let (replaced, request) = settled.ok_or(GONE)?;
+        let (replaced, open) = settled.ok_or(GONE)?;
         let saved = Saved { name, replaced };
-        (request.done)(&saved);
+        (open.request.done)(&saved);
         Ok(saved)
     }
 

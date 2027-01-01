@@ -2,7 +2,7 @@
 //! desktop cannot. The desktop's side of it: `features/server/rust/secret_send_tests.rs`.
 
 use super::*;
-use crate::control::secrets_import::{SecretsImportArgs, SecretsImportReply, TIMEOUT};
+use crate::control::secrets_import::{self, SecretsImportArgs, SecretsImportReply, TIMEOUT};
 use crate::plugin_secrets::SecretValues;
 use crate::secret_export::{seal_cheaply, sealed_by_hand, Password};
 use std::collections::BTreeMap;
@@ -43,6 +43,29 @@ async fn paired(setup: &Setup, device: &str) -> ControlClient {
         Ok(Connected::Welcome { client, .. }) => client,
         other => panic!("expected Welcome: {other:?}"),
     }
+}
+
+fn pair(setup: &Setup, device: &str) {
+    devices::add(&setup.data_dir, device, "Desk", &devices::new_token(), 1).unwrap();
+}
+
+/// The import past the wire, on this thread: `over` is asked before the key is made and before the
+/// write.
+fn import(
+    setup: &Setup,
+    file: &str,
+    agreed: Option<&SecretsImportReply>,
+    over: &dyn Fn() -> Option<IpcError>,
+) -> Result<SecretsImportReply, IpcError> {
+    let args = crate::ipc::protocol::from_wire(args(file, agreed)).unwrap();
+    secrets_import::import(&*setup.test_host, args, over)
+}
+
+fn projects(setup: &Setup) -> BTreeMap<String, Option<Vec<String>>> {
+    let entries = setup.store().list_entries().unwrap().into_iter();
+    entries
+        .map(|entry| (entry.id, entry.agent_projects))
+        .collect()
 }
 
 impl Setup {
@@ -130,6 +153,30 @@ fn what_the_person_was_not_shown_is_refused_with_the_new_plan() {
             assert!(done.applied, "{why}");
             setup.shutdown().await;
         }
+    });
+}
+
+/// It said "Replaces B", which one project used, and B was deleted since: adding it gives it to every
+/// project, so that is shown first.
+#[test]
+fn a_replaced_secret_that_is_gone_is_not_added_unseen() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let store = setup.store();
+        store
+            .host_agent_set("B", "first-value", Some("/vault/W"))
+            .unwrap();
+        let mut desk = paired(&setup, "desk-1").await;
+        let file = file_of(&[("B", SENTINEL)]);
+        let shown = reply(desk.call(CMD, args(&file, None)).await.unwrap());
+        assert_eq!(shown.replaced, ["B"]);
+        store.user_delete("B").unwrap();
+        let now = reply(desk.call(CMD, args(&file, Some(&shown))).await.unwrap());
+        assert!(!now.applied && now.added == ["B"]);
+        assert!(store.list_ids().unwrap().is_empty());
+        let done = reply(desk.call(CMD, args(&file, Some(&now))).await.unwrap());
+        assert!(done.applied);
+        setup.shutdown().await;
     });
 }
 
@@ -262,12 +309,148 @@ fn an_unpaired_or_revoked_desktop_imports_nothing() {
     });
 }
 
+/// Its time is over while it waits for its turn, or by the time it would write: no key is made in the
+/// first case, and nothing is stored or answered in either.
+#[test]
+fn a_late_import_writes_nothing_and_answers_nobody() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host = &setup.test_host;
+        host.set_pending_secret_target("A", "chat-a", "req-a", "/vault/A");
+        let file = file_of(&[("A", SENTINEL)]);
+        let plan = import(&setup, &file, None, &|| None).unwrap();
+        for late_at in [1, 2] {
+            let made = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen = made.clone();
+            crate::secret_export::MEANWHILE.set(Some(Box::new(move || seen.set(true))));
+            let asked = std::cell::Cell::new(0);
+            let over = || {
+                asked.set(asked.get() + 1);
+                let late = || IpcError::new(ErrorCode::Timeout, "late");
+                (asked.get() >= late_at).then(late)
+            };
+            let error = import(&setup, &file, Some(&plan), &over).unwrap_err();
+            crate::secret_export::MEANWHILE.take();
+            assert_eq!((error.code, asked.get()), (ErrorCode::Timeout, late_at));
+            assert_eq!(made.get(), late_at == 2, "the key");
+            assert!(setup.store().list_ids().unwrap().is_empty());
+            assert!(host.answered_secrets().is_empty());
+        }
+        setup.shutdown().await;
+    });
+}
+
+/// What ends an import: its own time, or the revoke of the desktop that asked, whatever id it has now.
+#[test]
+fn an_import_is_over_with_its_time_or_its_pairing() {
+    rt().block_on(async {
+        let setup = setup().await;
+        pair(&setup, "desk-1");
+        let over = |began, device: &str| {
+            secrets_import::over(began, &setup.data_dir, device).map(|error| error.code)
+        };
+        let now = std::time::Instant::now();
+        assert_eq!(over(now, "desk-1"), None);
+        let before = now.checked_sub(TIMEOUT).unwrap();
+        assert_eq!(over(before, "desk-1"), Some(ErrorCode::Timeout));
+        assert_eq!(over(now, "desk-2"), Some(ErrorCode::Unauthorized));
+        devices::revoke(&setup.data_dir, "desk-1").unwrap();
+        assert_eq!(over(now, "desk-1"), Some(ErrorCode::Unauthorized));
+        setup.shutdown().await;
+    });
+}
+
+/// Revoked while the key is made: the import that was accepted stores nothing. The command asks that
+/// too, not only the connection.
+#[test]
+fn a_revoke_stops_an_import_that_runs() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host = &setup.test_host;
+        host.set_pending_secret_target("A", "chat-a", "req-a", "/vault/A");
+        pair(&setup, "desk-1");
+        let file = file_of(&[("A", SENTINEL)]);
+        let began = std::time::Instant::now();
+        let over = || secrets_import::over(began, &setup.data_dir, "desk-1");
+        let plan = import(&setup, &file, None, &over).unwrap();
+        let data = setup.data_dir.clone();
+        crate::secret_export::MEANWHILE.set(Some(Box::new(move || {
+            devices::revoke(&data, "desk-1").unwrap();
+        })));
+        let error = import(&setup, &file, Some(&plan), &over).unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unauthorized);
+        let args = args(&file, Some(&plan));
+        let error = call_cmd(&setup, CMD, "desk-1", args).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::Unauthorized);
+        assert!(setup.store().list_ids().unwrap().is_empty());
+        assert!(host.answered_secrets().is_empty());
+        setup.shutdown().await;
+    });
+}
+
+/// A chat that begins to wait during the write is answered too, and can use what it is told is saved:
+/// one that has a list of projects gains its.
+#[test]
+fn a_chat_that_begins_to_wait_during_the_write_can_use_the_secret() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let host = &setup.test_host;
+        host.set_pending_secret_target("LISTED", "chat-a", "req-a", "/vault/A");
+        setup
+            .store()
+            .host_agent_set("LISTED", "old-value-1", Some("/vault/W"))
+            .unwrap();
+        let file = file_of(&[("LISTED", SENTINEL), ("NEW", "new-value-1")]);
+        let plan = import(&setup, &file, None, &|| None).unwrap();
+        let asked = std::cell::Cell::new(0);
+        let over = || {
+            asked.set(asked.get() + 1);
+            if asked.get() == 2 {
+                host.set_pending_secret_target("LISTED", "chat-b", "req-b", "/vault/B");
+                host.set_pending_secret_target("NEW", "chat-b", "req-c", "/vault/B");
+                host.set_pending_secret_target("ELSE", "chat-b", "req-d", "/vault/B");
+            }
+            None
+        };
+        assert!(import(&setup, &file, Some(&plan), &over).unwrap().applied);
+        let mut answered = host.answered_secrets();
+        answered.sort();
+        assert_eq!(answered, ["LISTED", "NEW"]);
+        let listed = ["/vault/A", "/vault/B", "/vault/W"].map(String::from);
+        assert_eq!(projects(&setup)["LISTED"], Some(listed.to_vec()));
+        assert_eq!(projects(&setup)["NEW"], None);
+        assert_eq!(host.pending_secret_names(), ["ELSE"]);
+        setup.shutdown().await;
+    });
+}
+
+/// The same for one typed secret (`secrets.put`): who began to wait after it was stored can use it.
+#[test]
+fn whoever_is_answered_can_use_the_secret() {
+    rt().block_on(async {
+        let setup = setup().await;
+        let (host, store) = (&setup.test_host, setup.store());
+        store
+            .host_agent_set("LISTED", SENTINEL, Some("/vault/A"))
+            .unwrap();
+        let answer = || commands::answer_waiting(&**host, store, "LISTED").unwrap();
+        assert!(!answer(), "nobody waits");
+        host.set_pending_secret_target("LISTED", "chat-b", "req-b", "/vault/B");
+        assert!(answer());
+        assert_eq!(host.answered_secrets(), ["LISTED"]);
+        let both = ["/vault/A", "/vault/B"].map(String::from);
+        assert_eq!(projects(&setup)["LISTED"], Some(both.to_vec()));
+        setup.shutdown().await;
+    });
+}
+
 /// An imported secret answers the chats that wait for it, as one typed for them does: a new one works
 /// in every project, one with a list of projects gains theirs. A skipped one answers nobody.
 #[test]
 fn an_import_answers_the_chats_that_wait_for_its_secrets() {
     rt().block_on(async {
         let setup = setup().await;
+        pair(&setup, "desk-1");
         let host = &setup.test_host;
         host.set_pending_secret_target("LISTED", "chat-a", "req-a", "/vault/A");
         host.set_pending_secret_target("LISTED", "chat-b", "req-b", "/vault/B");
@@ -290,13 +473,7 @@ fn an_import_answers_the_chats_that_wait_for_its_secrets() {
         let mut answered = host.answered_secrets();
         answered.sort();
         assert_eq!(answered, ["LISTED", "NEW"]);
-        let projects: BTreeMap<_, _> = setup
-            .store()
-            .list_entries()
-            .unwrap()
-            .into_iter()
-            .map(|entry| (entry.id, entry.agent_projects))
-            .collect();
+        let projects = projects(&setup);
         let listed = ["/vault/A", "/vault/B", "/vault/W"].map(String::from);
         assert_eq!(projects["LISTED"], Some(listed.to_vec()));
         assert_eq!(projects["NEW"], None);
@@ -332,5 +509,7 @@ fn the_vectors_are_a_look_and_an_agreed_import() {
     assert!(write.apply);
     let plan = reply(plan);
     assert_eq!(write.agreed, plan.readers);
-    assert!(plan.replaced.iter().eq(plan.readers.keys()));
+    let mut stored = [plan.added, plan.replaced].concat();
+    stored.sort();
+    assert!(stored.iter().eq(plan.readers.keys()));
 }

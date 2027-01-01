@@ -83,6 +83,8 @@ pub enum Error {
     NewerWriter,
     /// The two cannot be told apart, and neither can a file somebody made up.
     WrongPasswordOrDamaged,
+    /// Whoever asked did not want it any more ([`open_while`]).
+    GivenUp,
 }
 
 impl std::fmt::Display for Error {
@@ -100,6 +102,7 @@ impl std::fmt::Display for Error {
             Error::NotAnExport => f.write_str("This is not a Writer export"),
             Error::NewerWriter => f.write_str("Made by a newer Writer"),
             Error::WrongPasswordOrDamaged => f.write_str("Wrong password or damaged file"),
+            Error::GivenUp => f.write_str("The file was not opened"),
         }
     }
 }
@@ -226,7 +229,7 @@ fn seal_with(
     })
     .map_err(|_| Error::NotPortable)?;
     let params = cost.params().ok_or(Error::NotPortable)?;
-    let key = derive(password, &salt, params).ok_or(Error::NotPortable)?;
+    let key = derive(password, &salt, params, &|| true).map_err(|_| Error::NotPortable)?;
     let sealed = encrypt(&key, &nonce, header.as_bytes(), &text).ok_or(Error::NotPortable)?;
     let file = format!("{header}\n{}", STANDARD.encode(sealed));
     // never a file that `open` would refuse
@@ -238,9 +241,19 @@ fn seal_with(
 
 /// The secrets in `file`, every one of which a store takes ([`check_portable`]).
 pub fn open(file: &[u8], password: &Password) -> Result<SecretValues, Error> {
+    open_while(file, password, &|| true)
+}
+
+/// [`open`] unless `wanted` says no when its turn to make the key comes: a server takes a file from
+/// more than one computer at a time, and each can give up while it waits.
+pub fn open_while(
+    file: &[u8],
+    password: &Password,
+    wanted: &dyn Fn() -> bool,
+) -> Result<SecretValues, Error> {
     let file = read(file)?;
-    let text = derive(password, &file.salt, file.params)
-        .and_then(|key| decrypt(&key, &file.nonce, file.header, &file.sealed))
+    let key = derive(password, &file.salt, file.params, wanted)?;
+    let text = decrypt(&key, &file.nonce, file.header, &file.sealed)
         .ok_or(Error::WrongPasswordOrDamaged)?;
     // a parse error could quote a value: it is dropped here
     let contents: Contents =
@@ -308,10 +321,18 @@ where
 }
 
 /// Argon2id of the password: both halves of the cipher's key. One at a time in the process, as each
-/// takes its memory for the whole time.
-fn derive(password: &Password, salt: &[u8; 16], params: Params) -> Option<Key<Aes256SivAead>> {
+/// takes its memory for the whole time. `wanted` is asked when the turn comes.
+fn derive(
+    password: &Password,
+    salt: &[u8; 16],
+    params: Params,
+    wanted: &dyn Fn() -> bool,
+) -> Result<Key<Aes256SivAead>, Error> {
     static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
     let _turn = ONE_AT_A_TIME.lock();
+    if !wanted() {
+        return Err(Error::GivenUp);
+    }
     #[cfg(test)]
     {
         tests::DERIVED.set(tests::DERIVED.get() + 1);
@@ -322,8 +343,8 @@ fn derive(password: &Password, salt: &[u8; 16], params: Params) -> Option<Key<Ae
     let mut key = Key::<Aes256SivAead>::default();
     Argon2::new(Algorithm::Argon2id, KDF_VERSION, params)
         .hash_password_into(password.0.as_bytes(), salt, &mut key)
-        .ok()?;
-    Some(key)
+        .map_err(|_| Error::WrongPasswordOrDamaged)?;
+    Ok(key)
 }
 
 fn encrypt(
@@ -389,7 +410,7 @@ pub(crate) fn sealed_by_hand(text: &str, password: &Password) -> String {
     let file = seal_cheaply(&one, password);
     let header = file.split_once('\n').unwrap().0;
     let read = read(file.as_bytes()).unwrap();
-    let key = derive(password, &read.salt, read.params).unwrap();
+    let key = derive(password, &read.salt, read.params, &|| true).unwrap();
     let sealed = encrypt(&key, &read.nonce, header.as_bytes(), text.as_bytes()).unwrap();
     format!("{header}\n{}", STANDARD.encode(sealed))
 }
@@ -441,7 +462,13 @@ mod tests {
         let v = &vectors()["raw"];
         let text = |k: &str| v[k].as_str().unwrap();
         let password = Password::typed(text("password"));
-        let key = derive(&password, &hex(&v["salt"]), Cost::NEW.params().unwrap()).unwrap();
+        let key = derive(
+            &password,
+            &hex(&v["salt"]),
+            Cost::NEW.params().unwrap(),
+            &|| true,
+        )
+        .unwrap();
         assert_eq!(key.as_slice(), hex::<64>(&v["key"]));
         let (header, plain) = (text("header").as_bytes(), text("text").as_bytes());
         let nonce = hex(&v["nonce"]);

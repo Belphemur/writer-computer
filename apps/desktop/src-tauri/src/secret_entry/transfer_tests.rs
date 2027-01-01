@@ -95,8 +95,10 @@ impl World {
     }
 
     fn import(&self) -> Result<Import, String> {
-        let (import, opener) = self.with(|ctx| self.entries.import(W, ctx))?;
-        assert_eq!(opener, "main");
+        let (import, openers) = self.with(|ctx| self.entries.import(W, ctx))?;
+        if matches!(import, Import::Done(_)) {
+            assert_eq!(openers, ["main"]);
+        }
         Ok(import)
     }
 
@@ -575,24 +577,33 @@ fn a_window_does_only_what_it_was_opened_for() {
 #[test]
 fn the_window_an_opener_has_open_is_found_again() {
     let w = World::new();
-    let open_for = |opener| w.entries.open_for(opener, &Purpose::Export);
-    assert_eq!(open_for("main"), None);
-    w.open(Purpose::Export);
-    assert_eq!(open_for("main").as_deref(), Some(W));
-    assert_eq!(open_for("w-2"), None);
-    w.entries.cancel(W);
-    assert_eq!(open_for("main"), None);
+    let open_for = |label: &str, opener: &str| {
+        let request = Request::transfer(Purpose::Export, opener.into());
+        w.entries.open_for(label.into(), request)
+    };
+    assert_eq!(open_for("a", "main"), None);
+    assert_eq!(open_for("b", "main").as_deref(), Some("a"));
+    assert!(w.entries.is_open("a") && !w.entries.is_open("b"));
+    assert_eq!(open_for("c", "w-2"), None);
+    w.entries.cancel("a");
+    assert_eq!(open_for("d", "main"), None);
 }
 
 // ----- to a paired server -----
+
+/// One call that reached a server, and what it could read in it.
+struct Got {
+    password: String,
+    write: bool,
+    values: std::collections::BTreeMap<String, String>,
+}
 
 /// A paired server in memory: its own store, opened as `control::secrets_import` does, and what
 /// reached it.
 #[derive(Default)]
 struct Paired {
     store: Mutex<Option<PluginSecrets>>,
-    /// (the password, whether it was to write).
-    got: Mutex<Vec<(String, bool)>>,
+    got: Mutex<Vec<Got>>,
     /// Runs in a call, before it is answered; the argument: it is the write.
     during: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
     fails: Mutex<Option<String>>,
@@ -600,15 +611,18 @@ struct Paired {
 
 impl Paired {
     fn import(&self, sealed: &Sealed, agreed: Option<&ImportPlan>) -> Result<Import, String> {
-        let password = sealed.password().expose().to_string();
-        self.got.lock().push((password, agreed.is_some()));
+        let secrets = secret_export::open(sealed.text().as_bytes(), sealed.password())?;
+        self.got.lock().push(Got {
+            password: sealed.password().expose().into(),
+            write: agreed.is_some(),
+            values: secrets.0.clone(),
+        });
         if let Some(during) = self.during.get() {
             during(agreed.is_some());
         }
         if let Some(why) = self.fails.lock().clone() {
             return Err(why);
         }
-        let secrets = secret_export::open(sealed.text().as_bytes(), sealed.password())?;
         let waiting = Default::default();
         let who = ImportFor::Agent { waiting: &waiting };
         let mut store = self.store.lock();
@@ -630,13 +644,13 @@ impl Paired {
     }
 
     fn wrote(&self) -> usize {
-        self.got.lock().iter().filter(|(_, apply)| *apply).count()
+        self.got.lock().iter().filter(|got| got.write).count()
     }
 }
 
 impl Destination for Paired {
-    fn preview(&self, sealed: &Sealed) -> Result<ImportPlan, String> {
-        match self.import(sealed, None)? {
+    fn preview(&self, stand_ins: SecretValues) -> Result<ImportPlan, String> {
+        match self.import(&Sealed::once(stand_ins)?, None)? {
             Import::Changed(plan) => Ok(plan),
             other => panic!("{other:?}"),
         }
@@ -644,7 +658,7 @@ impl Destination for Paired {
 
     fn confirm(&self, plan: &ImportPlan, confirm: &dyn Confirm) -> Result<(), String> {
         let (count, replaced) = (plan.stored().count(), plan.replaced.len());
-        secret_confirm::send_to_server(confirm, "Box", count, replaced)
+        secret_confirm::send_to_server(confirm, ("Box", "box:8443"), count, replaced)
     }
 
     fn apply(
@@ -707,7 +721,7 @@ fn a_send_goes_to_the_server_after_its_preview_and_a_yes() {
     assert_eq!(w.imported(), plan);
     assert_eq!(
         *w.asked.lock(),
-        ["Send 2 secrets to \"Box\"? Its agent can use them in every project."]
+        ["Send 2 secrets to \"Box\" at box:8443? Its agent can use them in every project."]
     );
     assert_eq!(server.values()["JIRA_TOKEN"], SENTINEL);
     assert_eq!(server.wrote(), 1);
@@ -729,18 +743,17 @@ fn a_send_makes_a_new_password_each_time() {
             let seen = format!("{plan:?} {info:?} {:?} {:?}", w.asked.lock(), w.told.lock());
             let got = server.got.lock();
             assert_eq!(
-                got.len(),
-                3,
+                got.iter().map(|got| got.write).collect::<Vec<_>>(),
+                [false, false, true],
                 "the preview, the look before the yes, the write"
             );
-            for (password, _) in got.iter() {
+            for Got { password, .. } in got.iter() {
                 assert!(!seen.contains(password) && !w.document().contains(password));
                 all.insert(password.clone());
             }
         }
     });
-    // the look and the write of one import are the same sealed file
-    assert_eq!(all.len(), 4);
+    assert_eq!(all.len(), 6);
     let log = serde_json::to_string(&lines).unwrap();
     assert!(log.contains("this log is read"));
     for hidden in all
@@ -750,6 +763,111 @@ fn a_send_makes_a_new_password_each_time() {
     {
         assert!(!log.contains(hidden), "{hidden}");
     }
+}
+
+/// Before the yes a server gets names only, whatever the secrets come from: what it can read has no
+/// value of theirs, not even its length. After a no it never had one.
+#[test]
+fn no_value_leaves_before_the_yes() {
+    for from_a_file in [false, true] {
+        let (mut w, server) = World::with_a_server();
+        let plan = if from_a_file {
+            w.has_export_of(&[("JIRA_TOKEN", SENTINEL), ("SHORT", "seven77")]);
+            w.open(Purpose::ImportTo(to(&server)));
+            w.entries.choose_file(W, &w).unwrap();
+            w.preview(PASSWORD).unwrap()
+        } else {
+            w.preview_send(&["JIRA_TOKEN", "SHORT"]).unwrap()
+        };
+        assert_eq!((plan.added.len(), plan.skipped.len()), (1, 1));
+        w.yes = false;
+        assert_eq!(w.import().unwrap_err(), secret_confirm::DECLINED);
+        {
+            let got = server.got.lock();
+            assert_eq!(got.len(), 2, "the preview and the look before the question");
+            for got in got.iter() {
+                assert!(!got.write && got.password != PASSWORD);
+                let values: Vec<&str> = got.values.values().map(String::as_str).collect();
+                assert_eq!(values, ["********", ""]);
+            }
+        }
+        w.yes = true;
+        w.imported();
+        let got = server.got.lock();
+        assert_eq!(got.last().unwrap().values["JIRA_TOKEN"], SENTINEL);
+        assert_eq!(got.iter().filter(|got| got.write).count(), 1);
+    }
+}
+
+/// What a stand-in says of a value is what the value says: a plan made of them is the plan.
+#[test]
+fn stand_ins_give_the_plan_of_the_values() {
+    let long = "x".repeat(crate::secret_consumers::rules().agent_min_value_bytes);
+    let short = long[1..].to_string();
+    let names = ["A_KEY", "lower-case", "HOME", "features", ""];
+    let secrets = |value: &str| SecretValues(names.map(|n| (n.into(), value.into())).into());
+    let store = PluginSecrets::new(Box::new(Flaky::default()));
+    store.user_set("A_KEY", "there").unwrap();
+    let waiting = Default::default();
+    for value in [long.as_str(), &short, ""] {
+        let real = secrets(value);
+        for who in [ImportFor::User, ImportFor::Agent { waiting: &waiting }] {
+            let plan = |of: &SecretValues| store.import_plan(of, &who).unwrap();
+            assert_eq!(plan(&stand_ins(&real).unwrap()), plan(&real), "{value}");
+        }
+    }
+}
+
+/// The question can stay up for long: what goes is what the secrets are at the yes, and when other
+/// ones can be used by then, nothing goes and the page shows that.
+#[test]
+fn what_changed_while_the_person_was_asked_is_sent_as_it_is_or_shown() {
+    let (w, server) = World::with_a_server();
+    w.preview_send(&["JIRA_TOKEN", "OTHER"]).unwrap();
+    w.while_a_dialog_is_up(|w| w.store.user_set("OTHER", "newer-value").unwrap());
+    w.imported();
+    assert_eq!(server.values()["OTHER"], "newer-value");
+
+    let (w, server) = World::with_a_server();
+    w.preview_send(&["JIRA_TOKEN", "OTHER"]).unwrap();
+    w.while_a_dialog_is_up(|w| w.store.user_delete("OTHER").unwrap());
+    assert!(w.import().unwrap_err().contains("OTHER"));
+    assert_eq!(server.wrote(), 0);
+
+    for (name, value) in [("OTHER", "short"), ("SHORT", "long-enough")] {
+        let (w, server) = World::with_a_server();
+        w.preview_send(&["JIRA_TOKEN", "OTHER", "SHORT"]).unwrap();
+        w.while_a_dialog_is_up(move |w| w.store.user_set(name, value).unwrap());
+        let now = w.changed();
+        assert_eq!(now.added.contains(&"OTHER".to_string()), name != "OTHER");
+        assert_eq!(now.added.contains(&"SHORT".to_string()), name == "SHORT");
+        assert_eq!(server.wrote(), 0, "{name}");
+        assert_eq!(w.imported(), now, "shown now");
+    }
+}
+
+/// The page says that a secret is skipped, or that it replaces one, and by the time Send is pressed it
+/// would add it for every project: nothing is asked, and the page shows that first.
+#[test]
+fn a_secret_the_page_did_not_call_new_is_shown_before_it_is_added() {
+    let (w, server) = World::with_a_server();
+    let shown = w.preview_send(&["OTHER", "SHORT"]).unwrap();
+    assert_eq!(shown.skipped, ["SHORT"]);
+    w.store.user_set("SHORT", "long-enough").unwrap();
+    assert_eq!(w.changed().added, ["OTHER", "SHORT"]);
+    assert!(w.asked.lock().is_empty() && server.wrote() == 0);
+
+    let (w, server) = World::with_a_server();
+    w.preview_send(&["OTHER"]).unwrap();
+    w.imported();
+    let on_server = |work: &dyn Fn(&PluginSecrets)| work(server.store.lock().as_ref().unwrap());
+    w.open(Purpose::SendTo(to(&server)));
+    assert_eq!(w.preview_send(&["OTHER"]).unwrap().replaced, ["OTHER"]);
+    on_server(&|store| store.user_delete("OTHER").unwrap());
+    let asked = w.asked.lock().len();
+    assert_eq!(w.changed().added, ["OTHER"]);
+    assert_eq!((w.asked.lock().len(), server.wrote()), (asked, 1));
+    w.imported();
 }
 
 /// The values go as they are when the person says so: one that changed since, or none when it is
@@ -838,6 +956,72 @@ fn a_send_that_outlives_its_window_tells_the_opener() {
     }
 }
 
+/// Another window that asked for the same server while this one was open hears it too, done or failed:
+/// both show its secrets.
+#[test]
+fn every_window_that_asked_hears_how_it_ended() {
+    for fails in [false, true] {
+        let (w, server) = World::with_a_server();
+        let joins = |opener: &str| {
+            let request = Request::transfer(Purpose::ImportTo(to(&server)), opener.into());
+            assert_eq!(w.entries.open_for("x".into(), request).as_deref(), Some(W));
+        };
+        for opener in ["w-2", "main", "w-2", "w-3"] {
+            joins(opener);
+        }
+        let told = Mutex::new(Vec::new());
+        let ended = w.with(|ctx| {
+            let ctx = Ctx {
+                failed: &|opener, _| told.lock().push(opener.to_string()),
+                ..*ctx
+            };
+            let names = vec!["OTHER".into()];
+            w.entries.preview_send(W, names, &ctx).unwrap();
+            if fails {
+                let (broken, entries) = (server.clone(), w.entries.clone());
+                w.while_a_dialog_is_up(move |_| *broken.fails.lock() = Some("no room".into()));
+                let closes = move |write| {
+                    if write {
+                        entries.cancel(W);
+                    }
+                };
+                assert!(server.during.set(Box::new(closes)).is_ok());
+            }
+            w.entries.import(W, &ctx)
+        });
+        let all = ["main", "w-2", "w-3"];
+        if fails {
+            assert_eq!(ended.unwrap_err(), "no room");
+            assert_eq!(*told.lock(), all);
+        } else {
+            assert_eq!(ended.unwrap().1, all);
+            assert!(told.lock().is_empty());
+        }
+    }
+}
+
+/// Two windows ask for one server at the same instant: one of them opens it.
+#[test]
+fn of_two_windows_that_ask_at_once_one_opens() {
+    let server = Arc::new(Paired::default());
+    for _ in 0..200 {
+        let (entries, together) = (Entries::default(), std::sync::Barrier::new(2));
+        let ask = |opener: &str| {
+            let request = Request::transfer(Purpose::SendTo(to(&server)), opener.into());
+            together.wait();
+            entries.open_for(format!("of-{opener}"), request)
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let (a, b) = (s.spawn(|| ask("main")), s.spawn(|| ask("w-2")));
+            (a.join().unwrap(), b.join().unwrap())
+        });
+        match (a.as_deref(), b.as_deref()) {
+            (None, Some("of-main")) | (Some("of-w-2"), None) => {}
+            other => panic!("{other:?}"),
+        }
+    }
+}
+
 /// A file goes to the server as it is. What its agent cannot use is said and stays out, and a file
 /// of nothing else asks nothing.
 #[test]
@@ -877,15 +1061,19 @@ fn one_window_at_a_time_sends_to_a_server() {
     let (w, server) = World::with_a_server();
     let mut other = to(&server);
     let same = Purpose::ImportTo(other.clone());
-    assert_eq!(w.entries.open_for("w-2", &same).as_deref(), Some(W));
+    let open_for = |label: &str, opener: &str, purpose: &Purpose| {
+        let request = Request::transfer(purpose.clone(), opener.into());
+        w.entries.open_for(label.into(), request)
+    };
+    assert_eq!(open_for("a", "w-2", &same).as_deref(), Some(W));
     other.id = "host-2".into();
-    assert_eq!(w.entries.open_for("w-2", &Purpose::SendTo(other)), None);
-    assert_eq!(w.entries.open_for("w-2", &Purpose::Export), None);
+    assert_eq!(open_for("b", "w-3", &Purpose::SendTo(other)), None);
+    assert_eq!(open_for("c", "w-4", &Purpose::Export), None);
     // it does only that
     assert!(w.export(&["OTHER"], PASSWORD, PASSWORD).is_err());
     assert!(w.preview(PASSWORD).is_err() && w.entries.choose_file(W, &w).is_err());
     w.entries.cancel(W);
-    assert_eq!(w.entries.open_for("w-2", &same), None);
+    assert_eq!(open_for("d", "w-2", &same), None);
 }
 
 /// The key of an import is derived for the preview and not again: the import reads what it opened.
@@ -1036,12 +1224,38 @@ fn nothing_but_this_window_exports_or_imports() {
             sender
         ]
     );
-    // the table is reached from the control server only, behind the pairing
-    assert_eq!(
-        naming(&["control::commands::find(", "control::commands::table("]),
-        [""; 0]
-    );
-    assert_eq!(naming(&["commands::find(cmd)"]), ["control/server.rs"]);
+    // the table is reached from the control server only, behind the pairing: called by its path with
+    // any argument, or brought in by a `use`
+    let reaches_the_table = |code: &str| {
+        code.split("commands::").skip(1).any(|after| {
+            let brought = after
+                .strip_prefix('{')
+                .and_then(|list| list.split('}').next());
+            brought
+                .unwrap_or(after.split([';', ',', '(', ')']).next().unwrap())
+                .split(|c: char| !(c.is_alphanumeric() || c == '_' || c == '*'))
+                .any(|word| ["find", "table", "*"].contains(&word))
+        })
+    };
+    for (reaches, line) in [
+        (true, "crate::control::commands::find(name)"),
+        (true, "use super::commands::{self, find};"),
+        (
+            true,
+            "use crate::control::commands::{ControlHost, table as all};",
+        ),
+        (true, "use super::commands::*;"),
+        (
+            false,
+            "use super::commands::{self, ControlHost}; find(name)",
+        ),
+        (false, "crate::commands::blocking(move || store::find(id))"),
+    ] {
+        assert_eq!(reaches_the_table(line), reaches, "{line}");
+    }
+    let reaching = code.iter().filter(|(_, code)| reaches_the_table(code));
+    let reaching: Vec<&str> = reaching.map(|(file, _)| file.as_str()).collect();
+    assert_eq!(reaching, ["control/server.rs"]);
     assert_eq!(
         naming(&["Purpose::Export", "Purpose::Import", "Purpose::SendTo"]),
         ["commands/plugins.rs", sender, "secret_entry.rs"]

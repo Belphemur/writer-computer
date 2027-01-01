@@ -80,9 +80,10 @@ struct Paired {
     person: Person,
 }
 
-/// Says yes.
+/// Says yes, unless told to say no.
 #[derive(Default)]
 struct Person {
+    no: Mutex<bool>,
     asked: Mutex<Vec<String>>,
     /// Runs once, while they are asked.
     during: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -109,7 +110,7 @@ impl crate::secret_confirm::Confirm for Person {
         if let Some(during) = self.during.lock().take() {
             during();
         }
-        true
+        !*self.no.lock()
     }
 }
 
@@ -255,13 +256,118 @@ fn secrets_are_sent_to_the_paired_server() {
     let plan = p.preview_send(&["OTHER"]).unwrap();
     assert_eq!(plan.replaced, ["OTHER"]);
     assert!(matches!(p.import().unwrap(), Import::Done(_)));
+    let at = &p.server.address;
     assert_eq!(
         p.asked(),
         [
-            "Send 2 secrets to \"Studio\"? Its agent can use them in every project.",
-            "Send 1 secret to \"Studio\"? Its agent can use it in every project. 1 is replaced."
+            format!("Send 2 secrets to \"Studio\" at {at}? Its agent can use them in every project."),
+            format!("Send 1 secret to \"Studio\" at {at}? Its agent can use it. 1 is replaced and keeps any project limit; a chat waiting for it can use it too.")
         ]
     );
+}
+
+/// What a server received of `secrets.import`, each opened with the password that came with it:
+/// whether it was to write, and the values.
+fn opened(stub: &ControlStub) -> Vec<(bool, Vec<String>)> {
+    let calls = stub.call_args.lock().unwrap();
+    let imports = calls.iter().filter(|(cmd, _)| cmd == "secrets.import");
+    imports
+        .map(|(_, args)| {
+            let text = |key: &str| args[key].as_str().unwrap();
+            let password = Password::typed(text("password"));
+            let secrets = crate::secret_export::open(text("file").as_bytes(), &password).unwrap();
+            let apply = args["apply"].as_bool().unwrap();
+            (apply, secrets.0.into_values().collect())
+        })
+        .collect()
+}
+
+/// On the wire: no frame before the yes opens to a value, and after a no the server never had one. So
+/// "Nothing was sent" is true wherever it is said.
+#[test]
+fn no_frame_before_the_yes_holds_a_value() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let p = Paired::new();
+    let identity = crate::control::identity::load_or_create(&p.server.data).unwrap();
+    let stub = ControlStub::start(&identity, None);
+    p.set_address(&stub.addr.to_string());
+    p.connected();
+    let secrets = [("JIRA_TOKEN".to_string(), SENTINEL.to_string())];
+    let secrets = crate::plugin_secrets::SecretValues(secrets.into());
+    let file = seal_cheaply(&secrets, &Password::typed(PASSWORD));
+    std::fs::write(&p.file, file).unwrap();
+    for (nth, purpose) in [Purpose::SendTo, Purpose::ImportTo].into_iter().enumerate() {
+        let before = opened(&stub).len();
+        p.open(purpose);
+        if nth == 0 {
+            p.preview_send(&["JIRA_TOKEN"]).unwrap();
+        } else {
+            p.entries.choose_file(W, &p).unwrap();
+            p.with(|ctx| p.entries.preview(W, PASSWORD, ctx)).unwrap();
+        }
+        *p.person.no.lock() = true;
+        assert_eq!(p.import().unwrap_err(), crate::secret_confirm::DECLINED);
+        let got = opened(&stub).split_off(before);
+        assert_eq!(got.len(), 2, "the preview and the look before the question");
+        for (write, values) in got {
+            assert!(!write);
+            // by its truth: the failure would print it
+            assert!(values.iter().all(|value| value == "********"), "a value");
+        }
+        *p.person.no.lock() = false;
+        assert!(matches!(p.import().unwrap(), Import::Done(_)));
+        let (write, values) = opened(&stub).pop().unwrap();
+        assert!(write && values == [SENTINEL]);
+    }
+}
+
+/// "Nothing was sent", when the server went while the person was asked: all it ever received opens to
+/// stand-ins.
+#[test]
+fn nothing_was_sent_is_true_where_it_is_said() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let p = Paired::new();
+    let identity = crate::control::identity::load_or_create(&p.server.data).unwrap();
+    let stub = ControlStub::start(&identity, None);
+    p.set_address(&stub.addr.to_string());
+    p.connected();
+    p.open(Purpose::SendTo);
+    p.preview_send(&["JIRA_TOKEN"]).unwrap();
+    let (stop, registry) = (stub.stop.clone(), server_registry(&p.app).unwrap());
+    p.while_asked(move || {
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        let gone = || !registry.is_connected("host-1");
+        assert!(wait_for(Duration::from_secs(10), gone));
+    });
+    let error = p.import().unwrap_err();
+    assert_eq!(error, "The server is not connected. Nothing was sent.");
+    let got = opened(&stub);
+    assert_eq!(got.len(), 2, "the preview and the look before the question");
+    for (write, values) in got {
+        assert!(!write && values == ["********"], "a value or a write");
+    }
+}
+
+/// The connection goes after the write left: it may be there, and the window says so.
+#[test]
+fn a_write_that_lost_its_connection_may_have_been_stored() {
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let p = Paired::new();
+    let identity = crate::control::identity::load_or_create(&p.server.data).unwrap();
+    let stub = ControlStub::start(&identity, None);
+    p.set_address(&stub.addr.to_string());
+    p.connected();
+    p.open(Purpose::SendTo);
+    p.preview_send(&["JIRA_TOKEN"]).unwrap();
+    let dropped = stub.dropped.clone();
+    p.while_asked(move || *dropped.lock().unwrap() = Some("secrets.import"));
+    let error = p.import().unwrap_err();
+    assert!(error.starts_with("ETIMEDOUT: "), "{error}");
+    let writes = opened(&stub).iter().filter(|(write, _)| *write).count();
+    assert_eq!(writes, 1, "and not again when it is back");
 }
 
 /// A name that came to the server, or was made again there for another project, after the preview:
@@ -420,11 +526,30 @@ fn a_server_that_went_meanwhile_gets_nothing() {
 #[test]
 fn only_a_write_that_was_not_answered_may_have_been_stored() {
     use ControlErrorCode::{Internal, InvalidArgs, Timeout, Unavailable, UnknownCommand};
-    let said = |code, answered: bool, wrote| {
+    let error = |code, answered: bool| {
         let error = ControlError::new(code, "why");
-        let error = if answered { error.answered() } else { error };
+        if answered {
+            error.answered()
+        } else {
+            error
+        }
+    };
+    let said = |code, answered, wrote| {
+        let error = error(code, answered);
+        if wrote {
+            let of_a_typed_one = super::commands::write_failed(error.clone());
+            let known = code != UnknownCommand;
+            assert_eq!(
+                of_a_typed_one == secret_send::said(error.clone(), true),
+                known
+            );
+        }
         secret_send::said(error, wrote)
     };
+    for code in [Timeout, Unavailable] {
+        let never_left = error(code, false).unsent();
+        assert_eq!(secret_send::said(never_left, true), "why", "{code:?}");
+    }
     for (code, answered) in [(Timeout, false), (Timeout, true), (Unavailable, false)] {
         assert_eq!(said(code, answered, true), "ETIMEDOUT: why", "{code:?}");
         assert_eq!(said(code, answered, false), "why", "{code:?}");

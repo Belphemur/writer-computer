@@ -241,13 +241,13 @@ impl IpcHost for ControlHost {
     }
 }
 
-fn call_data_dir(call: &Call) -> Result<PathBuf, IpcError> {
+pub(super) fn call_data_dir(call: &Call) -> Result<PathBuf, IpcError> {
     call.host
         .data_dir()
         .ok_or_else(|| IpcError::new(ErrorCode::Internal, "the host has no data directory"))
 }
 
-fn call_device_id(call: &Call) -> String {
+pub(super) fn call_device_id(call: &Call) -> String {
     match &call.origin {
         Origin::Control { device_id } => device_id.clone(),
         _ => String::new(),
@@ -825,6 +825,25 @@ impl std::fmt::Debug for SecretsPutArgs {
     }
 }
 
+/// Answers every chat that waits for the agent's secret `name`, which is stored by now, once each may
+/// use it in its project: one that began to wait during the write has no access yet. `false`: none
+/// waits.
+pub(super) fn answer_waiting(
+    host: &dyn IpcHost,
+    secrets: &crate::plugin_secrets::PluginSecrets,
+    name: &str,
+) -> Result<bool, IpcError> {
+    let consumer = &crate::pysandbox::secrets::CONSUMER;
+    for (.., project) in host.pending_secret_targets(name) {
+        if project.is_some() {
+            secrets
+                .grant_existing(name, consumer, project.as_deref())
+                .map_err(secret_write_error)?;
+        }
+    }
+    Ok(host.answer_agent_secret(name))
+}
+
 pub struct SecretsPutCmd;
 
 impl Rpc for SecretsPutCmd {
@@ -866,7 +885,7 @@ impl Rpc for SecretsPutCmd {
                             .host_agent_set(&name, value.expose(), project.as_deref())
                             .map_err(secret_write_error)?;
                     }
-                    if !host.answer_agent_secret(&name) {
+                    if !answer_waiting(&*host, secrets, &name)? {
                         return Err(IpcError::new(
                             ErrorCode::Internal,
                             "the request is no longer pending",

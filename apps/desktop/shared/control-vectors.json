@@ -115,6 +115,7 @@
             "replaced": ["OLD_TOKEN"],
             "skipped": ["not-for-the-agent"],
             "readers": {
+              "NEW_TOKEN": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
               "OLD_TOKEN": "d4fc02d9e04260b0a76f0528512d27d9f9eec0c533298dc6eea17d3f6ee449a9"
             },
             "applied": false
@@ -133,6 +134,7 @@
           "password": "its password",
           "apply": true,
           "agreed": {
+            "NEW_TOKEN": "74234e98afe7498fb5daf1f36ac2d78acc339464f950703b8c019892f982b90b",
             "OLD_TOKEN": "d4fc02d9e04260b0a76f0528512d27d9f9eec0c533298dc6eea17d3f6ee449a9"
           }
         }

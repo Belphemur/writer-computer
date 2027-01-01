@@ -1,10 +1,9 @@
 //! `secrets.import` on the real host (`control/secrets_import.rs`).
 
 use super::feature_tests::Served;
-use crate::cli::EXIT_OK;
 use crate::plugin_secrets::SecretValues;
 use crate::secret_export::{seal_cheaply, Password};
-use serde_json::json;
+use serde_json::{json, Value};
 
 const SENTINEL: &str = "sentinel-Hv58-import";
 
@@ -20,24 +19,43 @@ fn a_host_imports_for_its_agent_and_only_from_the_channel() {
     let password = "a password of twelve";
     let secrets = SecretValues([("API_KEY".to_string(), SENTINEL.to_string())].into());
     let file = seal_cheaply(&secrets, &Password::typed(password));
-    let import = |apply: bool| {
-        let args = json!({"file": file, "password": password, "apply": apply});
-        s.control("secrets.import", args).unwrap()
-    };
-    let want = |applied: bool| {
-        json!({
-            "added": ["API_KEY"], "replaced": [], "skipped": [], "readers": {}, "applied": applied,
-        })
-    };
-    assert_eq!(import(false), want(false));
+    // `s.control` is a call of this desktop
+    crate::control::devices::add(&s.data, "desk-1", "Desk", "a-token", 1).unwrap();
+    let args = |apply: bool, agreed: &Value| json!({"file": file, "password": password, "apply": apply, "agreed": agreed});
+    let import = |apply, agreed: &Value| s.control("secrets.import", args(apply, agreed)).unwrap();
+    let plan = import(false, &json!({}));
+    assert_eq!(plan["added"], json!(["API_KEY"]));
+    let agreed = &plan["readers"];
+    assert_eq!(import(true, &json!({})), plan, "nobody agreed to it");
+    // the agent, with all it would take to import it
+    let full = args(true, agreed);
     for name in ["secrets.import", "secrets_import", "secret_import"] {
-        assert!(s.call(name, json!({"apply": true})).is_err(), "{name}");
+        let refused = s.call(name, full.clone()).unwrap_err();
+        assert_eq!(refused, format!("unknown tool: {name}"));
     }
+    let moves = |name: &String| name.contains("import") || name.contains("export");
+    assert_eq!(s.tools().into_iter().find(moves), None);
+    let line: Vec<String> = ["file", "password", "apply", "agreed"]
+        .map(|key| {
+            format!(
+                "{key}={}",
+                full[key].as_str().map_or(full[key].to_string(), Into::into)
+            )
+        })
+        .into();
     for command in ["secrets.import", "secrets:import", "secret:import"] {
-        assert_ne!(s.shell(&[command]).code, EXIT_OK, "{command}");
+        let mut words = vec![command];
+        words.extend(line.iter().map(String::as_str));
+        let refused = s.shell(&words).stderr;
+        let unknown = format!("unknown command \"{command}\"");
+        assert!(refused.contains(&unknown), "{refused}");
     }
     assert!(store.list_ids().unwrap().is_empty());
-    assert_eq!(import(true), want(true));
+    let done = import(true, agreed);
+    assert_eq!(
+        (&done["added"], &done["applied"]),
+        (&plan["added"], &json!(true))
+    );
     let names = ["API_KEY".to_string()];
     let consumer = &crate::pysandbox::secrets::CONSUMER;
     let found = store

@@ -513,7 +513,8 @@ pub struct ImportPlan {
     /// What stays out: the agent of the server it is for could not use it.
     pub skipped: Vec<String>,
     /// Who may read each replaced secret, who get its new value: a hash of them
-    /// ([`State::readers`]). No page is told; a desktop gives a server back the ones it showed.
+    /// ([`State::readers`]). For a server's agent, which gets the new ones too, each of those has its
+    /// own, that there is none yet. No page is told; a desktop gives a server back the ones it showed.
     #[serde(skip)]
     pub(crate) readers: BTreeMap<String, String>,
 }
@@ -556,13 +557,18 @@ impl ImportPlan {
     fn of(state: &State, secrets: &SecretValues, who: &ImportFor<'_>) -> Self {
         let mut plan = Self::default();
         for (id, value) in &secrets.0 {
-            let list = if !who.takes(id, value) {
-                &mut plan.skipped
-            } else if state.secrets.contains_key(id) {
+            if !who.takes(id, value) {
+                plan.skipped.push(id.clone());
+                continue;
+            }
+            let is_new = !state.secrets.contains_key(id);
+            if !is_new || matches!(who, ImportFor::Agent { .. }) {
                 plan.readers.insert(id.clone(), state.readers(id));
-                &mut plan.replaced
-            } else {
+            }
+            let list = if is_new {
                 &mut plan.added
+            } else {
+                &mut plan.replaced
             };
             list.push(id.clone());
         }
@@ -576,7 +582,9 @@ impl ImportPlan {
 
     /// Does the person's look at `shown` cover this plan? Every secret it replaces was replaced
     /// there too, and is read by the same ones: not by a plugin that made the name, or deleted it
-    /// and made it again, since. A replaced secret that is new by now needs no second look.
+    /// and made it again, since. In the person's own store a replaced secret that is new by now needs
+    /// no second look: nobody reads it. A server's agent does, in every project: there every secret it
+    /// adds was new there too, neither replaced nor skipped.
     pub fn covered_by(&self, shown: &ImportPlan) -> bool {
         let mut readers = self.readers.iter();
         readers.all(|(id, who)| shown.readers.get(id) == Some(who))
@@ -677,11 +685,13 @@ impl State {
             .unwrap_or_else(|| vec![secret_consumers::PLUGINS.to_string()])
     }
 
-    /// The consumers `id` is granted to and the projects the agent is limited to, as one hash: what
-    /// tells a desktop whether they are still the same names none of them, nor a folder of a server.
+    /// The consumers `id` is granted to and the projects the agent is limited to, as one hash (of
+    /// nothing when it is not stored): what tells a desktop whether they are still the same names none
+    /// of them, nor a folder of a server.
     fn readers(&self, id: &str) -> String {
-        let who = serde_json::json!([self.grants(id), self.agent_projects.get(id)]);
-        crate::hash::sha256_hex(who.to_string().as_bytes())
+        let stored = self.secrets.contains_key(id);
+        let who = stored.then(|| (self.grants(id), self.agent_projects.get(id)));
+        crate::hash::sha256_hex(serde_json::json!(who).to_string().as_bytes())
     }
 
     fn granted(&self, id: &str, consumer: &str) -> bool {
@@ -1096,13 +1106,15 @@ impl PluginSecrets {
             next.access.insert(id.to_string(), list);
             next.agent_projects
                 .insert(id.to_string(), vec![project.to_string()]);
-        } else if let Some(ps) = next.agent_projects.get_mut(id) {
-            if !ps.iter().any(|p| p == project) {
-                ps.push(project.to_string());
-                ps.sort();
-            }
         } else {
-            return Ok(());
+            match next.agent_projects.get_mut(id) {
+                Some(ps) if !ps.iter().any(|p| p == project) => {
+                    ps.push(project.to_string());
+                    ps.sort();
+                }
+                // it has every project, or this one
+                _ => return Ok(()),
+            }
         }
         self.commit(&mut g, next)
     }
@@ -2581,6 +2593,60 @@ mod tests {
                 assert_eq!(doc(&f), before, "{why}");
             }
         }
+    }
+
+    /// A server's agent reads what an import adds, in every project: what was shown as replaced, or as
+    /// skipped, and would be added now is shown again. In the person's own store nobody reads it.
+    #[test]
+    fn a_plan_for_an_agent_covers_what_it_called_new_only() {
+        let waiting = BTreeMap::new();
+        let agent = || ImportFor::Agent { waiting: &waiting };
+        let (s, f) = secrets();
+        s.user_set("KEPT", "stays-1234").unwrap();
+        s.host_agent_set("LISTED", "old-value-1", Some("/v/W"))
+            .unwrap();
+        let file = to_import(&[("LISTED", "new-value-1"), ("NEW", "new-value-2")]);
+        let shown = s.import_plan(&file, &agent()).unwrap();
+        let skipping = to_import(&[("LISTED", "new-value-1"), ("NEW", "x")]);
+        let skipped = s.import_plan(&skipping, &agent()).unwrap();
+        assert_eq!(skipped.skipped, ["NEW"]);
+        let import = |agreed: &ImportPlan, who: &ImportFor<'_>| {
+            s.import_secrets(&file, who, agreed, &|| true).unwrap()
+        };
+        let before = doc(&f);
+        assert_eq!(import(&skipped, &agent()), Import::Changed(shown.clone()));
+        assert_eq!(
+            import(&ImportPlan::default(), &agent()),
+            Import::Changed(shown.clone()),
+            "nothing was shown"
+        );
+        assert_eq!(doc(&f), before);
+        s.user_delete("LISTED").unwrap();
+        let before = doc(&f);
+        let now = s.import_plan(&file, &agent()).unwrap();
+        assert_eq!(now.added, ["LISTED", "NEW"]);
+        assert_eq!(import(&shown, &agent()), Import::Changed(now.clone()));
+        assert_eq!(doc(&f), before);
+        assert!(matches!(import(&shown, &ImportFor::User), Import::Done(_)));
+        s.user_delete("LISTED").unwrap();
+        s.user_delete("NEW").unwrap();
+        assert_eq!(import(&now, &agent()), Import::Done(now));
+    }
+
+    /// A project that has the secret already is no write; another one is one.
+    #[test]
+    fn granting_a_project_it_has_writes_nothing() {
+        let (s, f) = secrets();
+        s.host_agent_set("LISTED", SENTINEL, Some("/v/A")).unwrap();
+        s.host_agent_set("ALL", SENTINEL, None).unwrap();
+        let writes = *f.sets.lock();
+        for name in ["LISTED", "ALL"] {
+            s.grant_existing(name, &AGENT, Some("/v/A")).unwrap();
+        }
+        assert_eq!(*f.sets.lock(), writes);
+        s.grant_existing("LISTED", &AGENT, Some("/v/B")).unwrap();
+        assert_eq!(*f.sets.lock(), writes + 1);
+        assert_eq!(doc(&f)["agent_projects"]["LISTED"][1], "/v/B");
     }
 
     /// On a server: a new secret is the agent's in every project, one the agent could not use stays

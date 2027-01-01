@@ -30,6 +30,9 @@ pub struct ControlError {
     /// frame's error is decoded.
     #[serde(skip)]
     pub answered: bool,
+    /// Whether the call is known not to have left this computer. Never on the wire.
+    #[serde(skip)]
+    pub unsent: bool,
 }
 
 impl ControlError {
@@ -40,11 +43,25 @@ impl ControlError {
         self
     }
 
+    /// Marks an error of a call that never left this computer. What is not marked may have left.
+    pub fn unsent(mut self) -> Self {
+        self.unsent = true;
+        self
+    }
+
+    /// Whether the host may have done what was asked all the same: the call may have left, and the
+    /// host did not refuse it. Its own timeout is no refusal: the work can go on there.
+    pub fn may_be_done(&self) -> bool {
+        let refused = self.answered && self.code != ControlErrorCode::Timeout;
+        !self.unsent && !refused
+    }
+
     pub fn new(code: ControlErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
             answered: false,
+            unsent: false,
         }
     }
 
@@ -90,6 +107,7 @@ impl From<IpcError> for ControlError {
             code: error.code,
             message: error.message,
             answered: false,
+            unsent: false,
         }
     }
 }

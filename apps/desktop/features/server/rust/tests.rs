@@ -4631,13 +4631,15 @@ pub(super) struct ControlStub {
     give: std::sync::Arc<std::sync::Mutex<GiveReply>>,
     /// The command it takes and never answers.
     unanswered: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
+    /// The command it takes and closes the connection on.
+    pub(super) dropped: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
     /// When set, `host.info` answers `unavailable` with this message.
     pub(super) info_error: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
     subscribes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     pub(super) calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    call_args: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+    pub(super) call_args: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
     hellos: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -4675,6 +4677,8 @@ impl ControlStub {
         let up_with_thread = std::sync::Arc::clone(&up_with);
         let unanswered = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
         let unanswered_thread = std::sync::Arc::clone(&unanswered);
+        let dropped = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
+        let dropped_thread = std::sync::Arc::clone(&dropped);
         let info_error = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
         let info_error_thread = std::sync::Arc::clone(&info_error);
         let subs_thread = std::sync::Arc::clone(&subscribes);
@@ -4712,6 +4716,7 @@ impl ControlStub {
                     let give_thread = std::sync::Arc::clone(&give_thread);
                     let info_thread = std::sync::Arc::clone(&info_thread);
                     let unanswered_thread = std::sync::Arc::clone(&unanswered_thread);
+                    let dropped_thread = std::sync::Arc::clone(&dropped_thread);
                     let info_error_thread = std::sync::Arc::clone(&info_error_thread);
                     let subs_thread = std::sync::Arc::clone(&subs_thread);
                     let calls_thread = std::sync::Arc::clone(&calls_thread);
@@ -4821,6 +4826,9 @@ impl ControlStub {
                                     if *unanswered_thread.lock().unwrap() == Some(cmd.as_str()) {
                                         continue;
                                     }
+                                    if *dropped_thread.lock().unwrap() == Some(cmd.as_str()) {
+                                        return;
+                                    }
                                     let give = *give_thread.lock().unwrap();
                                     if cmd == "ownership.give" && give == GiveReply::Hangup {
                                         return;
@@ -4865,6 +4873,15 @@ impl ControlStub {
                                     } else if cmd == "credentials.delete" {
                                         Ok(crate::ipc::protocol::to_wire(&serde_json::json!({
                                             "note": "Take the setting out by hand."
+                                        }))
+                                        .unwrap())
+                                    } else if cmd == "secrets.import" {
+                                        // a server that has nothing, and takes all
+                                        let args = crate::ipc::protocol::value_to_json(&args);
+                                        Ok(crate::ipc::protocol::to_wire(&serde_json::json!({
+                                            "added": ["JIRA_TOKEN"], "replaced": [], "skipped": [],
+                                            "readers": {"JIRA_TOKEN": "nobody"},
+                                            "applied": args.unwrap()["apply"],
                                         }))
                                         .unwrap())
                                     } else if cmd == "secrets.list" {
@@ -4912,6 +4929,7 @@ impl ControlStub {
             up_with,
             give,
             unanswered,
+            dropped,
             info_error,
             subscribes,
             calls,
@@ -8274,6 +8292,12 @@ fn a_value_that_was_sent_and_not_answered_for_is_a_timeout() {
     assert_eq!(received(&m.stub, "secrets.put"), 1, "the server has it");
     assert!(err.contains("ETIMEDOUT: "), "{err}");
     assert!(!err.contains("sentinel"), "{err}");
+    // the same when the connection goes before the answer
+    *m.stub.unanswered.lock().unwrap() = None;
+    *m.stub.dropped.lock().unwrap() = Some("secrets.put");
+    let err = put("JIRA_TOKEN", "sentinel-Zq93-VALUE").unwrap_err();
+    assert_eq!(received(&m.stub, "secrets.put"), 2, "the server has it");
+    assert!(err.contains("ETIMEDOUT: "), "{err}");
     // a server that cannot be reached has nothing
     m.stub.stop.store(true, std::sync::atomic::Ordering::SeqCst);
     std::thread::sleep(std::time::Duration::from_millis(200));

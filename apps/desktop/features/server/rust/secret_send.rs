@@ -2,16 +2,17 @@
 //! in one encrypted file", section 4): the secret-entry window sends an encrypted export and its
 //! password to the paired server, which opens it itself (`control::secrets_import`). This is where
 //! they go: over the persistent connection, to the address and the certificate the window was opened
-//! for, or nowhere. Nothing of either touches a disk, a log or an event.
+//! for, or nowhere. Nothing of either touches a disk, a log or an event. The look before the yes is
+//! the same command with values that are made up (`secret_entry::transfer::stand_ins`).
 
-use super::commands::{connections_of, maybe_stored, Target};
-use super::connection::PersistentClient;
+use super::commands::{connections_of, write_failed, Target};
+use super::connection::{PersistentClient, When};
 use super::control::SECRETS_IMPORT;
 use crate::commands::blocking;
 use crate::control::protocol::{ControlError, ControlErrorCode, SecretWire};
 use crate::control::secrets_import::{SecretsImportArgs, SecretsImportReply};
 use crate::error::AppError;
-use crate::plugin_secrets::{Import, ImportPlan};
+use crate::plugin_secrets::{Import, ImportPlan, SecretValues};
 use crate::secret_confirm::{self, Confirm};
 use crate::secret_entry::{Destination, Purpose, Receiver, Sealed};
 use std::sync::Arc;
@@ -46,30 +47,41 @@ fn send(
         apply: agreed.is_some(),
         agreed: agreed.map(|plan| plan.readers.clone()).unwrap_or_default(),
     };
+    // a write that waited for a connection could go out long after the yes
+    let when = if args.apply {
+        When::Now
+    } else {
+        When::Connected
+    };
     client
-        .call_typed("secrets.import", Some(&args), Some(SECRETS_IMPORT))
+        .call_typed_when(when, "secrets.import", Some(&args), Some(SECRETS_IMPORT))
         .map_err(|e| said(e, args.apply))
 }
 
-/// Why the call failed, for the window. A write (`wrote`) that left and was not refused may have been
-/// stored: that error begins with [`maybe_stored`].
+/// Why the call failed, for the window ([`write_failed`] when it was to write).
 pub(super) fn said(error: ControlError, wrote: bool) -> String {
-    let refused = error.answered && error.code != ControlErrorCode::Timeout;
     match error.code {
         ControlErrorCode::UnknownCommand => "Update the server first.".into(),
-        _ if wrote && !refused => format!("{}: {}", maybe_stored(), error.message),
+        _ if wrote => write_failed(error),
         _ => error.message,
     }
 }
 
 impl<R: Runtime> Destination for PairedServer<R> {
-    fn preview(&self, sealed: &Sealed) -> Result<ImportPlan, String> {
-        send(&*self.client()?, sealed, None).map(SecretsImportReply::into_plan)
+    fn preview(&self, stand_ins: SecretValues) -> Result<ImportPlan, String> {
+        let client = self.client()?;
+        send(&client, &Sealed::once(stand_ins)?, None).map(SecretsImportReply::into_plan)
     }
 
     fn confirm(&self, plan: &ImportPlan, confirm: &dyn Confirm) -> Result<(), String> {
         let (count, replaced) = (plan.stored().count(), plan.replaced.len());
-        secret_confirm::send_to_server(confirm, &self.target.host.name, count, replaced)
+        let host = &self.target.host;
+        secret_confirm::send_to_server(
+            confirm,
+            (host.name.as_str(), host.address.as_str()),
+            count,
+            replaced,
+        )
     }
 
     fn apply(
@@ -79,10 +91,6 @@ impl<R: Runtime> Destination for PairedServer<R> {
         wanted: &dyn Fn() -> bool,
     ) -> Result<Import, String> {
         let client = self.client()?;
-        // a call that waits for a connection could go out long after the yes
-        if !client.is_connected() {
-            return Err("The server is not connected. Nothing was sent.".into());
-        }
         if !wanted() {
             return Ok(Import::Cancelled);
         }

@@ -55,14 +55,25 @@ pub fn tell_opener<R: Runtime>(
 /// is a child of the opener where the platform has them, so it stays in front of it.
 pub fn open<R: Runtime>(app: &AppHandle<R>, request: Request) -> Result<(), AppError> {
     let label = Entries::new_label();
-    let height = height(request.purpose.task());
-    let opener = app.get_webview_window(&request.opener);
-    let entries = app.state::<Entries>();
-    for stale in entries.register(label.clone(), request) {
+    let (task, opener) = (request.purpose.task(), request.opener.clone());
+    for stale in app.state::<Entries>().register(label.clone(), request) {
         if let Some(w) = app.get_webview_window(&stale) {
             let _ = w.destroy();
         }
     }
+    build(app, label, task, &opener)
+}
+
+/// Makes the window of the request registered as `label`.
+fn build<R: Runtime>(
+    app: &AppHandle<R>,
+    label: String,
+    task: Task,
+    opener: &str,
+) -> Result<(), AppError> {
+    let height = height(task);
+    let opener = app.get_webview_window(opener);
+    let entries = app.state::<Entries>();
     let builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::App(PAGE.into()))
         .title("Writer secret")
         .inner_size(WIDTH, height)
@@ -98,14 +109,16 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, request: Request) -> Result<(), AppE
 /// Opens the window for an export, an import or a send (`purpose`) that `opener` asks for. One it has
 /// open already, for whatever it was opened, is shown again with what was typed in it, never
 /// replaced: the opener also runs community plugins, which could ask too. So is one that another
-/// window opened for the same server. One that is being opened comes.
+/// window opened for the same server, and both hear how it ends. One that is being opened comes.
 pub fn open_transfer<R: Runtime>(
     app: &AppHandle<R>,
     purpose: Purpose,
     opener: String,
 ) -> Result<(), AppError> {
-    let Some(label) = app.state::<Entries>().open_for(&opener, &purpose) else {
-        return open(app, Request::transfer(purpose, opener));
+    let (label, task) = (Entries::new_label(), purpose.task());
+    let request = Request::transfer(purpose, opener.clone());
+    let Some(label) = app.state::<Entries>().open_for(label.clone(), request) else {
+        return build(app, label, task, &opener);
     };
     match app.get_webview_window(&label) {
         Some(window) => window.set_focus().map_err(|e| AppError::Io(e.to_string())),
@@ -292,7 +305,7 @@ async fn preview_send<R: Runtime>(
 }
 
 /// Imports what the preview showed, after the native confirmation when it needs one. The
-/// window closes, and the one that asked reads its secrets again. A plan in the answer: the secrets
+/// window closes, and those that asked read their secrets again. A plan in the answer: the secrets
 /// changed since, nothing was written, and this is what the page has to show now.
 #[tauri::command]
 async fn import<R: Runtime>(
@@ -303,14 +316,16 @@ async fn import<R: Runtime>(
     let closing = label.clone();
     let imported = with_ctx(app.clone(), move |entries, ctx| entries.import(&label, ctx)).await?;
     match imported {
-        (Import::Done(plan), opener) => {
+        (Import::Done(plan), openers) => {
             log::info!(
                 "secret entry: imported secrets (added={}, replaced={}, skipped={})",
                 plan.added.len(),
                 plan.replaced.len(),
                 plan.skipped.len()
             );
-            let _ = app.emit_to(opener.as_str(), DONE_EVENT, &plan);
+            for opener in openers {
+                let _ = app.emit_to(opener.as_str(), DONE_EVENT, &plan);
+            }
             close(&app, &closing);
             Ok(None)
         }
