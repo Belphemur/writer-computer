@@ -7,16 +7,20 @@
 //! - [`entry`]: one server a desktop gave this server, for Writer's own config file, its values as
 //!   `{env:NAME}`.
 //!
-//! What is not copied: a server's folder (`cwd`, a path of this machine), its timeouts and its
-//! `protocol`, `pool`, `codemode` and `identity`.
+//! What is not copied: a server's folder (`cwd`, a path of this machine), its timeouts and its `pool`,
+//! `codemode` and `identity`.
 
 use super::config::{is_own_document, merge};
 use crate::agent::mcp_servers::{
-    GivenServer, McpOauth, McpServerDef, McpTransport, ReadServer, SecretRef,
+    GivenServer, Marks, McpOauth, McpServerDef, McpTransport, ReadServer, SecretRef,
 };
 use crate::cli::mcp::SERVER_NAME;
 use serde_json::{json, Map, Value};
 use std::path::Path;
+
+pub const MARKS: Marks = &["{env:", "{file:"];
+/// `Mcp.Protocol` of the contract: with any other word OpenCode refuses the whole config.
+const PROTOCOLS: [&str; 3] = ["legacy", "auto", "2026-07-28"];
 
 /// The servers of the documents of `reply`, a later one over an earlier one as OpenCode reads them,
 /// less Writer's own document (the one at `own`).
@@ -43,7 +47,7 @@ fn definition(name: &str, entry: &Value) -> ReadServer {
         Some("local") => McpTransport::Stdio,
         _ => McpTransport::Http,
     };
-    let mut server = ReadServer::new(McpServerDef::named(name, transport));
+    let mut server = ReadServer::new(McpServerDef::named(name, transport), MARKS);
     server.def.enabled = entry["disabled"] != true;
     match read(&mut server, entry) {
         Ok(()) => server,
@@ -53,15 +57,21 @@ fn definition(name: &str, entry: &Value) -> ReadServer {
 
 fn read(server: &mut ReadServer, entry: &Value) -> Result<(), String> {
     let pairs = |key: &str| entry[key].as_object().into_iter().flatten();
+    server.def.protocol = match entry["protocol"].as_str() {
+        Some(other) if !PROTOCOLS.contains(&other) => {
+            return Err("its protocol is not known".into())
+        }
+        protocol => protocol.map(String::from),
+    };
     if server.def.transport == McpTransport::Stdio {
         let command = entry["command"].as_array().into_iter().flatten();
         let mut command = command.filter_map(|part| part.as_str().map(String::from));
         server.def.command = Some(command.next().ok_or("it has no command")?);
-        server.add_args(&command.collect::<Vec<_>>())?;
+        server.add_args(&command.collect::<Vec<_>>(), true)?;
         for (name, value) in pairs("environment") {
             server.add(SecretRef::env(name)?, value.as_str());
         }
-        return server.def.check();
+        return server.check();
     }
     server.add_url(entry["url"].as_str().ok_or("it has no address")?)?;
     for (name, value) in pairs("headers") {
@@ -84,22 +94,30 @@ fn read(server: &mut ReadServer, entry: &Value) -> Result<(), String> {
             server.add(SecretRef::client_secret(), oauth["client_secret"].as_str());
         }
     }
-    server.def.check()
+    server.check()
 }
 
 fn reference(var: &str) -> String {
     format!("{{env:{var}}}")
 }
 
-/// Can `value` stand where `{env:NAME}` is? The documentation has OpenCode fill a reference in as text,
-/// and not whether before or after it reads the JSON: what would mean something else in JSON is
-/// refused, so a value is never more than a value.
+/// Can `value` stand where `{env:NAME}` is? It arrives as it is, a quote and a backslash too
+/// (`fixtures/global-c16-mcp-references.json`); nobody tried a line break or another control character.
 pub fn takes_value(value: &str) -> bool {
-    !value.contains(['"', '\\']) && !value.chars().any(char::is_control)
+    !value.chars().any(char::is_control)
 }
 
 /// A server that is on, as `mcp.servers.<name>` takes it.
 pub fn entry(server: &GivenServer) -> Value {
+    let mut entry = entry_of(server);
+    let protocol = server.def.protocol.as_deref();
+    if let Some(protocol) = protocol.filter(|p| PROTOCOLS.contains(p)) {
+        entry["protocol"] = json!(protocol);
+    }
+    entry
+}
+
+fn entry_of(server: &GivenServer) -> Value {
     if server.def.transport == McpTransport::Stdio {
         let command = server.def.command.clone().into_iter();
         return json!({

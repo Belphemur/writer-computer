@@ -14,9 +14,9 @@
 //! Only this channel has it: no tool, `writer` command or room imports a secret.
 
 use super::commands::{
-    answer_waiting, blocking, call_data_dir, call_device_id, secret_write_error, store_unavailable,
+    answer_waiting, blocking, call_data_dir, call_device_id, over_after, secret_write_error,
+    store_unavailable,
 };
-use super::devices;
 use super::protocol::SecretWire;
 use crate::ipc::host::{BoxFuture, Host};
 use crate::ipc::protocol::{ErrorCode, IpcError};
@@ -79,27 +79,9 @@ impl SecretsImportReply {
     }
 }
 
-/// Why an import that `device` asked for at `began` must not go on, if it must not. Its session ends
-/// with a timeout or a revoke, but not the work it began.
+/// [`over_after`] of an import.
 pub(super) fn over(began: Instant, data_dir: &Path, device: &str) -> Option<IpcError> {
     over_after(began, TIMEOUT, data_dir, device)
-}
-
-/// [`over`] for a command that has `limit`.
-pub(super) fn over_after(
-    began: Instant,
-    limit: Duration,
-    data_dir: &Path,
-    device: &str,
-) -> Option<IpcError> {
-    if began.elapsed() >= limit {
-        return Some(IpcError::new(ErrorCode::Timeout, "the command timed out"));
-    }
-    match devices::is_paired(data_dir, device) {
-        Ok(true) => None,
-        Ok(false) => Some(IpcError::new(ErrorCode::Unauthorized, "unauthorized")),
-        Err(why) => Some(IpcError::new(ErrorCode::Internal, why)),
-    }
 }
 
 /// The import itself. `over` is asked before the key is made and right before the write.

@@ -5,29 +5,37 @@
 // the list is sent or the step is closed.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useSecretEntryDone } from "@/hooks/use-secret-entry-done";
+import { mcpStateWord } from "@/lib/mcp-state";
 import { newestQuestion } from "@/lib/newest";
 import { secretErrorText, sentSecretErrorText } from "@/lib/secrets-client";
 import * as ipc from "../ipc";
 import { backendLabel } from "../lib/host-summary";
 import { BUTTON, DANGER, LINK, MUTED } from "../lib/ui";
 
-const STATE_LABEL: Record<ipc.McpThere["state"], string> = {
-  connected: "Connected",
-  "needs-auth": "Needs sign-in",
-  failed: "Failed",
-  off: "Off",
-  unavailable: "Not available",
-  unknown: "On the server",
-};
-
-/** How a server of the list does, in a few words: there, else here. */
-function stateText({ here, enabled, there }: ipc.McpSetupServer): string {
-  if (there) {
-    const state = there.reason ?? STATE_LABEL[there.state];
-    return here ? state : `${state} · not on this computer`;
-  }
-  return enabled ? "" : "Off";
+/** What is known of a server there. That nobody said how it does is no state of it. */
+function stateThere({ state, reason }: ipc.McpThere): string {
+  if (reason) return reason;
+  const word = mcpStateWord(state);
+  if (word === "unknown") return "On the server";
+  return word.charAt(0).toUpperCase() + word.slice(1);
 }
+
+/** How a server of the list does, in a few words: there, else here. `hereRead`: is the list of this
+ *  computer known? */
+function stateText({ here, enabled, there }: ipc.McpSetupServer, hereRead: boolean): string {
+  if (!there) return enabled ? "" : "Off";
+  const state = stateThere(there);
+  return here || !hereRead ? state : `${state} · not on this computer`;
+}
+
+/** What the agent says of it can have been read wrong, and nobody looked at it yet. */
+const isUncertain = (server: ipc.McpSetupServer) =>
+  server.asks.some((ask) => ask.check && !ask.known);
+
+const verbOf = (ask: ipc.McpAsk) => {
+  if (ask.known) return "Replace";
+  return ask.check ? "Check" : "Enter";
+};
 
 const canGo = (server: ipc.McpSetupServer) => server.here && server.reason === null;
 
@@ -64,7 +72,7 @@ export function McpStep({
 type Job = "read" | "check" | "send";
 
 function AgentServers({ host, backend }: { host: ipc.HostRecord; backend: string }) {
-  const [servers, setServers] = useState<readonly ipc.McpSetupServer[] | null>(null);
+  const [setup, setSetup] = useState<ipc.McpSetup | null>(null);
   const [error, setError] = useState<string | null>(null);
   /** The one thing being done with the list; the ref is the truth, for a click that comes before the
    *  render. */
@@ -91,7 +99,7 @@ function AgentServers({ host, backend }: { host: ipc.HostRecord; backend: string
       setError(null);
       try {
         const answer = await work();
-        if (isNewest() && answer) setServers(answer.servers);
+        if (isNewest() && answer) setSetup(answer);
         return isNewest() && answer !== null;
       } catch (e) {
         if (isNewest()) setError(textOf(e));
@@ -119,18 +127,26 @@ function AgentServers({ host, backend }: { host: ipc.HostRecord; backend: string
   }, [read, newest]);
 
   // the window kept a value: Rust's list says it is there now
-  const isRead = servers !== null;
+  const isRead = setup !== null;
   const view = useCallback(async () => {
     if (!isRead) return;
-    const now = await ipc.mcpView(host.id, backend).catch(() => null);
-    if (now) setServers((was) => was && now.servers);
+    try {
+      const now = await ipc.mcpView(host.id, backend);
+      setSetup((was) => was && now);
+    } catch (e) {
+      setError(secretErrorText(e));
+    }
   }, [isRead, host.id, backend]);
   useSecretEntryDone(view);
 
   const goes = (server: ipc.McpSetupServer) =>
     canGo(server) && (ticked[server.name] ?? server.enabled);
-  const going = servers?.filter(goes) ?? [];
-  const has = servers?.some((server) => server.there) ?? false;
+  const servers = setup?.servers ?? [];
+  const going = servers.filter(goes);
+  const has = setup !== null && (setup.damaged || servers.some((server) => server.there));
+  const canCheck = setup?.canCheck ?? false;
+  /** A value is being asked for, or the list is at work: what is sent now would be another list. */
+  const held = job !== null || opening !== null;
   const missing = going.some((server) => server.asks.some((ask) => !ask.known));
 
   const check = () => run("check", () => ipc.mcpCheck(host.id, backend));
@@ -138,7 +154,7 @@ function AgentServers({ host, backend }: { host: ipc.HostRecord; backend: string
     const names = going.map((server) => server.name);
     const sent = await run("send", () => ipc.mcpSend(host.id, backend, names), sentSecretErrorText);
     // the list is there; how each does is another question, and a slow one
-    if (sent && names.length > 0) await check();
+    if (sent && canCheck && names.length > 0) await check();
   };
 
   const enter = async (server: string, ask: ipc.McpAsk) => {
@@ -166,13 +182,33 @@ function AgentServers({ host, backend }: { host: ipc.HostRecord; backend: string
           {error}
         </p>
       )}
-      {servers === null && job === null && (
-        <button type="button" className={BUTTON} data-test="server-mcp-retry" onClick={read}>
+      {setup?.unread && (
+        <p role="alert" className={DANGER} data-test="server-mcp-unread">
+          This computer: {setup.unread}
+        </p>
+      )}
+      {(setup === null || setup.unread) && job === null && (
+        <button
+          type="button"
+          className={BUTTON}
+          data-test="server-mcp-retry"
+          onClick={() => void read()}
+        >
           Try again
         </button>
       )}
-      {servers?.length === 0 && <p className={MUTED}>No MCP servers.</p>}
-      {servers && servers.length > 0 && (
+      {setup?.damaged && (
+        <p role="alert" className={DANGER} data-test="server-mcp-damaged">
+          The list on the server is damaged. Send it again, or remove it.
+        </p>
+      )}
+      {setup?.unchecked && (
+        <p role="alert" className={DANGER} data-test="server-mcp-unchecked">
+          The server could not check them: {setup.unchecked}
+        </p>
+      )}
+      {setup && !setup.unread && servers.length === 0 && <p className={MUTED}>No MCP servers.</p>}
+      {servers.length > 0 && (
         <ul className="space-y-1">
           {servers.map((server) => (
             <li key={server.name} className="text-[13px]" data-test={`mcp-server-${server.name}`}>
@@ -191,22 +227,24 @@ function AgentServers({ host, backend }: { host: ipc.HostRecord; backend: string
                   <span className={`truncate ${MUTED}`}>{server.target}</span>
                 </label>
                 <span className={`shrink-0 ${MUTED}`} data-test="mcp-server-state">
-                  {server.reason ?? stateText(server)}
+                  {server.reason ??
+                    (goes(server) && isUncertain(server)
+                      ? "Not certain"
+                      : stateText(server, !setup?.unread))}
                 </span>
               </div>
               {goes(server) &&
                 server.asks.map((ask) => {
-                  const verb = ask.known ? "Replace" : "Enter";
                   const mine = opening === `${server.name}:${ask.name}`;
                   return (
                     <button
                       key={ask.name}
                       type="button"
                       className={`ml-6 ${LINK}`}
-                      disabled={opening !== null || job !== null}
+                      disabled={held}
                       onClick={() => void enter(server.name, ask)}
                     >
-                      {mine ? "Opening…" : `${verb} ${ask.label}…`}
+                      {mine ? "Opening…" : `${verbOf(ask)} ${ask.label}…`}
                     </button>
                   );
                 })}
@@ -214,13 +252,16 @@ function AgentServers({ host, backend }: { host: ipc.HostRecord; backend: string
           ))}
         </ul>
       )}
-      {servers && (servers.length > 0 || has) && (
+      {has && !canCheck && !setup?.damaged && (
+        <p className={MUTED}>The next chat on the server shows how they do.</p>
+      )}
+      {(servers.length > 0 || has) && (
         <div className="flex items-center justify-end gap-2">
-          {has && (
+          {has && canCheck && (
             <button
               type="button"
               className={BUTTON}
-              disabled={job !== null}
+              disabled={held}
               data-test="server-mcp-check"
               onClick={() => void check()}
             >
@@ -230,7 +271,7 @@ function AgentServers({ host, backend }: { host: ipc.HostRecord; backend: string
           <button
             type="button"
             className={BUTTON}
-            disabled={job !== null || missing || (going.length === 0 && !has)}
+            disabled={held || missing || (going.length === 0 && !has)}
             data-test="server-mcp-send"
             onClick={() => void send()}
           >

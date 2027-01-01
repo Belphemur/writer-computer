@@ -5442,6 +5442,10 @@ struct ListingOps(Arc<std::sync::atomic::AtomicUsize>, Option<TransportSlot>);
 type TransportSlot = Arc<Mutex<Option<Arc<super::stdio_transport::StdioTransport>>>>;
 
 impl super::backend::BackendOps for ListingOps {
+    fn label(&self) -> &'static str {
+        "A test"
+    }
+
     fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
         crate::agent::backend::SettingKeys::of_a_test()
     }
@@ -5713,6 +5717,10 @@ fn a_process_that_goes_away_ends_its_running_sub_agent_cards_as_interrupted() {
 pub(super) struct FakeBackendOps;
 
 impl super::backend::BackendOps for FakeBackendOps {
+    fn label(&self) -> &'static str {
+        "A test"
+    }
+
     fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
         crate::agent::backend::SettingKeys::of_a_test()
     }

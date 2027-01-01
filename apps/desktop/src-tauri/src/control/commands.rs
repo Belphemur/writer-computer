@@ -19,9 +19,9 @@ use super::identity;
 use super::protocol::{
     ChatActionArgs, ChatActionReply, ChatCardAnswerArgs, ChatCardAnswerReply, ChatCardArgs,
     ChatCardReply, ChatReadArgs, ChatReadReply, ConfigSet, ConfigView, ControlArgs, FollowSnapshot,
-    FollowSubscribeArgs, FollowUnsubscribeArgs, GatewayFlowArgs, GitSetupArgs, HostGitStatus,
-    OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs, OwnershipTakeCancelArgs,
-    OwnershipTakeCancelReply, OwnershipTakeReply,
+    FollowSubscribeArgs, FollowUnsubscribeArgs, GatewayFlowArgs, GitSetupArgs, GitSshPrepareArgs,
+    HostGitStatus, OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs,
+    OwnershipTakeCancelArgs, OwnershipTakeCancelReply, OwnershipTakeReply,
 };
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
 use crate::ipc::protocol::{ErrorCode, IpcError};
@@ -31,7 +31,7 @@ use crate::ipc::registry::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The default deadline of a control call (SPECs/server-mode-spec.md §4.2).
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -255,6 +255,24 @@ pub(super) fn call_device_id(call: &Call) -> String {
     }
 }
 
+/// Why a command that `device` began at `began`, and that has `limit`, must not go on, if it must not.
+/// Its session ends with a timeout or a revoke, but not the work it began.
+pub(super) fn over_after(
+    began: Instant,
+    limit: Duration,
+    data_dir: &Path,
+    device: &str,
+) -> Option<IpcError> {
+    if began.elapsed() >= limit {
+        return Some(IpcError::new(ErrorCode::Timeout, "the command timed out"));
+    }
+    match devices::is_paired(data_dir, device) {
+        Ok(true) => None,
+        Ok(false) => Some(IpcError::new(ErrorCode::Unauthorized, "unauthorized")),
+        Err(why) => Some(IpcError::new(ErrorCode::Internal, why)),
+    }
+}
+
 fn call_vault_root(call: &Call) -> Result<PathBuf, IpcError> {
     call.vault()
         .map(|v: &Vault| v.root.clone())
@@ -288,7 +306,7 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 37] = [
+static TABLE: [&'static dyn Endpoint; 38] = [
     &HOST_INFO,
     &HOST_ACCEPT,
     &VAULT_INFO,
@@ -315,6 +333,7 @@ static TABLE: [&'static dyn Endpoint; 37] = [
     &GATEWAY_VERIFICATION_REJECT,
     &GIT_STATUS,
     &GIT_SETUP,
+    &GIT_SSH_PREPARE,
     &GIT_SYNC,
     &GIT_REMOTE_REMOVE,
     &FOLLOW_SUBSCRIBE,
@@ -1523,8 +1542,9 @@ static GATEWAY_STATUS: Adapted<GatewayStatusCmd> = Adapted::new(
 
 // ----- git.* (SPECs/server-mode-spec.md §4.3, SPECs/git-sync-spec.md "On a server") -----
 
-/// The four commands of the version history. Each answers with the status there is when it returns:
-/// a clone and a sync go on in the feature's scope, and `git.status` says how they do.
+/// The commands of the version history. Each answers with the status there is when it returns: a
+/// clone, a sync and the making of a key go on in the feature's scope, and `git.status` says how they
+/// do.
 async fn git_call(
     ctx: Call,
     command: &'static str,
@@ -1558,32 +1578,43 @@ impl Rpc for GitCmd {
     }
 }
 
-pub struct GitSetupCmd;
+/// `git.setup` and `git.ssh.prepare`, which bring `A`.
+pub struct GitArgsCmd<A> {
+    name: &'static str,
+    args: std::marker::PhantomData<fn(A)>,
+}
 
-impl Rpc for GitSetupCmd {
-    type Args = GitSetupArgs;
+impl<A> GitArgsCmd<A> {
+    const fn new(name: &'static str) -> Self {
+        let args = std::marker::PhantomData;
+        GitArgsCmd { name, args }
+    }
+}
+
+impl<A: Serialize + serde::de::DeserializeOwned + Send + 'static> Rpc for GitArgsCmd<A> {
+    type Args = A;
     type Reply = HostGitStatus;
 
     fn name(&self) -> &'static str {
-        "git.setup"
+        self.name
     }
 
-    fn call(
-        &self,
-        ctx: Call,
-        args: GitSetupArgs,
-    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+    fn call(&self, ctx: Call, args: A) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        let name = self.name;
         Box::pin(async move {
             let args = serde_json::to_value(args)
                 .map_err(|_| IpcError::invalid_args("the setup could not be read"))?;
-            git_call(ctx, "git.setup", ControlArgs::Json(args)).await
+            git_call(ctx, name, ControlArgs::Json(args)).await
         })
     }
 }
 
 static GIT_STATUS: Adapted<GitCmd> =
     Adapted::new(GitCmd { name: "git.status" }, DEFAULT_DESCRIPTOR);
-static GIT_SETUP: Adapted<GitSetupCmd> = Adapted::new(GitSetupCmd, DEFAULT_DESCRIPTOR);
+static GIT_SETUP: Adapted<GitArgsCmd<GitSetupArgs>> =
+    Adapted::new(GitArgsCmd::new("git.setup"), DEFAULT_DESCRIPTOR);
+static GIT_SSH_PREPARE: Adapted<GitArgsCmd<GitSshPrepareArgs>> =
+    Adapted::new(GitArgsCmd::new("git.ssh.prepare"), DEFAULT_DESCRIPTOR);
 static GIT_SYNC: Adapted<GitCmd> = Adapted::new(GitCmd { name: "git.sync" }, DEFAULT_DESCRIPTOR);
 static GIT_REMOTE_REMOVE: Adapted<GitCmd> = Adapted::new(
     GitCmd {

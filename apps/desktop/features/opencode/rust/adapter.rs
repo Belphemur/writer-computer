@@ -7,6 +7,7 @@
 
 use super::config::role_rules;
 use super::opencode_api::ModelRef;
+use crate::agent::mcp_servers::Marks;
 use crate::agent::mcp_wiring::{Launch, ToolsAdapter, WriterServer};
 use crate::agent::roles::{
     backend_name, delegation_sentence, leak_read_tools, offered_roles, role_prompt, role_tools,
@@ -117,6 +118,12 @@ impl ToolsAdapter for OpencodeAdapter {
             })
             .to_string(),
         )
+    }
+
+    /// Filled in wherever they stand in its config (`config/variables` of its documentation, and
+    /// `fixtures/global-c16-mcp-references.json`).
+    fn reference_marks(&self) -> Marks {
+        super::mcp_servers::MARKS
     }
 
     fn takes_value(&self, value: &str) -> bool {

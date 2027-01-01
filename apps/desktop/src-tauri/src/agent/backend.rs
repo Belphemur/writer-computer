@@ -207,6 +207,9 @@ pub struct ModelsCtx<'a> {
 
 /// Everything about a backend that touches its program.
 pub trait BackendOps: Send + Sync {
+    /// What a person calls the program, in a question of the desktop.
+    fn label(&self) -> &'static str;
+
     /// The settings this backend is started with.
     fn setting_keys(&self) -> &'static SettingKeys;
 
@@ -329,6 +332,7 @@ pub trait BackendOps: Send + Sync {
     fn forget(&self, _ctx: &ForgetCtx<'_>) {}
 }
 
+/// One agent program Writer can drive.
 pub struct Backend {
     /// The id the `agent.turn-finished` point, the chat note and the settings know the backend by.
     pub id: &'static str,
@@ -411,6 +415,10 @@ fn mcp_target(ctx: &HelperCtx<'_>) -> ProbeTarget {
 }
 
 impl BackendOps for ClaudeOps {
+    fn label(&self) -> &'static str {
+        "Claude Code"
+    }
+
     fn setting_keys(&self) -> &'static SettingKeys {
         &super::chat_fold::agent_backends().claude_keys
     }
@@ -464,7 +472,8 @@ impl BackendOps for ClaudeOps {
         ctx: &HelperCtx<'_>,
         probe: &dyn McpProbe,
     ) -> Result<Vec<ReadServer>, String> {
-        super::claude_mcp::definitions(&mcp_target(ctx), ctx.spawner, probe)
+        let marks = ClaudeAdapter.reference_marks();
+        super::claude_mcp::definitions(marks, &mcp_target(ctx), ctx.spawner, probe)
     }
 
     fn connect(&self, init: TransportInit) -> Result<Arc<dyn Transport>, String> {
@@ -853,6 +862,10 @@ mod tests {
     fn the_default_is_no_list() {
         struct Bare;
         impl BackendOps for Bare {
+            fn label(&self) -> &'static str {
+                "A test"
+            }
+
             fn setting_keys(&self) -> &'static SettingKeys {
                 SettingKeys::of_a_test()
             }

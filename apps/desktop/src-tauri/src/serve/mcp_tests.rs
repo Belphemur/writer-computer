@@ -2,6 +2,7 @@
 //! what they gave it. OpenCode's half of the start: `features/opencode/rust/host_tests.rs`.
 
 use super::agent_host_tests::{agent_host, AgentHost};
+use crate::agent::events::{McpServerStatus, McpState};
 use crate::agent::mcp_servers::{FILE, VAR_PREFIX};
 use crate::control::mcp::{self, McpListReply, McpSetArgs};
 use crate::features::{host_list, Host};
@@ -133,6 +134,9 @@ fn a_chat_of_the_host_starts_with_the_servers_it_was_given() {
     let args = servers["files"]["args"].as_array().unwrap();
     assert_eq!(value_of(args[1].as_str().unwrap()), "a b");
 
+    // the chat's own key to Writer's tools is not for the program of a server
+    assert_eq!(servers["files"]["env"]["WRITER_CHAT_KEY"], "");
+
     // what a title, model or version call is started with has none of them
     let other = crate::serve::agents::injected_env_for(h.served.host.secrets(), "claude");
     assert!(!other.iter().any(|(var, _)| var.starts_with(VAR_PREFIX)));
@@ -188,6 +192,93 @@ fn a_list_is_refused_in_a_turn_without_a_pairing_or_too_late() {
     assert!(refused.contains("unknown command"), "{refused}");
 }
 
+/// What is off is off before a value of the new list is stored, and a turn that begins while the change
+/// is being looked at stops it: its process goes on with what it was started with.
+#[test]
+fn what_is_off_is_switched_off_first_and_a_turn_that_just_began_stops_the_change() {
+    let Some((h, program)) = host() else { return };
+    let off = "agent.claude.disabled-mcp-servers";
+    let args: McpSetArgs = serde_json::from_value(given(&program)).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let over = || {
+        asked.set(asked.get() + 1);
+        let now = host_list(&h.served.host, SERVE_LABEL, off);
+        let want: &[&str] = if asked.get() == 1 { &[] } else { &["off_one"] };
+        assert_eq!(now, want, "asked {} times", asked.get());
+        None
+    };
+    mcp::set(&h.served.host, &args, &over).unwrap();
+    assert_eq!(
+        asked.get(),
+        2,
+        "before anything is written, and at the store"
+    );
+
+    let had = list(&h);
+    let chat = h.chat();
+    let begin = || {
+        if !h.chats().turn(&chat.chat_id).running {
+            h.send(&chat, "[fake:slow] half an answer");
+        }
+        None
+    };
+    let nothing: McpSetArgs =
+        serde_json::from_value(json!({"backend": "claude", "servers": []})).unwrap();
+    let refused = mcp::set(&h.served.host, &nothing, &begin).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Conflict);
+    assert!(h.chats().turn(&chat.chat_id).running, "its process lives");
+    assert_eq!(list(&h), had);
+    assert_eq!(host_list(&h.served.host, SERVE_LABEL, off), ["off_one"]);
+    h.chats().sessions().kill_all();
+}
+
+/// A list that cannot be read says so, and is replaced by the next one; what a server did before its
+/// address changed is not said of the new one; and a switch that would take another server with it is
+/// refused before anything changes.
+#[test]
+fn a_list_is_what_it_says_it_is() {
+    let Some((h, program)) = host() else { return };
+    let ask = |h: &AgentHost| {
+        h.served
+            .control("mcp.list", json!({"backend": "claude"}))
+            .unwrap()
+    };
+    std::fs::write(h.served.data.join(FILE), "{").unwrap();
+    assert_eq!(ask(&h), json!({"servers": [], "damaged": true}));
+    set(&h, given(&program)).unwrap();
+    assert_eq!(ask(&h).get("damaged"), None);
+
+    let seen = [McpServerStatus {
+        name: "notes".into(),
+        status: McpState::Connected,
+        in_process: false,
+    }];
+    let root = h.served.host.workspace_root(SERVE_LABEL).unwrap();
+    h.chats().sessions().mcp().observe("claude", &root, &seen);
+    assert_eq!(list(&h)[0]["state"], "connected");
+    let mut moved = given(&program);
+    moved["servers"][0]["address"] = json!("https://elsewhere.example.test");
+    set(&h, moved).unwrap();
+    assert_eq!(list(&h)[0]["state"], "unknown");
+
+    let before = list(&h);
+    let two = |first: bool| {
+        json!({"backend": "claude", "servers": [
+            {"name": "tools", "transport": "http", "address": "https://a.example.test", "enabled": first},
+            {"name": "tools__files", "transport": "http", "address": "https://b.example.test", "enabled": true},
+        ]})
+    };
+    let refused = set(&h, two(false)).unwrap_err();
+    assert_eq!(refused.code, ErrorCode::InvalidArgs);
+    assert!(
+        refused.message.starts_with("tools__files: "),
+        "{}",
+        refused.message
+    );
+    assert_eq!(list(&h), before);
+    set(&h, two(true)).unwrap();
+}
+
 /// The frames both sides are pinned to. What a later version adds to a server of the list, or a state
 /// this one does not know, is read.
 #[test]
@@ -201,7 +292,7 @@ fn the_vectors_are_a_list_sent_and_a_list_answered() {
     };
     let sent: McpSetArgs = serde_json::from_value(frame("call mcp.set")["args"].clone()).unwrap();
     for server in &sent.servers {
-        server.check().unwrap();
+        server.check(&["${"]).unwrap();
     }
     assert_eq!(sent.values.len(), 4);
     let printed = format!("{sent:?}");

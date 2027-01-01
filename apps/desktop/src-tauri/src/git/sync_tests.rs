@@ -1093,7 +1093,7 @@ fn stopping_the_scope_kills_the_git_child() {
 
 #[test]
 fn remote_urls_are_checked_and_credentials_are_refused() {
-    use super::super::transport::{check_url, display_url};
+    use super::super::remote_url::{display, RemoteUrl};
     for ok in [
         "git@github.com:me/vault.git",
         "https://github.com/me/vault.git",
@@ -1102,7 +1102,7 @@ fn remote_urls_are_checked_and_credentials_are_refused() {
         "file:///tmp/remote.git",
         "/srv/git/vault.git",
     ] {
-        assert!(check_url(ok).is_ok(), "{ok}");
+        assert!(RemoteUrl::parse(ok).is_ok(), "{ok}");
     }
     for bad in [
         "",
@@ -1112,22 +1112,22 @@ fn remote_urls_are_checked_and_credentials_are_refused() {
         "just words",
         "https://x/a b",
     ] {
-        assert!(check_url(bad).is_err(), "{bad}");
+        assert!(RemoteUrl::parse(bad).is_err(), "{bad}");
     }
     assert_eq!(
-        display_url("https://me@github.com/me/vault.git"),
+        display("https://me@github.com/me/vault.git"),
         "github.com/me/vault"
     );
     assert_eq!(
-        display_url("https://git.example.test:3000/me/v.git"),
+        display("https://git.example.test:3000/me/v.git"),
         "git.example.test:3000/me/v"
     );
     assert_eq!(
-        display_url("ssh://git@git.example.test:2222/me/v.git"),
+        display("ssh://git@git.example.test:2222/me/v.git"),
         "git.example.test:2222/me/v"
     );
     assert_eq!(
-        display_url("git@github.com:me/vault.git"),
+        display("git@github.com:me/vault.git"),
         "github.com/me/vault"
     );
 }
@@ -1646,9 +1646,7 @@ fn a_failed_push_leaves_no_sync_record() {
     b.write("B.md", "b2\n");
     b.commit();
     let hook = w.remote.join("hooks/pre-receive");
-    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_script::write_program(&hook, "#!/bin/sh\nexit 1\n");
     let o = b.sync();
     assert!(o.error.is_some());
     // the branch moved and the working tree followed: nothing is left to recover

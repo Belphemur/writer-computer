@@ -12,7 +12,7 @@
 //! The server is one more for the backend to start (or to serve on its own channel), added next to
 //! whatever the user's own settings define; no config file of the user is read or written.
 
-use super::mcp_servers::{GivenServer, ServersLaunch};
+use super::mcp_servers::{GivenServer, Marks, ServersLaunch};
 use super::tool_keys::ToolKeys;
 use super::tool_table::ToolTable;
 use crate::cli::mcp::{self, ToolSpec};
@@ -197,6 +197,9 @@ pub trait ToolsAdapter: std::fmt::Debug {
     fn launch_servers(&self, _servers: &[GivenServer], _file: &Path) -> Option<ServersLaunch> {
         None
     }
+    /// The starts of what the backend replaces by a variable or a file in a server's definition: text
+    /// of the user's with one of them would not stay what it is.
+    fn reference_marks(&self) -> Marks;
     /// Can the backend fill `value` in where a definition names it?
     fn takes_value(&self, _value: &str) -> bool {
         true
@@ -446,6 +449,10 @@ impl FakeAdapter {
 
 #[cfg(test)]
 impl ToolsAdapter for FakeAdapter {
+    fn reference_marks(&self) -> Marks {
+        &[]
+    }
+
     fn tool_table(&self) -> &'static ToolTable {
         crate::agent::backend::claude().tools()
     }

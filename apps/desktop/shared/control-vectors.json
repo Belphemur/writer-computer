@@ -210,7 +210,8 @@
                 "reason": "Not on this server",
                 "stored": ["args", "env.FILES_TOKEN"]
               }
-            ]
+            ],
+            "can_check": true
           }
         }
       }

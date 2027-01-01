@@ -274,6 +274,15 @@ impl SkillRun {
 
 pub type SkillRuns = BTreeMap<String, SkillRun>;
 
+/// Why [`PluginSecrets::feature_replace`] changed nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotReplaced {
+    /// What was given cannot be stored: the sentence names the limit.
+    Given(String),
+    /// The store could not be read or written, in its own words: a caller shows none of them.
+    Store(String),
+}
+
 /// The most "Always allow" entries kept, outside [`MAX_SECRETS`].
 pub const MAX_SKILL_RUNS: usize = 200;
 
@@ -1378,39 +1387,43 @@ impl PluginSecrets {
     }
 
     /// Makes `values` the feature secrets whose key starts with `prefix`, in one write: each is
-    /// stored, and any other is removed. `wanted` is asked last, right before the write (`false`: it
+    /// stored, and any other is removed, but for one that `keep` names. `wanted` is asked last, right before the write (`false`: it
     /// was not, and nothing is written).
     pub fn feature_replace(
         &self,
         prefix: &str,
         values: &SecretValues,
+        keep: &dyn Fn(&str) -> bool,
         wanted: &dyn Fn() -> bool,
-    ) -> Result<bool, String> {
-        check_feature_key(prefix)?;
-        for (key, value) in &values.0 {
-            if !key.starts_with(prefix) {
-                return Err("EINVAL: a secret of another feature".into());
-            }
-            check_id(key)?;
-            check_value(value)?;
-        }
+    ) -> Result<bool, NotReplaced> {
+        let check = || -> Result<(), String> {
+            check_feature_key(prefix)?;
+            values.0.iter().try_for_each(|(key, value)| {
+                if !key.starts_with(prefix) {
+                    return Err("EINVAL: a secret of another feature".into());
+                }
+                check_id(key)?;
+                check_value(value)
+            })
+        };
+        check().map_err(NotReplaced::Given)?;
         let mut g = self.cache.lock();
-        let mut next = self.loaded(&mut g)?.clone();
+        let mut next = self.loaded(&mut g).map_err(NotReplaced::Store)?.clone();
         let before = next.secrets.clone();
         for key in before.keys().filter(|k| k.starts_with(prefix)) {
-            if !values.0.contains_key(key) {
+            if !values.0.contains_key(key) && !keep(key) {
                 next.forget(key);
             }
         }
         next.secrets.extend(values.0.clone());
         if next.secrets.len() > MAX_SECRETS && next.secrets.len() > before.len() {
-            return Err(too_many_secrets());
+            return Err(NotReplaced::Given(too_many_secrets()));
         }
         if !wanted() {
             return Ok(false);
         }
         if next.secrets != before {
-            self.commit(&mut g, next)?;
+            self.commit(&mut g, next).map_err(NotReplaced::Store)?;
         }
         Ok(true)
     }
@@ -2601,20 +2614,30 @@ mod tests {
         }
         let before = doc(&f);
         let list = to_import(&[("features.x.a.kept", "now"), ("features.x.a.new", "n")]);
-        let replace = |values: &SecretValues| s.feature_replace("features.x.a.", values, &|| true);
+        let replace = |values: &SecretValues| {
+            s.feature_replace("features.x.a.", values, &|_| false, &|| true)
+        };
 
         assert!(!s
-            .feature_replace("features.x.a.", &list, &|| false)
+            .feature_replace("features.x.a.", &list, &|_| false, &|| false)
             .unwrap());
         for bad in ["features.x.ab.k", "plug"] {
             assert!(replace(&to_import(&[("features.x.a.new", "n"), (bad, "evil")])).is_err());
         }
-        assert!(s.feature_replace("plug", &list, &|| true).is_err());
+        let other = s.feature_replace("plug", &list, &|_| false, &|| true);
+        assert!(matches!(other, Err(NotReplaced::Given(_))));
         *f.fail_set.lock() = Some("the store is locked".into());
-        assert_eq!(replace(&list).unwrap_err(), "the store is locked");
+        let locked = NotReplaced::Store("the store is locked".into());
+        assert_eq!(replace(&list), Err(locked));
         *f.fail_set.lock() = None;
         assert_eq!(doc(&f), before);
         assert_eq!(s.feature_get("features.x.a.new").unwrap(), None);
+
+        let keep = |key: &str| key.ends_with(".old");
+        assert!(s
+            .feature_replace("features.x.a.", &list, &keep, &|| true)
+            .unwrap());
+        assert!(s.feature_get("features.x.a.old").unwrap().is_some());
 
         let writes = *f.sets.lock();
         assert!(replace(&list).unwrap());

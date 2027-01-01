@@ -8,6 +8,7 @@ import { newestQuestion } from "@/lib/newest";
 import { agentSecretNameProblem, secretErrorText } from "@/lib/secrets-client";
 import { confirmAction } from "@/lib/tauri";
 import * as ipc from "../ipc";
+import { NEXT_TOKEN_SECRET } from "../lib/git-state";
 import { LINK, MUTED } from "../lib/ui";
 
 /** The secret-entry window for many secrets at once: this computer's, or an exported file's. */
@@ -37,7 +38,8 @@ export function HostSecrets({ host }: { host: ipc.HostRecord }) {
     try {
       const listed = await ipc.secretsList(host.id);
       if (!isNewest()) return;
-      setSecrets(listed);
+      // (one that waits for its check is entered in the Git step)
+      setSecrets(listed.filter((s) => s.set || s.name !== NEXT_TOKEN_SECRET));
       setLoadError(null);
     } catch (e) {
       if (isNewest()) setLoadError(secretErrorText(e));

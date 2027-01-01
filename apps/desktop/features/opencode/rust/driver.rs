@@ -136,6 +136,10 @@ pub fn models_kept(
 }
 
 impl BackendOps for Driver {
+    fn label(&self) -> &'static str {
+        "OpenCode"
+    }
+
     fn setting_keys(&self) -> &'static SettingKeys {
         config::setting_keys()
     }

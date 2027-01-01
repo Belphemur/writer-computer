@@ -1,0 +1,25 @@
+{
+ "question": "K9: mcp list and mcp get of a folder's own servers",
+ "claude_version": "2.1.358 (Claude Code)",
+ "servers": {
+  "waits": {
+   "exit": 0,
+   "stdout": "waits:\n  Scope: Project config (shared via .mcp.json)\n  Status: \u23f8 Pending approval (run `claude` here and approve when asked)\n  Type: stdio\n  Command: /usr/bin/node\n  Args: <server> --name waits\n\nTo remove this server, run: claude mcp remove waits -s project\n",
+   "stderr": ""
+  },
+  "approved": {
+   "exit": 0,
+   "stdout": "approved:\n  Scope: Project config (shared via .mcp.json)\n  Status: \u2714 Connected\n  Type: stdio\n  Command: /usr/bin/node\n  Args: <server> --name approved\n\nTo remove this server, run: claude mcp remove approved -s project\n",
+   "stderr": ""
+  },
+  "rejected": {
+   "exit": 0,
+   "stdout": "rejected:\n  Scope: Project config (shared via .mcp.json)\n  Status: \u2718 Rejected (see disabledMcpjsonServers in settings)\n  Type: stdio\n  Command: /usr/bin/node\n  Args: <server> --name rejected\n\nTo remove this server, run: claude mcp remove rejected -s project\n",
+   "stderr": ""
+  }
+ },
+ "list": {
+  "exit": 0,
+  "stdout": "Checking MCP server health\u2026\n\nwaits: /usr/bin/node <server> --name waits - \u23f8 Pending approval (run `claude` here and approve when asked)\napproved: /usr/bin/node <server> --name approved - \u2714 Connected\n"
+ }
+}

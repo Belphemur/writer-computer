@@ -256,8 +256,9 @@ pub const SHELL_WRAPPER_NAME: &str = "writer-shell";
 
 /// What Writer sets for the server and no command the agent runs has any business seeing: the
 /// password, Writer's config, the switches and the config home. [`isolated_env`] sets exactly
-/// these (a test says so) and [`shell_wrapper`] unsets exactly these.
-const SERVER_VARS: [&str; 5] = [
+/// these (a test says so) and [`shell_wrapper`] unsets exactly these; an MCP server a desktop gave this
+/// server gets them empty.
+pub(super) const SERVER_VARS: [&str; 5] = [
     "OPENCODE_SERVER_PASSWORD",
     "OPENCODE_CONFIG",
     "OPENCODE_DISABLE_PROJECT_CONFIG",

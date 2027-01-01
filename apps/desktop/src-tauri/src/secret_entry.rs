@@ -74,6 +74,9 @@ pub enum Purpose {
         server: String,
         address: String,
         replaces: bool,
+        /// What the person should know of its form, or of the value Writer holds for it. Never a part
+        /// of a value.
+        note: Option<String>,
         put: Put,
     },
     /// Settings > Secrets, "Export…": the chosen secrets go to an encrypted file.
@@ -207,6 +210,8 @@ pub struct Info {
     pub replaces: bool,
     /// The value is kept in memory until the person sends it to that server.
     pub held: bool,
+    /// What to know of its form, or of the value that is held. Never a part of a value.
+    pub note: Option<String>,
 }
 
 /// What a submit needs from the app: the store, the dialog and the agent's consumer.
@@ -439,7 +444,11 @@ impl Entries {
             server_address: None,
             replaces,
             held: matches!(purpose, Purpose::Held { .. }),
+            note: None,
         };
+        if let Purpose::Held { note, .. } = &purpose {
+            info.note.clone_from(note);
+        }
         match purpose {
             Purpose::Settings | Purpose::Export | Purpose::Import => {}
             Purpose::Agent { project } => {

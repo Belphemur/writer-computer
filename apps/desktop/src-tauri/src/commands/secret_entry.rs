@@ -725,6 +725,7 @@ mod tests {
             server: None,
             server_address: None,
             held: false,
+            note: None,
             replaces: false,
         };
         assert_eq!(

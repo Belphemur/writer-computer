@@ -1,6 +1,6 @@
 """K7 (ADR 2026-12-31 "Give a server the desktop's MCP servers"): what `claude mcp get <name>` prints, for each kind of server and
 value. The temp user config (never the real one) holds made-up servers; no model is involved. The output is kept as it is printed,
-in full: `mcp_servers.rs` reads the definition back from it. On macOS run it under a `sandbox-exec` profile that denies the
+but for the words `scrub_text` changes (it makes `Auth` of `Authorization`): `mcp_servers.rs` reads the definition back from it. On macOS run it under a `sandbox-exec` profile that denies the
 keychain, `/usr/bin/security` and the real home's agent folders: the program looks for a stored sign-in of a remote server."""
 import os, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))

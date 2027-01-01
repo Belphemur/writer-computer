@@ -25,7 +25,7 @@ use crate::control::protocol::SecretWire;
 use crate::error::AppError;
 use crate::features::{host_list, Host, TauriHost};
 use crate::secret_confirm;
-use crate::secret_entry::{Purpose, Request};
+use crate::secret_entry::{Prefill, Purpose, Request};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -40,6 +40,8 @@ pub struct McpAsk {
     pub label: String,
     /// It was typed here, or the server has it from before.
     pub known: bool,
+    /// Its program says it in a way that can be read wrong: the person looks at what was read.
+    pub check: bool,
 }
 
 /// How a server of the list does on the paired server.
@@ -71,6 +73,14 @@ pub struct McpSetupServer {
 #[serde(rename_all = "camelCase")]
 pub struct McpSetup {
     pub servers: Vec<McpSetupServer>,
+    /// Can the server be asked how each does?
+    pub can_check: bool,
+    /// The list the server has cannot be read.
+    pub damaged: bool,
+    /// Why this computer's own servers could not be read: only those of the server are in the list.
+    pub unread: Option<String>,
+    /// Why the server could not say how each does.
+    pub unchecked: Option<String>,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -87,7 +97,9 @@ struct Draft {
     target: Option<Target>,
     /// Each with the names its program hid. What is typed for them joins the other values.
     here: Vec<(ReadServer, Vec<SecretRef>)>,
-    there: Vec<McpListedServer>,
+    /// Why there is nothing in `here`.
+    unread: Option<String>,
+    there: McpListReply,
     sending: bool,
 }
 
@@ -113,7 +125,8 @@ impl Drafts {
             serial,
             target: None,
             here: Vec::new(),
-            there: Vec::new(),
+            unread: None,
+            there: McpListReply::default(),
             sending: false,
         };
         self.open.lock().insert(key.clone(), draft);
@@ -138,6 +151,11 @@ impl Drafts {
         Arc::clone(reading.entry(backend.to_string()).or_default())
     }
 
+    /// The feature stops: whatever was typed is forgotten.
+    pub(super) fn clear(&self) {
+        self.open.lock().clear();
+    }
+
     /// Forgets what the steps of `window` hold, or those of one server.
     pub(super) fn close(&self, window: &str, host: Option<&str>) {
         let of_it = |key: &Key| key.window == window && host.is_none_or(|h| h == key.host);
@@ -153,6 +171,7 @@ impl Draft {
                 == (&server.def.name, server.def.transport, &server.def.target())
         };
         self.there
+            .servers
             .iter()
             .find(same)
             .map_or(&[], |l| l.stored.as_slice())
@@ -160,7 +179,7 @@ impl Draft {
 
     fn view(&self) -> McpSetup {
         let there = |name: &str| {
-            let listed = self.there.iter().find(|l| l.name == name)?;
+            let listed = self.there.servers.iter().find(|l| l.name == name)?;
             Some(McpThere {
                 state: listed.state,
                 reason: listed.reason.clone(),
@@ -172,6 +191,7 @@ impl Draft {
                 name: name.clone(),
                 label: name.label().to_string(),
                 known: !hides.contains(name) || kept.contains(name),
+                check: server.guesses.0.contains_key(name.as_str()),
             });
             McpSetupServer {
                 name: server.def.name.clone(),
@@ -184,7 +204,7 @@ impl Draft {
             }
         });
         let is_here = |name: &str| self.here.iter().any(|(s, _)| s.def.name == name);
-        let only_there = self.there.iter().filter(|l| !is_here(&l.name));
+        let only_there = self.there.servers.iter().filter(|l| !is_here(&l.name));
         let only_there = only_there.map(|l| McpSetupServer {
             name: l.name.clone(),
             target: l.target.clone(),
@@ -196,6 +216,10 @@ impl Draft {
         });
         McpSetup {
             servers: here.chain(only_there).collect(),
+            can_check: self.there.can_check,
+            damaged: self.there.damaged,
+            unread: self.unread.clone(),
+            unchecked: self.there.error.clone(),
         }
     }
 
@@ -267,6 +291,9 @@ fn definitions<R: Runtime>(
             server.def.enabled &= switches.on(&server.def.name);
         }
     }
+    for server in &mut read {
+        server.check_values(backend.mcp());
+    }
     Ok(read)
 }
 
@@ -276,16 +303,14 @@ fn list<R: Runtime>(
     target: &Target,
     backend: &str,
     refresh: bool,
-) -> Result<Vec<McpListedServer>, AppError> {
+) -> Result<McpListReply, AppError> {
     let args = McpListArgs {
         backend: backend.to_string(),
         refresh,
     };
     let now = target.unchanged(app)?;
     let reply = now.call_typed::<McpListReply, _>(MCP_LIST, "mcp.list", Some(&args));
-    reply
-        .map(|r| r.servers)
-        .map_err(|e| AppError::Refused(said(e, false)))
+    reply.map_err(|e| AppError::Refused(said(e, false)))
 }
 
 fn read<R: Runtime>(app: &AppHandle<R>, key: &Key, serial: u64) -> Result<McpSetup, AppError> {
@@ -295,11 +320,17 @@ fn read<R: Runtime>(app: &AppHandle<R>, key: &Key, serial: u64) -> Result<McpSet
     let there = list(app, &target, &key.backend, false)?;
     let turn = drafts.turn(&key.backend);
     let _one = turn.lock();
-    drafts.with(key, Some(serial), |_| ())?;
-    let here = definitions(app, &key.window, &key.backend)?;
     drafts.with(key, Some(serial), |draft| {
         draft.target = Some(target);
         draft.there = there;
+    })?;
+    // the list of the server stands without it: it can still be looked at and taken away
+    let (here, unread) = match definitions(app, &key.window, &key.backend) {
+        Ok(here) => (here, None),
+        Err(why) => (Vec::new(), Some(why.to_string())),
+    };
+    drafts.with(key, Some(serial), |draft| {
+        draft.unread = unread;
         let with_hidden = |server: ReadServer| {
             let hidden = server.hidden();
             (server, hidden)
@@ -363,6 +394,26 @@ pub async fn server_mcp_check<R: Runtime>(
     .await
 }
 
+/// The secret-entry window for one value: what it is called there, what is done with it, and what
+/// Writer holds for it already.
+type Asked = (String, Purpose, Option<Prefill>);
+
+/// What to know of the arguments: how the guess was made, and how a list is typed.
+fn note_of(name: &SecretRef, guess: Option<&str>) -> Option<String> {
+    const FORM: &str = r#"["-y", "two words"]"#;
+    if *name != SecretRef::args() {
+        return None;
+    }
+    let guess = guess.and_then(|g| serde_json::from_str::<Vec<String>>(g).ok());
+    Some(match guess {
+        Some(args) => format!(
+            "Read as {} arguments, one at each space. Change them if one has a space in it, as a list: {FORM}",
+            args.len()
+        ),
+        None => format!("As a list: {FORM}"),
+    })
+}
+
 /// What the secret-entry window does with a value for `name` of `server`, and what it calls it: it is
 /// kept in the draft until the person sends the list.
 fn value_for<R: Runtime>(
@@ -370,7 +421,7 @@ fn value_for<R: Runtime>(
     key: Key,
     server: String,
     name: String,
-) -> Result<(String, Purpose), AppError> {
+) -> Result<Asked, AppError> {
     let name = SecretRef::try_from(name).map_err(AppError::Refused)?;
     let asked = drafts_of(app)?.with(&key, None, |draft| {
         let of_it = |(s, hidden): &&(ReadServer, Vec<SecretRef>)| {
@@ -378,11 +429,14 @@ fn value_for<R: Runtime>(
         };
         let (of, _) = draft.here.iter().find(of_it)?;
         let known = !of.hidden().contains(&name) || draft.kept(of).contains(&name);
-        Some((draft.serial, draft.target.clone()?, known))
+        // once it is known, the guess is not what is there any more
+        let guess = of.guesses.0.get(name.as_str()).filter(|_| !known).cloned();
+        Some((draft.serial, draft.target.clone()?, known, guess))
     })?;
-    let (serial, target, replaces) =
+    let (serial, target, replaces, guess) =
         asked.ok_or_else(|| AppError::Refused(format!("{server} does not ask for it")))?;
     let title = format!("{server}: {}", name.label());
+    let note = note_of(&name, guess.as_deref());
     let app = app.clone();
     let put = Arc::new(move |_: &str, value: &str| -> Result<(), String> {
         let words = |e: AppError| e.to_string();
@@ -392,7 +446,7 @@ fn value_for<R: Runtime>(
             name: &name,
             value,
         };
-        check_value(&sent, &|v| backend.mcp().takes_value(v))?;
+        check_value(&sent, backend.mcp())?;
         let keep = |draft: &mut Draft| {
             let of = draft.here.iter_mut().find(|(s, _)| s.def.name == server);
             if let Some((of, _)) = of {
@@ -406,9 +460,10 @@ fn value_for<R: Runtime>(
         server: target.host.name,
         address: target.host.address,
         replaces,
+        note,
         put,
     };
-    Ok((title, purpose))
+    Ok((title, purpose, guess.map(Prefill::new)))
 }
 
 /// Opens the secret-entry window for the value `name` of `server`. It is typed there; this command
@@ -425,7 +480,7 @@ pub async fn server_mcp_enter<R: Runtime>(
     let key = key_of(&webview, id, backend);
     let opener = webview.label().to_string();
     blocking(move || {
-        let (title, purpose) = value_for(&app, key, server, name)?;
+        let (title, purpose, prefill) = value_for(&app, key, server, name)?;
         crate::commands::secret_entry::open(
             &app,
             Request {
@@ -434,7 +489,7 @@ pub async fn server_mcp_enter<R: Runtime>(
                 purpose,
                 done: crate::commands::secret_entry::tell_opener(app.clone(), opener.clone()),
                 opener,
-                prefill: None,
+                prefill,
             },
         )
     })
@@ -454,10 +509,11 @@ fn send<R: Runtime>(
         let target = draft.target.clone().ok_or("The list is not read yet")?;
         let args = draft.call(&key.backend, names)?;
         draft.sending = true;
-        Ok((draft.serial, target, args, draft.there.len()))
+        let had = draft.there.servers.iter().map(|l| l.name.clone());
+        Ok((draft.serial, target, args, had.collect::<Vec<_>>()))
     })?;
     let (serial, target, args, had) = begun.map_err(AppError::Refused)?;
-    let sent = deliver(app, drafts, (key, serial), &target, &args, had);
+    let sent = deliver(app, drafts, (key, serial), &target, &args, &had);
     // gone when the step was closed meanwhile, and nothing is pending then
     let _ = drafts.with(key, Some(serial), |draft| draft.sending = false);
     sent
@@ -470,12 +526,15 @@ fn deliver<R: Runtime>(
     (key, serial): (&Key, u64),
     target: &Target,
     args: &McpSetArgs,
-    had: usize,
+    had: &[String],
 ) -> Result<Option<McpSetup>, AppError> {
     let confirm = Arc::clone(&app.state::<ConfirmPort>().0);
     let to = (target.host.name.as_str(), target.host.address.as_str());
-    let counts = (args.servers.len(), args.values.len(), had);
-    if !secret_confirm::send_mcp_servers(&*confirm, to, counts) {
+    let (_, backend) = agent_of(app, &key.backend)?;
+    let names: Vec<&str> = args.servers.iter().map(|d| d.name.as_str()).collect();
+    let had: Vec<&str> = had.iter().map(String::as_str).collect();
+    let goes = (names.as_slice(), args.values.len());
+    if !secret_confirm::send_mcp_servers(&*confirm, to, backend.ops().label(), goes, &had) {
         return Ok(None);
     }
     // the step was closed while the person was asked: that is a no
@@ -483,10 +542,14 @@ fn deliver<R: Runtime>(
     let now = target.unchanged(app)?;
     let reply = now.call_typed::<McpListReply, _>(MCP_SET, "mcp.set", Some(args));
     let reply = reply.map_err(|e| AppError::Refused(said(e, true)))?;
-    log::info!(target: "server", "mcp servers sent (servers={}, values={})", counts.0, counts.1);
+    log::info!(target: "server", "mcp servers sent (servers={}, values={})", goes.0.len(), goes.1);
     drafts
         .with(key, Some(serial), |draft| {
-            draft.there = reply.servers;
+            draft.there = reply;
+            // "Kept until you press Send": what was typed is on the server now
+            for (server, hidden) in &mut draft.here {
+                hidden.iter().for_each(|name| server.forget(name));
+            }
             draft.view()
         })
         .map(Some)

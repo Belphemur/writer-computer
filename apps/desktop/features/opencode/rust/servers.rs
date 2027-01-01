@@ -20,7 +20,7 @@ use super::models::OpencodeModel;
 use super::opencode_api as api;
 use super::server::{
     Launcher, OpencodeServer, ProcessLauncher, ServerSettings, ServerWaits, Stored,
-    CONFIG_HOME_NAME, FOLDER, SHELL_WRAPPER_NAME,
+    CONFIG_HOME_NAME, FOLDER, SERVER_VARS, SHELL_WRAPPER_NAME,
 };
 use crate::agent::binary::{self, Program};
 use crate::agent::mcp_menu::Switches;
@@ -260,28 +260,36 @@ impl Servers {
         let launcher = cli_launcher::dir_for(identity.as_deref(), &app_data);
         let inherit = Arc::clone(&self.env);
         let vault_root = root.to_path_buf();
-        let given = self.given(label);
-        let of_env = Arc::clone(&given);
+        // one read for each process: its config and its environment are of one list, whatever is
+        // replaced while it starts or runs (that ends it: [`Servers::mcp_replaced`])
+        let (read_given, given) = (self.given(label), Arc::new(Mutex::new(Vec::new())));
+        let of_process = Arc::clone(&given);
         let server = OpencodeServer::new(
             io,
             Arc::clone(&self.launcher),
             settings,
             Box::new(move || {
                 let mut env = inherit(launcher.as_deref(), &vault_root);
-                env.extend(of_env().env);
+                let now = read_given();
+                env.extend(now.env);
+                *of_process.lock() = now.servers;
                 env
             }),
         );
         // the user's switches, read at every write of the config (a switch applies at the next one)
         let (host, label) = (Arc::clone(&self.host), label.to_string());
-        server.on_switches(Arc::new(move || Stored {
-            mcp_on: host_list(&*host, &label, config::MCP_SWITCHES.setting),
-            providers_off: host_list(&*host, &label, config::PROVIDERS_OFF_SETTING),
-            mcp_given: given()
-                .servers
-                .iter()
-                .map(|s| (s.def.name.clone(), mcp_servers::entry(s)))
-                .collect(),
+        server.on_switches(Arc::new(move || {
+            let mcp_on = host_list(&*host, &label, config::MCP_SWITCHES.setting);
+            let on = Switches::new(&config::MCP_SWITCHES, mcp_on.clone());
+            let given = given.lock();
+            let given = given.iter().filter(|s| on.on(&s.def.name));
+            Stored {
+                mcp_given: given
+                    .map(|s| (s.def.name.clone(), mcp_servers::entry(s)))
+                    .collect(),
+                mcp_on,
+                providers_off: host_list(&*host, &label, config::PROVIDERS_OFF_SETTING),
+            }
         }));
         // the settings page reads the models again when the server says they changed
         let host = Arc::clone(&self.host);
@@ -320,7 +328,8 @@ impl Servers {
             };
             let on = host_list(&*host, &label, config::MCP_SWITCHES.setting);
             let on = Switches::new(&config::MCP_SWITCHES, on);
-            store.given(super::driver::ID, &|name| on.on(name))
+            let private = SERVER_VARS.map(String::from);
+            store.given(super::driver::ID, &|name| on.on(name), &private)
         })
     }
 

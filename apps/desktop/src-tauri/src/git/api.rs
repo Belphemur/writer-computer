@@ -27,7 +27,9 @@ pub enum SyncState {
     Conflicts { count: usize },
     /// The remote refused the login there is, or there is none.
     NeedsLogin,
-    /// Neither, any more.
+    /// The remote's host answered with a key the user did not accept: nothing is sent to it.
+    HostKeyChanged,
+    /// None of it, any more.
     Clear,
 }
 

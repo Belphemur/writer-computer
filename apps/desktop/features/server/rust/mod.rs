@@ -11,6 +11,7 @@ pub(crate) mod connection;
 pub(crate) mod connections;
 pub(crate) mod control;
 mod followed_cards;
+mod git_setup;
 mod login;
 mod mcp_setup;
 mod questions;
@@ -66,7 +67,14 @@ fn start_in<R: Runtime>(app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), 
         }
     });
     scope.manage(remote_setup::RemoteChecks::new(scope.spawner()));
-    scope.manage(mcp_setup::Drafts::default());
+    let drafts = scope.manage(mcp_setup::Drafts::default());
+    let weak_drafts = std::sync::Arc::downgrade(&drafts);
+    scope.on_stop(move || {
+        if let Some(drafts) = weak_drafts.upgrade() {
+            drafts.clear();
+        }
+    });
+    scope.manage(git_setup::Forges::new(scope.spawner()));
     let told = app.clone();
     connections.on_operation(move || commands::hosts_changed(&told));
     let weak_connections = std::sync::Arc::downgrade(&connections);

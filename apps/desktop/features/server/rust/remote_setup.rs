@@ -13,6 +13,7 @@ use crate::commands::blocking;
 use crate::error::AppError;
 use crate::features::scope::{CancelToken, Spawner};
 use crate::process_run::{Output, RunError};
+use crate::ssh_text;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
@@ -258,7 +259,7 @@ struct Meaning {
 /// before what SSH also says.
 const MEANINGS: &[Meaning] = &[
     Meaning {
-        says: &["remote host identification has changed"],
+        says: ssh_text::HOST_KEY_CHANGED,
         reason: "The host key of {host} is not the one this computer knows",
         // SSH refuses a changed key in a terminal too, until the old one is gone
         fix: "First make sure it is the right machine. Then remove its old key with this command, and connect once with {connect}",
@@ -271,7 +272,7 @@ const MEANINGS: &[Meaning] = &[
         command: None,
     },
     Meaning {
-        says: &["host key verification failed"],
+        says: ssh_text::HOST_KEY_UNKNOWN,
         reason: "This computer does not know {host} yet",
         fix: "Connect once in a terminal and accept its host key",
         command: Some("{connect}"),

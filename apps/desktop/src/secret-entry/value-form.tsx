@@ -95,7 +95,9 @@ export function ValueForm({ client, info, onCancel }: EntryFormProps) {
       )}
       {held ? (
         <div className="row" data-entry-held>
-          <span>Value from your message (hidden)</span>
+          <span>
+            {info.held ? "As Writer read it (hidden)" : "Value from your message (hidden)"}
+          </span>
           <button type="button" onClick={() => setUseHeld(false)}>
             Change
           </button>
@@ -110,6 +112,11 @@ export function ValueForm({ client, info, onCancel }: EntryFormProps) {
           onPasted={emptyClipboard(client)}
           data-entry-value
         />
+      )}
+      {info.note && (
+        <p className="note" data-entry-note>
+          {info.note}
+        </p>
       )}
       <p className="never" data-entry-never-sees>
         {NEVER_SEES}

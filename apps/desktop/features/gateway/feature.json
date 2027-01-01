@@ -14,5 +14,9 @@
   },
   "rust": {
     "hooks": ["start", "stop", "onWorkspaceOpen", "onWorkspaceClose", "onExit"]
+  },
+  "extends": ["git.sync-attention"],
+  "offNotes": {
+    "git.sync-attention": "The control room is no longer told when Git needs you"
   }
 }

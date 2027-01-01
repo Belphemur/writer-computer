@@ -6,7 +6,7 @@
 //! test (`boundary_tests.rs`) exempts exactly these three. Tauri-free, pure. The tier helpers
 //! (`tier_model`) and the launch resolution stay in `subagents.rs`, which names no tool.
 
-use super::mcp_servers::{GivenServer, McpTransport, ServersLaunch};
+use super::mcp_servers::{GivenServer, Marks, McpTransport, ServersLaunch};
 use super::mcp_wiring::{Launch, ToolsAdapter, WriterServer};
 use super::roles::{
     backend_name, delegation_sentence, leak_read_tools, offered_roles, role_prompt_on,
@@ -101,6 +101,11 @@ impl ToolsAdapter for ClaudeAdapter {
             text: serde_json::to_string_pretty(&json!({ "mcpServers": entries })).ok()? + "\n",
             args: vec!["--mcp-config".into(), file.to_str()?.into()],
         })
+    }
+
+    /// `${NAME}` and `${NAME:-default}`.
+    fn reference_marks(&self) -> Marks {
+        &["${"]
     }
 
     fn read_rules(&self, tools: &[ToolSpec]) -> Vec<String> {

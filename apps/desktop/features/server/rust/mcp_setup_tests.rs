@@ -23,9 +23,15 @@ case "$*" in
   "mcp list")
     echo "notes: https://mcp.example.test/mcp (HTTP) - ✗ Failed to connect"
     echo "off one: https://off.example.test (HTTP) - ✗ Failed to connect"
-    echo "claude.ai Mail: https://mail.example.test (HTTP) - ✓ Connected" ;;
+    echo "claude.ai Mail: https://mail.example.test (HTTP) - ✓ Connected"
+    echo "long: https://long.example.test (HTTP) - ✗ Failed to connect"
+    echo "files: files-mcp --root /a b - ✓ Connected" ;;
   "mcp get notes")
     printf 'notes:\n  Type: http\n  URL: https://mcp.example.test/mcp?key={SEEN}\n  Headers:\n    Authorization: [REDACTED]\n' ;;
+  "mcp get long")
+    printf 'long:\n  Type: http\n  URL: https://long.example.test\n  Headers:\n    X-Long: %02050d\n' 0 ;;
+  "mcp get files")
+    printf 'files:\n  Type: stdio\n  Command: files-mcp\n  Args: --root /a b\n' ;;
   "mcp get off one")
     printf 'off one:\n  Type: http\n  URL: https://off.example.test\n' ;;
 esac
@@ -114,28 +120,34 @@ impl Rig {
         call(&self.app, "server_mcp_close", json!({"id": "host-1"})).unwrap();
     }
 
-    /// Types `value` in the window of the header.
-    fn type_in(&self, value: &str) -> Result<(), String> {
+    fn window(&self, server: &str, name: &str) -> Result<Asked, String> {
         let key = Key {
             window: "main".into(),
             host: "host-1".into(),
             backend: "claude".into(),
         };
-        let (app, name) = (self.app.handle(), "header.Authorization".to_string());
-        let (title, purpose) =
-            value_for(app, key, "notes".into(), name).map_err(|e| e.to_string())?;
+        value_for(self.app.handle(), key, server.into(), name.into()).map_err(|e| e.to_string())
+    }
+
+    /// Types `value` in the window of the header.
+    fn type_in(&self, value: &str) -> Result<(), String> {
+        let (title, purpose, prefill) = self.window("notes", "header.Authorization")?;
         assert_eq!(title, "notes: Authorization");
-        let Purpose::Held { put, .. } = purpose else {
+        assert!(prefill.is_none());
+        let Purpose::Held { put, note, .. } = purpose else {
             panic!("another purpose");
         };
+        assert_eq!(note, None);
         put(&title, value)
     }
 
     /// What the host has in its store for the header.
     fn stored(&self) -> Option<String> {
         let secrets = crate::ipc::host::Host::secrets(&self.host.host).unwrap();
-        let key = "features.mcp.claude.notes.header.Authorization";
-        secrets.feature_get(key).unwrap()
+        let of_list = crate::agent::mcp_servers::list(&self.host.data, "claude");
+        let of_list = of_list.unwrap()?;
+        let def = of_list.iter().find(|d| d.name == "notes")?;
+        crate::agent::mcp_servers::tests::kept_in(secrets, "claude", def, "header.Authorization")
     }
 }
 
@@ -146,7 +158,7 @@ fn the_desktops_servers_go_to_the_host_with_the_values_it_was_given() {
     let r = rig();
     crate::logging::test_logger();
     let servers = r.read();
-    let asks = |known: bool| json!([{"name": "header.Authorization", "label": "Authorization", "known": known}]);
+    let asks = |known: bool| json!([{"name": "header.Authorization", "label": "Authorization", "known": known, "check": false}]);
     let row = |name: &str, target: &str, enabled: bool, reason: Value, asks: Value| json!({"name": name, "target": target, "here": true, "enabled": enabled, "reason": reason, "asks": asks, "there": null});
     let notes = row("notes", "mcp.example.test", true, Value::Null, asks(false));
     let off = row("off one", "off.example.test", false, Value::Null, json!([]));
@@ -157,7 +169,12 @@ fn the_desktops_servers_go_to_the_host_with_the_values_it_was_given() {
         json!("Only on claude.ai"),
         json!([]),
     );
-    assert_eq!(servers, json!([notes, off, mail]));
+    // a value the server could not take is told here, and holds no other server back
+    let long = json!("X-Long is too long");
+    let long = row("long", "long.example.test", true, long, json!([]));
+    let args = json!([{"name": "args", "label": "the arguments", "known": false, "check": true}]);
+    let files = row("files", "files-mcp", true, Value::Null, args);
+    assert_eq!(servers, json!([notes, off, mail, long, files]));
 
     // nothing goes while a value is missing, and a value that cannot be used is not kept
     let asked = ask_in(&r.app, true, || {});
@@ -182,13 +199,27 @@ fn the_desktops_servers_go_to_the_host_with_the_values_it_was_given() {
     assert_eq!(r.stored().as_deref(), Some(SENTINEL));
     let question = asked.messages.lock().unwrap().concat();
     let (start, end) = (
-        "Send 2 MCP servers with 2 values to \"Studio\" at 127.0.0.1:",
-        "? The agent there can read the values.",
+        "Send 2 MCP servers of Claude Code with 2 values to \"Studio\" at 127.0.0.1:",
+        "? The agent there can read the values. Servers: \"notes\", \"off one\"",
     );
     assert!(
         question.starts_with(start) && question.ends_with(end),
         "{question}"
     );
+
+    // nothing typed is kept here any more: what there is to send again is what the program says
+    drafts_of(r.app.handle())
+        .unwrap()
+        .with(
+            &Key {
+                window: "main".into(),
+                host: "host-1".into(),
+                backend: "claude".into(),
+            },
+            None,
+            |d| assert_eq!(d.here[0].0.hidden(), d.here[0].1),
+        )
+        .unwrap();
 
     // opened again: the host has the hidden value, so nobody types it twice, and one that is left out
     // is taken off the host
@@ -207,6 +238,89 @@ fn the_desktops_servers_go_to_the_host_with_the_values_it_was_given() {
         assert!(!said.iter().any(|text| text.contains(never)));
     }
     r.close();
+}
+
+/// Arguments the program prints in one line are looked at before they go: what was read can be taken as
+/// it is, or typed as a list. The page is told how it was read, and never what.
+#[test]
+fn arguments_that_can_be_read_wrong_are_looked_at_first() {
+    let r = rig();
+    r.read();
+    let asked = ask_in(&r.app, true, || {});
+    assert!(r
+        .send(&["files"])
+        .unwrap_err()
+        .contains("files: enter the arguments"));
+    assert!(asked.messages.lock().unwrap().is_empty());
+    let (title, purpose, prefill) = r.window("files", "args").unwrap();
+    assert!(prefill.is_some());
+    let Purpose::Held { put, note, .. } = purpose else {
+        panic!("another purpose");
+    };
+    let note = note.unwrap();
+    assert!(
+        note.starts_with("Read as 3 arguments") && !note.contains("/a"),
+        "{note}"
+    );
+    assert!(put(&title, "--root '/a b'")
+        .unwrap_err()
+        .contains("must be a list"));
+    put(&title, r#"["--root","/a b"]"#).unwrap();
+    let (_, _, prefill) = r.window("files", "args").unwrap();
+    assert!(prefill.is_none(), "the guess is over once it was answered");
+    let sent = r.send(&["files"]).unwrap();
+    let there = &sent["servers"][4];
+    assert_eq!(there["asks"][0]["known"], true);
+    assert_eq!(there["there"]["reason"], "Not on this server");
+    r.close();
+}
+
+/// This computer's agent cannot say what it has: what the server has is still there to see, and to take
+/// away. A list the server cannot read is said, and can be taken away too.
+#[test]
+fn the_list_of_the_server_stands_without_the_one_of_this_computer() {
+    let r = rig();
+    r.read();
+    ask_in(&r.app, true, || {});
+    r.send(&["off one"]).unwrap();
+    r.close();
+    let window = r
+        .app
+        .state::<crate::state::AppState>()
+        .get_or_create("main");
+    let gone = ConfigValue::String("/nowhere/claude".into());
+    let mut settings = window.settings.write();
+    settings
+        .as_mut()
+        .unwrap()
+        .set_global("agent.binary-path", gone)
+        .unwrap();
+    drop(settings);
+    let read = call(&r.app, "server_mcp_read", args(json!({}))).unwrap();
+    assert!(read["unread"].is_string(), "{read}");
+    assert_eq!(read["servers"][0]["name"], "off one");
+    assert_eq!(read["servers"][0]["here"], false);
+
+    std::fs::write(r.host.data.join(crate::agent::mcp_servers::FILE), "{").unwrap();
+    let read = call(&r.app, "server_mcp_read", args(json!({}))).unwrap();
+    assert_eq!(
+        (&read["damaged"], &read["servers"]),
+        (&json!(true), &json!([]))
+    );
+    let sent = r.send(&[]).unwrap();
+    assert_eq!(sent["damaged"], false);
+    r.close();
+}
+
+/// What was typed goes with the feature, as with the window.
+#[test]
+fn nothing_typed_outlives_the_feature() {
+    let r = rig();
+    r.read();
+    r.type_in(SENTINEL).unwrap();
+    let drafts = drafts_of(r.app.handle()).unwrap();
+    crate::features::exit(r.app.handle());
+    assert!(drafts.open.lock().is_empty());
 }
 
 /// A no, a step that was closed while the person was asked, and a server that is another one by then:

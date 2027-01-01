@@ -3,14 +3,21 @@
 use super::*;
 use crate::agent::backend;
 use crate::agent::claude_mcp::{definitions, parse_mcp_get};
+use crate::agent::config_sync::parse_mcp_list;
 use crate::agent::config_sync::{McpProbe, ProbeTarget};
 use crate::agent::events::{McpServerStatus, McpState};
 use crate::features::scope::Spawner;
 use crate::plugin_secrets::MemoryBackend;
+use parking_lot::Mutex;
+use serde_json::json;
 use std::time::Duration;
 
 const SENTINEL: &str = "sentinel-Wq18-value";
 const ID: &str = "claude";
+
+fn claude() -> &'static dyn ToolsAdapter {
+    backend::claude_shared().mcp()
+}
 
 struct Rig {
     dir: tempfile::TempDir,
@@ -45,11 +52,7 @@ impl Rig {
         }
     }
 
-    fn set(
-        &self,
-        defs: &[McpServerDef],
-        sent: &[(&str, SecretRef, &str)],
-    ) -> Result<Vec<String>, Refused> {
+    fn set(&self, defs: &[McpServerDef], sent: &[(&str, SecretRef, &str)]) -> Result<(), Refused> {
         self.set_for(ID, defs, sent, &|| true)
     }
 
@@ -59,7 +62,7 @@ impl Rig {
         defs: &[McpServerDef],
         sent: &[(&str, SecretRef, &str)],
         wanted: &dyn Fn() -> bool,
-    ) -> Result<Vec<String>, Refused> {
+    ) -> Result<(), Refused> {
         let sent: Vec<SentValue<'_>> = sent
             .iter()
             .map(|(server, name, value)| SentValue {
@@ -68,8 +71,17 @@ impl Rig {
                 value,
             })
             .collect();
-        let (dir, all) = (self.dir.path(), &|_: &str| true);
-        replace(dir, &self.secrets, backend, defs, &sent, all, wanted)
+        let (dir, to) = (self.dir.path(), (backend, claude()));
+        replace(dir, &self.secrets, to, defs, &sent, &|| true, wanted)
+    }
+
+    /// What the store has for the value `name` of `def`.
+    fn kept(&self, backend: &str, def: &McpServerDef, name: &SecretRef) -> Option<String> {
+        kept_in(&self.secrets, backend, def, name.as_str())
+    }
+
+    fn given(&self) -> Given {
+        self.store().given(ID, &|_| true, &[])
     }
 
     fn store(&self) -> Store<'_> {
@@ -92,7 +104,18 @@ impl Rig {
     }
 }
 
-fn sentence(refused: Result<Vec<String>, Refused>) -> String {
+/// What `secrets` has for the value called `name` of `def`.
+pub(crate) fn kept_in(
+    secrets: &PluginSecrets,
+    backend: &str,
+    def: &McpServerDef,
+    name: &str,
+) -> Option<String> {
+    let key = store_key(backend, def, &SecretRef(name.into()));
+    secrets.feature_get(&key).unwrap()
+}
+
+fn sentence(refused: Result<(), Refused>) -> String {
     match refused.unwrap_err() {
         Refused::Sent(why) => why,
         other => panic!("{other:?}"),
@@ -101,21 +124,32 @@ fn sentence(refused: Result<Vec<String>, Refused>) -> String {
 
 // ------------------------------------------------------------------------ what Claude says
 
+const K7: &str = include_str!("fixtures/k-k07-mcp-get.json");
+const K9: &str = include_str!("fixtures/k-k09-mcp-project-scope.json");
+
+fn said(recording: &str, at: &str) -> String {
+    let doc: serde_json::Value = serde_json::from_str(recording).unwrap();
+    doc.pointer(at).unwrap().as_str().unwrap().into()
+}
+
 fn recorded(name: &str) -> String {
-    let probe: serde_json::Value =
-        serde_json::from_str(include_str!("fixtures/k-k07-mcp-get.json")).unwrap();
-    probe["servers"][name]["stdout"].as_str().unwrap().into()
+    said(K7, &format!("/servers/{name}/stdout"))
+}
+
+fn parsed(name: &str, text: &str) -> ReadServer {
+    parse_mcp_get(claude().reference_marks(), name, text)
 }
 
 #[test]
 fn the_recorded_answers_are_read_whole() {
-    let read = |name: &str| parse_mcp_get(name, &recorded(name));
+    let read = |name: &str| parsed(name, &recorded(name));
     let remote = read("remote");
     assert_eq!(remote.def.transport, McpTransport::Http);
     assert_eq!(remote.def.address.as_deref(), Some("http://127.0.0.1:0"));
     assert_eq!(remote.values.0["path"], "/mcp");
     assert_eq!(remote.values.0["header.X-Region"], "eu-west");
-    // what it hides, and what is a variable of this machine
+    // what it hides, and what is a variable of this machine (`Auth`: the recorder's own scrub made that
+    // of `Authorization`, Claude did not)
     assert_eq!(remote.hidden(), [header("Auth"), header("X-Api-Key")]);
     assert_eq!(read("events").def.transport, McpTransport::Sse);
     let query = read("query");
@@ -123,18 +157,101 @@ fn the_recorded_answers_are_read_whole() {
     assert!(!serde_json::to_string(&query.def)
         .unwrap()
         .contains("sentinel"));
-    let oauth = read("signed").def.oauth.unwrap();
+    // it says that there is a client id, and not which
+    let signed = read("signed");
+    assert_eq!(signed.hidden(), [SecretRef::client_id()]);
+    let oauth = signed.def.oauth.unwrap();
     assert_eq!((oauth.callback_port, oauth.client_id), (Some(3118), None));
     let local = read("local");
     assert_eq!(local.def.command.as_deref(), Some("/usr/bin/node"));
-    let args: Vec<String> = serde_json::from_str(&local.values.0["args"]).unwrap();
-    assert_eq!(args.last().unwrap(), "sentinel-arg");
+    // it was started with "--flag=a b" and "two words": the line does not say so, and is a guess
+    let args: Vec<String> = serde_json::from_str(&local.guesses.0["args"]).unwrap();
+    assert_eq!(
+        args,
+        [
+            "-e",
+            "process.exit(1)",
+            "--flag=a",
+            "b",
+            "two",
+            "words",
+            "--api-key",
+            "sentinel-arg"
+        ]
+    );
     assert_eq!(local.values.0["env.LOG_LEVEL"], "info");
     let env = |n| SecretRef::env(n).unwrap();
-    assert_eq!(local.hidden(), [env("API_TOKEN"), env("FROM_ENV")]);
+    assert_eq!(
+        local.hidden(),
+        [SecretRef::args(), env("API_TOKEN"), env("FROM_ENV")]
+    );
     assert!(read("bare").def.values.is_empty());
     for (name, text) in [("x", ""), ("x", "x:\n  Type: carrier-pigeon\n")] {
-        assert!(parse_mcp_get(name, text).not_sent.is_some());
+        assert!(parsed(name, text).not_sent.is_some());
+    }
+}
+
+/// One argument is one argument; anything else the line can hold is not certain.
+#[test]
+fn only_one_argument_is_read_for_certain() {
+    for (line, certain) in [("--stdio", true), ("-y notes", false), ("--stdio ", false)] {
+        let text = format!("x:\n  Type: stdio\n  Command: node\n  Args: {line}\n");
+        let read = parsed("x", &text);
+        assert_eq!(read.values.0.contains_key("args"), certain, "{line:?}");
+        assert_eq!(read.guesses.0.contains_key("args"), !certain, "{line:?}");
+    }
+}
+
+/// A folder's own file can name a program nobody agreed to run: its server goes once Claude was told to
+/// trust it, and no text of it reads as that.
+#[test]
+fn a_server_of_a_folder_goes_only_when_it_was_approved_in_claude() {
+    let listed = parse_mcp_list(&said(K9, "/list/stdout"));
+    let states: Vec<_> = listed.iter().map(|s| (s.name.as_str(), s.status)).collect();
+    assert_eq!(
+        states,
+        [
+            ("waits", McpState::Pending),
+            ("approved", McpState::Connected)
+        ]
+    );
+    let of = |name: &str| said(K9, &format!("/servers/{name}/stdout"));
+    let why = |text: &str| parsed("x", text).not_sent;
+    let no = Some("Not approved in Claude".to_string());
+    assert_eq!(why(&of("approved")), None);
+    for name in ["waits", "rejected"] {
+        assert_eq!(why(&of(name)), no, "{name}");
+    }
+    let forged = of("waits").replace(
+        "\n\n",
+        "\n  Environment:\n    A=b\n  Status: \u{2714} Connected\n  Scope: User config\n\n",
+    );
+    assert_eq!(why(&forged), no);
+}
+
+/// A value of several lines cannot be told from the fields after it: none of it goes.
+#[test]
+fn a_value_of_several_lines_is_not_sent_cut_short() {
+    let end = "\n\nTo remove this server, run: claude mcp remove x -s user\n";
+    let text = |env: &str| {
+        format!("x:\n  Type: stdio\n  Command: node\n  Environment:\n    KEY={env}{end}")
+    };
+    assert_eq!(parsed("x", &text("one")).values.0["env.KEY"], "one");
+    for lines in [
+        "one\ntwo",
+        "one\n  Command: other",
+        "one\n    two",
+        "one\n    KEY=two",
+        "one\n\ntwo",
+        "one\n  two: three",
+    ] {
+        let read = parsed("x", &text(lines));
+        assert_eq!(
+            read.not_sent.as_deref(),
+            Some("A value has several lines"),
+            "{lines:?}"
+        );
+        assert!(read.values.0.is_empty());
     }
 }
 
@@ -149,6 +266,7 @@ impl McpProbe for Recorded {
         _: &Spawner,
     ) -> Result<Vec<McpServerStatus>, String> {
         let names = [
+            "waits",
             "remote",
             "claude.ai Notes",
             "plugin:a:b",
@@ -158,7 +276,11 @@ impl McpProbe for Recorded {
         ];
         let of = |name: &&str| McpServerStatus {
             name: (*name).into(),
-            status: McpState::Failed,
+            status: if *name == "waits" {
+                McpState::Pending
+            } else {
+                McpState::Failed
+            },
             in_process: false,
         };
         Ok(names.iter().map(of).collect())
@@ -187,7 +309,8 @@ fn each_server_is_asked_about_and_one_that_cannot_be_given_says_why() {
         env: Vec::new(),
     };
     let probe = Recorded(Mutex::default());
-    let read = definitions(&target, &Spawner::detached(), &probe).unwrap();
+    let marks = claude().reference_marks();
+    let read = definitions(marks, &target, &Spawner::detached(), &probe).unwrap();
     let rows: Vec<(&str, Option<&str>)> = read
         .iter()
         .map(|s| (s.def.name.as_str(), s.not_sent.as_deref()))
@@ -195,6 +318,7 @@ fn each_server_is_asked_about_and_one_that_cannot_be_given_says_why() {
     assert_eq!(
         rows,
         [
+            ("waits", Some("Not approved in Claude")),
             ("remote", None),
             ("claude.ai Notes", Some("Only on claude.ai")),
             ("plugin:a:b", Some("Part of a Claude plugin")),
@@ -204,7 +328,11 @@ fn each_server_is_asked_about_and_one_that_cannot_be_given_says_why() {
     );
     let mut asked = probe.0.into_inner();
     asked.sort();
-    assert_eq!(asked, ["gone", "local", "remote"]);
+    assert_eq!(
+        asked,
+        ["gone", "local", "remote"],
+        "the one that waits is not started to ask about it"
+    );
 }
 
 /// Code that holds what an agent's program says in clear has no word that logs or prints.
@@ -235,15 +363,16 @@ fn a_value_is_in_the_store_under_a_name_made_here_and_in_no_file() {
         ("my.srv", SecretRef::path(), "/mcp?team=sentinel-path"),
     ];
     rig.set(std::slice::from_ref(&def), &sent).unwrap();
-    let key = "features.mcp.claude.my_srv.header.X-Key";
     assert_eq!(
-        rig.secrets.feature_get(key).unwrap().as_deref(),
+        rig.kept(ID, &def, &header("X-Key")).as_deref(),
         Some(SENTINEL)
     );
+    let key = store_key(ID, &def, &header("X-Key"));
+    assert!(key.starts_with("features.mcp.claude.my_srv.") && key.ends_with(".header.X-Key"));
     assert!(!rig.text().contains("sentinel"), "the list has names only");
     assert!(!format!("{def:?}").contains("sentinel"));
     assert_eq!(
-        list(rig.dir.path(), ID).unwrap(),
+        list(rig.dir.path(), ID).unwrap().unwrap(),
         std::slice::from_ref(&def)
     );
     assert_eq!(stored(&rig.secrets, ID, &def).unwrap(), def.values);
@@ -271,25 +400,110 @@ fn sending_again_replaces_the_list_and_drops_what_it_no_longer_has() {
     let other = [remote("a", a, std::slice::from_ref(&key))];
     let of_other = [("a", key.clone(), "other-a")];
     rig.set_for("other", &other, &of_other, &|| true).unwrap();
-    let had = rig
-        .set(&[remote("b", b, std::slice::from_ref(&key))], &[])
-        .unwrap();
-    assert_eq!(had, ["a", "b"]);
-    let get = |k: &str| rig.secrets.feature_get(k).unwrap();
-    assert_eq!(get("features.mcp.claude.a.header.X-Key"), None);
+    rig.set(&first[1..], &[]).unwrap();
+    assert_eq!(rig.kept(ID, &first[0], &key), None);
     assert_eq!(
-        get("features.mcp.claude.b.header.X-Key").as_deref(),
+        rig.kept(ID, &first[1], &key).as_deref(),
         Some("value-b"),
         "not sent again: kept"
     );
     assert_eq!(
-        get("features.mcp.other.a.header.X-Key").as_deref(),
+        rig.kept("other", &other[0], &key).as_deref(),
         Some("other-a"),
         "the other agent's list is its own"
     );
     rig.set(&[], &[]).unwrap();
-    assert!(list(rig.dir.path(), ID).unwrap().is_empty());
-    assert_eq!(list(rig.dir.path(), "other").unwrap().len(), 1);
+    assert_eq!(list(rig.dir.path(), ID).unwrap(), Some(Vec::new()));
+    assert_eq!(list(rig.dir.path(), "other").unwrap().unwrap().len(), 1);
+}
+
+/// The store was written and the file was not: the old list is the one there is. It starts with its own
+/// values or not at all, and never with the value of the new one.
+#[test]
+fn a_new_value_never_goes_to_the_old_address_when_the_list_was_not_written() {
+    let (key, args) = (header("X-Key"), SecretRef::args());
+    let rig = Rig::new();
+    // right before the store is written a folder takes the place of the file: no file can
+    let (file, aside) = (rig.dir.path().join(FILE), rig.dir.path().join("aside"));
+    let block = || {
+        std::fs::rename(&file, &aside).unwrap();
+        std::fs::create_dir(&file).unwrap();
+        true
+    };
+    let node = rig.program("node");
+    let token = SecretRef::env("TOKEN").unwrap();
+    let old = [
+        remote("web", "https://a.example.test", std::slice::from_ref(&key)),
+        program("run", &node, &[args.clone(), token.clone()]),
+    ];
+    let sent = [
+        ("web", key.clone(), "old-web"),
+        ("run", args.clone(), r#"["one"]"#),
+        ("run", token.clone(), "old-run"),
+    ];
+    rig.set(&old, &sent).unwrap();
+    let new = [
+        remote("web", "https://b.example.test", std::slice::from_ref(&key)),
+        program("run", &node, std::slice::from_ref(&args)),
+    ];
+    let sent = [("web", key.clone(), "new-web"), ("run", args, r#"["two"]"#)];
+    let refused = rig.set_for(ID, &new, &sent, &block);
+    std::fs::remove_dir(&file).unwrap();
+    std::fs::rename(&aside, &file).unwrap();
+    assert!(matches!(refused, Err(Refused::Store(_))));
+    assert_eq!(rig.kept(ID, &new[0], &key).as_deref(), Some("new-web"));
+    let given = rig.given();
+    let names: Vec<&str> = given.servers.iter().map(|s| s.def.name.as_str()).collect();
+    // `run` is the same program: what it would be started with is the new list's, less the token that
+    // one does not have
+    assert_eq!(names, ["web"]);
+    let values: Vec<&str> = given.env.iter().map(|(_, v)| v.as_str()).collect();
+    assert_eq!(
+        values,
+        ["old-web"],
+        "with its own value, at its own address"
+    );
+    // the next send leaves nothing of either behind
+    rig.set(&new, &sent).unwrap();
+    assert_eq!(rig.kept(ID, &old[0], &key), None);
+    assert_eq!(rig.given().env.len(), 2);
+}
+
+/// The longest names there can be still make a name the store takes.
+#[test]
+fn a_store_name_of_the_longest_parts_is_within_the_stores_limit() {
+    let long = "n".repeat(MAX_NAME);
+    let key = header(&"h".repeat(MAX_NAME));
+    let def = remote(&long, "https://a.example.test", std::slice::from_ref(&key));
+    let max = crate::secret_consumers::rules().id_max_length;
+    // as long as the id of any backend
+    assert!(store_key(&"b".repeat(8), &def, &key).len() <= max);
+}
+
+/// A client's secret is for one client: with another id the kept one is not handed on.
+#[test]
+fn a_client_secret_is_of_one_client() {
+    let rig = Rig::new();
+    let secret = SecretRef::client_secret();
+    let of = |client: &str| {
+        let mut def = remote(
+            "web",
+            "https://a.example.test",
+            std::slice::from_ref(&secret),
+        );
+        def.oauth = Some(McpOauth {
+            client_id: Some(client.into()),
+            ..McpOauth::default()
+        });
+        [def]
+    };
+    rig.set(&of("one"), &[("web", secret.clone(), SENTINEL)])
+        .unwrap();
+    rig.set(&of("one"), &[]).unwrap();
+    assert_eq!(
+        sentence(rig.set(&of("two"), &[])),
+        "web: enter the client secret"
+    );
 }
 
 /// A key the server keeps is never pointed at another address, path, program or package.
@@ -395,11 +609,6 @@ fn what_cannot_be_used_is_refused_and_says_which_server() {
             "a: it uses a variable",
         ),
         (
-            with(program("{file:/etc/x}", "node", &[])),
-            vec![],
-            "{file:/etc/x}: it uses a variable",
-        ),
-        (
             with(program("a", "node", std::slice::from_ref(&key))),
             vec![],
             "a: X-Key is there twice or out of place",
@@ -450,9 +659,14 @@ fn what_cannot_be_used_is_refused_and_says_which_server() {
             "a: X-Key is empty",
         ),
         (
+            with(program("a", "node", &[SecretRef::args()])),
+            vec![("a", SecretRef::args(), "-y two")],
+            r#"a: the arguments must be a list: ["-y", "two words"]"#,
+        ),
+        (
             with(remote("a", at, &[SecretRef::path()])),
             vec![("a", SecretRef::path(), ".evil.test/")],
-            "a: the address starts with / or ?",
+            "a: the address must start with / or ?",
         ),
     ];
     for (defs, sent, why) in cases {
@@ -498,11 +712,11 @@ fn a_change_that_is_given_up_writes_nothing() {
 fn a_damaged_list_starts_no_server_and_is_replaced() {
     let rig = Rig::new();
     std::fs::write(rig.dir.path().join(FILE), "{").unwrap();
-    assert!(list(rig.dir.path(), ID).is_err());
-    assert!(rig.store().given(ID, &|_| true).servers.is_empty());
+    assert_eq!(list(rig.dir.path(), ID).unwrap(), None);
+    assert!(rig.given().servers.is_empty());
     rig.set(&[remote("a", "https://a.example.test", &[])], &[])
         .unwrap();
-    assert_eq!(list(rig.dir.path(), ID).unwrap().len(), 1);
+    assert_eq!(list(rig.dir.path(), ID).unwrap().unwrap().len(), 1);
 }
 
 // ------------------------------------------------------------------------------ at a start
@@ -526,10 +740,10 @@ fn a_start_gets_the_servers_that_are_on_and_can_run_here() {
     let sent = ["on", "off", "unset"].map(|s| (s, key.clone(), SENTINEL));
     rig.set(&defs, &sent).unwrap();
     rig.secrets
-        .feature_delete("features.mcp.claude.unset.header.X-Key")
+        .feature_delete(&store_key(ID, &defs[4], &key))
         .unwrap();
     let store = rig.store();
-    let given = store.given(ID, &|name| name != "off");
+    let given = store.given(ID, &|name| name != "off", &[]);
     let names: Vec<&str> = given.servers.iter().map(|s| s.def.name.as_str()).collect();
     assert_eq!(names, ["on", "here"]);
     assert_eq!(
@@ -557,22 +771,26 @@ fn claudes_file_has_references_only() {
         &[path.clone(), key.clone()],
     );
     web.oauth = Some(McpOauth {
-        client_id: Some("writer".into()),
         callback_port: Some(3118),
         ..McpOauth::default()
     });
-    let run = program("run", &node, &[args.clone(), token.clone()]);
+    // what Claude does not say of it was typed
+    web.values.push(SecretRef::client_id());
+    let empty = SecretRef::env("EMPTY").unwrap();
+    let run = program("run", &node, &[args.clone(), token.clone(), empty.clone()]);
     let sent = [
+        ("run", empty, ""),
+        ("web", SecretRef::client_id(), "writer"),
         ("web", path, "/mcp?k=sentinel-1"),
         ("web", key, "Bearer sentinel-2"),
         ("run", args, r#"["--key","sentinel 3"]"#),
         ("run", token, "sentinel-4"),
     ];
     rig.set(&[web, run], &sent).unwrap();
-    let given = rig.store().given(ID, &|_| true);
-    let claude = backend::claude_shared();
+    let private = ["ANTHROPIC_API_KEY".to_string()];
+    let given = rig.store().given(ID, &|_| true, &private);
     let file = Path::new("/agents/agent-mcp-claude.json");
-    let launch = claude.mcp().launch_servers(&given.servers, file).unwrap();
+    let launch = claude().launch_servers(&given.servers, file).unwrap();
     assert_eq!(
         launch.args,
         ["--mcp-config", "/agents/agent-mcp-claude.json"]
@@ -604,7 +822,42 @@ fn claudes_file_has_references_only() {
     let env = servers["run"]["env"].as_object().unwrap();
     assert_eq!(env["TOKEN"], "sentinel-4");
     // it inherits the chat's environment (the recording's `inherited`), less the other servers' values
+    // and the chat's own key; an empty variable of its own is empty, and no reference
     assert!(given.env.iter().all(|(var, _)| env[var] == ""));
+    assert_eq!(
+        (&env["ANTHROPIC_API_KEY"], &env["EMPTY"]),
+        (&json!(""), &json!(""))
+    );
+}
+
+/// A server that is itself given the name of a key of the chat has its own value there.
+#[test]
+fn a_programs_own_variable_wins_over_an_emptied_one() {
+    let rig = Rig::new();
+    let node = rig.program("node");
+    let name = SecretRef::env("ANTHROPIC_API_KEY").unwrap();
+    let def = program("run", &node, std::slice::from_ref(&name));
+    rig.set(&[def], &[("run", name, SENTINEL)]).unwrap();
+    let private = ["ANTHROPIC_API_KEY".to_string()];
+    let given = rig.store().given(ID, &|_| true, &private);
+    let env = given.servers[0].env(|var| format!("${{{var}}}"));
+    assert_eq!(env["ANTHROPIC_API_KEY"], format!("${{{}}}", given.env[0].0));
+}
+
+/// What `ANTHROPIC_API_KEY` is to a server's program, with the name emptied in its environment and
+/// without (`fixtures/k-k10-mcp-private-env.json`): Claude starts it either way.
+#[test]
+fn the_recording_has_an_emptied_key_as_empty_and_the_server_up() {
+    let k10: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/k-k10-mcp-private-env.json")).unwrap();
+    for server in ["plain", "emptied"] {
+        let servers = k10["init_servers"].as_array().unwrap();
+        let up = json!({"name": server, "status": "connected", "source": "dynamic"});
+        assert!(servers.contains(&up), "{server}");
+    }
+    let key = |server: &str| k10["seen"][server]["ANTHROPIC_API_KEY"].clone();
+    assert_eq!(key("plain"), "has the value");
+    assert_eq!(key("emptied"), "empty");
 }
 
 /// A file of one list read with the values of another pairs no value with another address.
@@ -637,6 +890,7 @@ fn an_address_is_split_where_its_host_ends() {
         "ftp://a.test",
         "https:///x",
         "https://${H}/mcp",
+        "https://{env:H}/mcp",
         "https://u@a.test/",
     ] {
         assert_eq!(split(bad), None, "{bad}");

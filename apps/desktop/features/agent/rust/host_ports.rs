@@ -111,7 +111,13 @@ impl McpServersPort for McpServers {
         backend
             .mcp()
             .launch_servers(&[], &files.dir().join(&name))?;
-        let given = store.given(backend.id, on);
+        // what is in the environment of this chat's own process for it alone, the agent's login and the
+        // key of Writer's tools: no program of a server is started with them
+        let login = crate::serve::agents::injected_env_for(self.0.secrets(), backend.id);
+        let login = login.into_iter().map(|(name, _)| name);
+        let of_chat = [crate::cli::CHAT_ENV, crate::cli::CHAT_KEY_ENV].map(String::from);
+        let keys: Vec<String> = login.chain(of_chat).collect();
+        let given = store.given(backend.id, on, &keys);
         if given.servers.is_empty() {
             return None;
         }

@@ -1220,8 +1220,6 @@ fn nothing_but_this_window_exports_or_imports() {
         naming(&["secrets_import::"]),
         [
             "control/commands.rs",
-            // the time and pairing check of a write, and nothing else of it
-            "control/mcp.rs",
             "features/server/rust/control.rs",
             sender
         ]

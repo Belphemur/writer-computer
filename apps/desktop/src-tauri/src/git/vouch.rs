@@ -50,6 +50,7 @@ use super::credential::Request;
 use super::credential::{self, Lookup};
 use super::forge::Forge;
 use super::guard::Watched;
+use super::ssh;
 use super::transport::{Exec, Helper};
 use crate::features::scope::Spawner;
 use crate::features::{Host, HostKind};
@@ -74,6 +75,11 @@ pub const ENV_SOCKET: &str = "WRITER_GIT_CREDENTIAL";
 /// The run's nonce, in git's environment.
 pub const ENV_NONCE: &str = "WRITER_GIT_NONCE";
 
+/// The stored token.
+pub const TOKEN: &str = "features.git.token";
+/// The token a server was given to take its place, until it was seen to work.
+pub const NEXT_TOKEN: &str = "features.git.token-next";
+
 /// How long a connection may take to say its piece, and how long the answer may wait for the git
 /// pid to be recorded (the spawn returns before git's first request, but not atomically).
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
@@ -88,10 +94,14 @@ pub const MAX_CONNECTIONS: usize = 8;
 
 /// Where the secrets are read, at the moment of an answer.
 pub trait Secrets: Send + Sync {
-    /// The secret `features.git.token`.
+    /// The stored token ([`TOKEN`], or the one that is to take its place while it is checked).
     fn token(&self) -> Option<String>;
     /// The forge CLI's token for a host: [`Forge::token`].
     fn cli(&self, forge: &Forge, host: &str) -> Option<String>;
+    /// The private half of a deploy key of a headless host, for an `ssh-agent` of one call.
+    fn deploy_key(&self, _slot: ssh::Slot) -> Option<String> {
+        None
+    }
 }
 
 /// The real source: the store of the process that starts git (the desktop's keychain document, a
@@ -100,16 +110,27 @@ pub trait Secrets: Send + Sync {
 /// half done). A server's machine is nobody's login: no forge CLI is asked there.
 struct HostSecrets {
     host: Arc<dyn Host>,
+    token: &'static str,
     exec: Exec,
 }
 
-impl Secrets for HostSecrets {
-    fn token(&self) -> Option<String> {
-        crate::features::secrets::secret_with(self.host.secrets()?, "git", "features.git.token")
+impl HostSecrets {
+    fn stored(&self, key: &str) -> Option<String> {
+        crate::features::secrets::secret_with(self.host.secrets()?, "git", key)
             .ok()
             .flatten()
             .map(|v| v.expose().to_string())
             .filter(|t| !t.is_empty())
+    }
+}
+
+impl Secrets for HostSecrets {
+    fn token(&self) -> Option<String> {
+        self.stored(self.token)
+    }
+
+    fn deploy_key(&self, slot: ssh::Slot) -> Option<String> {
+        self.stored(slot.secret()?)
     }
 
     fn cli(&self, forge: &Forge, host: &str) -> Option<String> {
@@ -131,9 +152,15 @@ pub struct Ports {
 impl Ports {
     /// `host`'s store and the system process table.
     pub fn of(host: &dyn Host) -> Ports {
+        Ports::with_token(host, TOKEN)
+    }
+
+    /// The same with the secret `token` in the place of the token.
+    pub fn with_token(host: &dyn Host, token: &'static str) -> Ports {
         Ports {
             secrets: Arc::new(HostSecrets {
                 host: host.clone_host(),
+                token,
                 exec: Exec::new(Spawner::detached()),
             }),
             procs: Arc::new(peer::SystemProcesses),
@@ -166,7 +193,7 @@ impl Vouch {
         ports: Ports,
         watched: Watched,
     ) -> std::io::Result<Vouch> {
-        let dir = private_dir()?;
+        let dir = private_dir(&std::env::temp_dir())?;
         let socket = dir.join("c.sock");
         let listener = match UnixListener::bind(&socket).and_then(|l| {
             l.set_nonblocking(true)?;
@@ -253,14 +280,15 @@ impl Drop for Vouch {
     }
 }
 
-/// A new directory under the OS temp dir (a short path: a Unix socket's is capped near 100 bytes),
-/// mode 0700, with a name nobody can guess.
-#[cfg(unix)]
-fn private_dir() -> std::io::Result<PathBuf> {
-    use std::os::unix::fs::DirBuilderExt;
+/// A new directory in `within`, the OS temp dir for a socket (a short path: a Unix socket's is capped
+/// near 100 bytes), mode 0700, with a name nobody can guess.
+pub(super) fn private_dir(within: &Path) -> std::io::Result<PathBuf> {
     let name = format!("wgc-{}", &crate::ipc::endpoint::new_token()[..16]);
-    let dir = std::env::temp_dir().join(name);
-    std::fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let dir = within.join(name);
+    let mut make = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut make, 0o700);
+    make.create(&dir)?;
     Ok(dir)
 }
 

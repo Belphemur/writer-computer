@@ -1047,6 +1047,10 @@ mod tests {
     struct Recorder(Arc<Mutex<Vec<String>>>);
 
     impl BackendOps for Recorder {
+        fn label(&self) -> &'static str {
+            "A test"
+        }
+
         fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
             crate::agent::backend::SettingKeys::of_a_test()
         }

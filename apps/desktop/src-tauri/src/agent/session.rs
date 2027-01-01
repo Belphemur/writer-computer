@@ -2327,9 +2327,11 @@ impl AgentSessions {
         all.iter().filter(|s| in_a_turn(s.state())).count()
     }
 
-    /// How many chats of `backend` are in the middle of a turn.
+    /// How many chats of `backend` are in the middle of a turn, or about to be: a process that starts
+    /// or a message that waits counts too.
     pub fn working_on(&self, backend: &str) -> usize {
-        let of_it = |s: &&Arc<Session>| s.backend().id == backend && in_a_turn(s.state());
+        let works = |s: &Arc<Session>| in_a_turn(s.state()) || s.is_working();
+        let of_it = |s: &&Arc<Session>| s.backend().id == backend && works(s);
         self.shared.all().iter().filter(of_it).count()
     }
 
@@ -2565,6 +2567,10 @@ mod tests {
     }
 
     impl crate::agent::backend::BackendOps for RecordingOps {
+        fn label(&self) -> &'static str {
+            "A test"
+        }
+
         fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
             crate::agent::backend::SettingKeys::of_a_test()
         }

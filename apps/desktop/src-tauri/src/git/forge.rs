@@ -50,6 +50,8 @@ pub struct Forge {
     pub create: fn(host: Option<&str>, name: &str) -> Vec<String>,
     /// The login of the signed-in account on `host`: the owner of a repository to link.
     pub owner: fn(&Exec, host: Option<&str>) -> Option<String>,
+    /// Where the API of `host` is.
+    pub api: fn(host: &str) -> String,
     /// The host of a CLI that has one default and lists none.
     pub default_host: Option<&'static str>,
     /// Options that take a value (`-H nas`), so the log names a call by its subcommand and never

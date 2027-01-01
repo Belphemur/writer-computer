@@ -175,27 +175,55 @@ pub fn send_to_server(
     ask_to(confirm, "Send", message)
 }
 
-/// The MCP servers that go to the paired server `(its name, its address)`, in place of those it has:
-/// `(how many, how many values with them, how many it has)`. Always asked: they carry keys.
+/// The most names a question lists, and the most characters of one.
+const LISTED: usize = 8;
+const LISTED_CHARS: usize = 40;
+
+/// `names`, each in quotes and on one line, cut where the list or a name is long.
+fn listed(names: &[&str]) -> String {
+    let short = |name: &&str| {
+        let mut text: String = name.chars().take(LISTED_CHARS).collect();
+        if name.chars().nth(LISTED_CHARS).is_some() {
+            text.push('…');
+        }
+        quoted(&text.replace(char::is_control, " "))
+    };
+    let mut all: Vec<String> = names.iter().take(LISTED).map(short).collect();
+    if names.len() > LISTED {
+        all.push(format!("and {} more", names.len() - LISTED));
+    }
+    all.join(", ")
+}
+
+/// The MCP servers `names` of `agent` that go to the paired server `(its name, its address)`, with
+/// `values` values, in place of those it `had`. Always asked: they carry keys.
 pub fn send_mcp_servers(
     confirm: &dyn Confirm,
     (server, address): (&str, &str),
-    (count, values, had): (usize, usize, usize),
+    agent: &str,
+    (names, values): (&[&str], usize),
+    had: &[&str],
 ) -> bool {
     let some = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let to = format!("{} at {address}", quoted(server));
-    let (yes, message) = match count {
-        0 => (
-            "Remove",
-            format!("Remove every MCP server of this agent from {to}?"),
-        ),
+    let (yes, message) = match names {
+        [] => {
+            let what = match had {
+                [] => String::new(),
+                _ => format!(" Servers: {}", listed(had)),
+            };
+            (
+                "Remove",
+                format!("Remove every MCP server of {agent} from {to}?{what}"),
+            )
+        }
         _ => {
             let with = match values {
                 0 => String::new(),
                 n => format!(" with {}", some(n, "value")),
             };
             let over = match had {
-                0 => "",
+                [] => "",
                 _ => " They replace the ones it has.",
             };
             let can = "The agent there can read the values.";
@@ -204,8 +232,14 @@ pub fn send_mcp_servers(
             } else {
                 format!(" {can}")
             };
-            let servers = some(count, "MCP server");
-            ("Send", format!("Send {servers}{with} to {to}?{over}{can}"))
+            let servers = some(names.len(), "MCP server");
+            (
+                "Send",
+                format!(
+                    "Send {servers} of {agent}{with} to {to}?{over}{can} Servers: {}",
+                    listed(names)
+                ),
+            )
         }
     };
     confirm.confirm("Writer servers", &message, yes)
@@ -605,6 +639,36 @@ mod tests {
                 "Send 3 secrets to \"Box\" at box:8443? Its agent can use them. 3 are replaced and keep any project limit; a chat waiting for one can use it too."
             ]
         );
+    }
+
+    /// Which agent and which servers: two agents of one server, or two servers of one name, are told
+    /// apart before anything is sent or removed.
+    #[test]
+    fn sending_mcp_servers_names_the_agent_and_each_server() {
+        let yes = fake(true);
+        let to = ("Box", "box:8443");
+        let ask = |agent: &str, names: &[&str], values: usize, had: &[&str]| {
+            assert!(send_mcp_servers(&yes, to, agent, (names, values), had));
+            yes.asked.lock().pop().unwrap()
+        };
+        assert_eq!(
+            ask("Claude Code", &["notes"], 1, &[]),
+            r#"Send 1 MCP server of Claude Code with 1 value to "Box" at box:8443? The agent there can read the values. Servers: "notes""#
+        );
+        assert_eq!(
+            ask("OpenCode", &["a\n\"b"], 0, &["old"]),
+            r#"Send 1 MCP server of OpenCode to "Box" at box:8443? They replace the ones it has. Servers: "a \"b""#
+        );
+        assert_eq!(
+            ask("OpenCode", &[], 0, &["old", "older"]),
+            r#"Remove every MCP server of OpenCode from "Box" at box:8443? Servers: "old", "older""#
+        );
+        let long = "n".repeat(LISTED_CHARS + 1);
+        let many = ask("Claude Code", &[long.as_str(); LISTED + 3], 0, &[]);
+        assert!(many.ends_with(", and 3 more"), "{many}");
+        assert!(!many.contains(&long));
+        let no = fake(false);
+        assert!(!send_mcp_servers(&no, to, "OpenCode", (&["a"], 0), &[]));
     }
 
     #[test]

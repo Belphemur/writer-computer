@@ -22,7 +22,7 @@ import codes from "@shared/secret-errors.json";
 import { tauriSecretsClient } from "@/lib/secrets-client";
 import { setSecretsClient } from "@/stores/secrets-store";
 import { McpStep } from "../web/components/mcp-step";
-import type { HostRecord, McpSetupServer } from "../web/ipc";
+import type { HostRecord, McpSetup, McpSetupServer } from "../web/ipc";
 
 (globalThis as { IS_REACT_ACT_ENVIRONMENT?: boolean }).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -37,7 +37,20 @@ const server = (name: string, more: Partial<McpSetupServer> = {}): McpSetupServe
   there: null,
   ...more,
 });
-const ask = (known: boolean) => ({ name: "header.Authorization", label: "Authorization", known });
+const ask = (known: boolean) => ({
+  name: "header.Authorization",
+  label: "Authorization",
+  known,
+  check: false,
+});
+const setup = (servers: McpSetupServer[], more: Partial<McpSetup> = {}): McpSetup => ({
+  servers,
+  canCheck: true,
+  damaged: false,
+  unread: null,
+  unchecked: null,
+  ...more,
+});
 const there = (
   state: NonNullable<McpSetupServer["there"]>["state"],
   reason: string | null = null,
@@ -82,8 +95,12 @@ const state = (name: string) =>
 const error = () => at("[data-test=server-mcp-error]")?.textContent ?? null;
 const press = (b: HTMLElement | undefined | null) => act(async () => b!.click());
 
-const mount = async (servers: McpSetupServer[], backends = ["claude"]) => {
-  ipc.mcpRead.mockResolvedValue({ servers });
+const mount = async (
+  servers: McpSetupServer[],
+  backends = ["claude"],
+  more: Partial<McpSetup> = {},
+) => {
+  ipc.mcpRead.mockResolvedValue(setup(servers, more));
   await act(async () =>
     root.render(<McpStep host={HOST} backends={backends} onBack={leave} onNext={leave} />),
   );
@@ -130,10 +147,10 @@ describe("the MCP servers of a server", () => {
     expect(send().textContent).toBe("Sending…");
     await press(send());
     expect(ipc.mcpSend.mock.calls).toEqual([["h1", "claude", ["notes", "asleep"]]]);
-    await act(async () => sent({ servers: [server("notes", { there: there("unknown") })] }));
+    await act(async () => sent(setup([server("notes", { there: there("unknown") })])));
     expect(state("notes")).toBe("On the server");
     expect(at("[data-test=server-mcp-check]")!.textContent).toBe("Checking…");
-    await act(async () => checked({ servers: [server("notes", { there: there("needs-auth") })] }));
+    await act(async () => checked(setup([server("notes", { there: there("needs-auth") })])));
     expect(state("notes")).toBe("Needs sign-in");
     expect(send().disabled).toBe(false);
   });
@@ -149,7 +166,7 @@ describe("the MCP servers of a server", () => {
   });
 
   it("asks for a hidden value in its own window first, and never holds it", async () => {
-    await mount([server("notes", { asks: [ask(false)] })]);
+    await mount([server("notes", { asks: [ask(false)] }), server("other", { enabled: false })]);
     expect(send().disabled).toBe(true);
     let opened: () => void = () => {};
     ipc.mcpEnter.mockImplementation(() => new Promise<void>((r) => (opened = r)));
@@ -157,16 +174,74 @@ describe("the MCP servers of a server", () => {
     await press(enter);
     expect(enter.textContent).toBe("Opening…");
     await press(enter);
+    // what is sent while it opens would be without it
+    await press(tick("other"));
+    await press(tick("notes"));
+    expect(send().disabled).toBe(true);
+    await press(tick("notes"));
     await act(async () => opened());
     expect(ipc.mcpEnter.mock.calls).toEqual([["h1", "claude", "notes", "header.Authorization"]]);
     expect(at("input[type=text], input[type=password]")).toBeNull();
-    ipc.mcpView.mockResolvedValue({ servers: [server("notes", { asks: [ask(true)] })] });
+    ipc.mcpView.mockResolvedValue(setup([server("notes", { asks: [ask(true)] })]));
     await act(async () => entryDone());
     expect(button("Replace Authorization…")).toBeDefined();
     expect(send().disabled).toBe(false);
     // one that is not sent asks for nothing
     await press(tick("notes"));
     expect(button("Replace Authorization…")).toBeUndefined();
+    ipc.mcpView.mockRejectedValue("This list was closed.");
+    await act(async () => entryDone());
+    expect(error()).toBe("This list was closed.");
+  });
+
+  it("marks what its agent says in a way that can be read wrong, until it was looked at", async () => {
+    const args = (known: boolean) => ({
+      name: "args",
+      label: "the arguments",
+      known,
+      check: true,
+    });
+    await mount([server("files", { asks: [args(false)] })]);
+    expect([state("files"), send().disabled]).toEqual(["Not certain", true]);
+    expect(button("Check the arguments…")).toBeDefined();
+    ipc.mcpView.mockResolvedValue(setup([server("files", { asks: [args(true)] })]));
+    await act(async () => entryDone());
+    expect([state("files"), send().disabled]).toEqual(["", false]);
+    expect(button("Replace the arguments…")).toBeDefined();
+  });
+
+  it("offers no check where only a chat can tell, and says why one failed", async () => {
+    const on = [server("notes", { there: there("unknown") })];
+    await mount(on, ["claude"], { canCheck: false });
+    expect(at("[data-test=server-mcp-check]")).toBeNull();
+    expect(container.textContent).toContain("The next chat on the server shows how they do.");
+    ipc.mcpSend.mockResolvedValue(setup(on, { canCheck: false }));
+    await press(send());
+    expect(ipc.mcpCheck).not.toHaveBeenCalled();
+
+    await act(async () => root.render(null));
+    await mount(on);
+    ipc.mcpCheck.mockResolvedValue(setup(on, { unchecked: "no answer" }));
+    await press(at("[data-test=server-mcp-check]"));
+    expect(at("[data-test=server-mcp-unchecked]")!.textContent).toContain("no answer");
+    expect(state("notes")).toBe("On the server");
+  });
+
+  it("keeps the list of the server without the one of this computer, and lets a damaged one go", async () => {
+    const old = server("old", { here: false, enabled: false, there: there("connected") });
+    await mount([old], ["claude"], { unread: "Not installed on this computer" });
+    expect(at("[data-test=server-mcp-unread]")!.textContent).toContain("Not installed");
+    expect(state("old")).toBe("Connected");
+    expect(button("Try again")).toBeDefined();
+    expect([send().textContent, send().disabled]).toEqual(["Remove all", false]);
+
+    await act(async () => root.render(null));
+    await mount([], ["claude"], { damaged: true });
+    expect(at("[data-test=server-mcp-damaged]")).not.toBeNull();
+    ipc.mcpSend.mockResolvedValue(setup([]));
+    await press(button("Remove all"));
+    expect(ipc.mcpSend.mock.calls).toEqual([["h1", "claude", []]]);
+    expect(at("[data-test=server-mcp-damaged]")).toBeNull();
   });
 
   it("says that an unanswered send may have been done, and what else went wrong", async () => {
@@ -181,7 +256,7 @@ describe("the MCP servers of a server", () => {
   });
 
   it("takes the whole list off when nothing is ticked", async () => {
-    ipc.mcpSend.mockResolvedValue({ servers: [server("notes")] });
+    ipc.mcpSend.mockResolvedValue(setup([server("notes")]));
     await mount([server("notes", { there: there("connected") })]);
     await press(tick("notes"));
     expect(send().textContent).toBe("Remove all");

@@ -855,6 +855,25 @@ fn fm_error_of(index: &Index, path: &str) -> Option<String> {
         .unwrap()
 }
 
+/// The app and each command an agent runs write one database. A write that read first is not refused
+/// ("busy", at once and whatever the timeout) because the other one wrote in between: it has its turn
+/// from its start, and the other one waits.
+#[test]
+fn a_write_that_reads_first_is_not_refused_when_another_writer_comes_in_between() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("index.db");
+    let mut ours = schema::open_or_rebuild(&path, "/v").unwrap().conn;
+    let other = Connection::open(&path).unwrap();
+    other.busy_timeout(Duration::ZERO).unwrap();
+    let tx = ours.transaction().unwrap();
+    assert_eq!(schema::meta(&tx, "a").unwrap(), None);
+    let between = schema::set_meta(&other, "a", "theirs");
+    schema::set_meta(&tx, "a", "ours").unwrap();
+    tx.commit().unwrap();
+    assert!(between.is_err(), "it would have waited");
+    schema::set_meta(&other, "a", "theirs").unwrap();
+}
+
 /// Make the database reject every `props` row with this key, as a stand-in for any per-note
 /// write failure.
 fn poison_key(index: &Index, key: &str) {
