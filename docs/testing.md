@@ -28,7 +28,7 @@ To see what a machine gives: `time /usr/bin/true`. More than a few milliseconds 
 `src-tauri/src/test_script.rs` owns this; its header has the details.
 
 - **Do not start one** if the test does not need it: lay down the files a command would leave (`git/sync_tests.rs`, `pair`), or make a state once and copy it (`World::start_from`).
-- **Write a fake with `test_script::write_program`**, in shell builtins (`read`, `case`, `${x#y}`, `: > file`). Each `cat`, `sed`, `touch` or `$(dirname ...)` is another start.
+- **Write a fake with `test_script::write_program`**, in shell builtins (`read`, `case`, `${x#y}`, `: > file`). Each `cat`, `sed`, `touch` or `$(dirname ...)` is another start. Never `fs::write` and a mode: on Linux a program another test starts at that moment holds the file open for writing, and yours fails with "Text file busy". A test looks for these; `write_executable` is for a script whose exact text matters.
 - **A fake that waits** for its test waits at a `test_script::Gate`; one that hangs runs `test_script::HANG`. Never a `sleep` in a loop: when the test dies the loop goes on, for days. A test looks for these.
 - **Run git with `test_script::git()`** and the global configuration `git::test_child::GLOBAL_CONFIG`: not macOS's stub, no maintenance after each fetch.
 - **A wait is a limit on a hang.** "Until the fake is there" waits `test_script::PATIENCE` (two minutes; it costs nothing when the thing happens). A short limit of the product on a program that should answer at once goes through `process_run::answer_limit`, which is longer in a test build. Where speed is the point (a Stop returns within its limit), start the clock after the programs have started.

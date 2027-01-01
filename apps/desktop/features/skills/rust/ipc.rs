@@ -2263,7 +2263,7 @@ pub(crate) mod tests {
             assert_eq!(python_route(&*h), write::PythonRoute::Code);
             let (d2, h2, _) = script_host(true);
             let py = d2.path().join("engine/tools/bin/python3");
-            std::fs::write(&py, "#!/bin/sh\nexit 1\n").unwrap();
+            crate::test_script::write_program(&py, "#!/bin/sh\nexit 1\n");
             assert_eq!(python_route(&*h2), write::PythonRoute::Edits);
         }
 

@@ -163,6 +163,9 @@ async function openEditor(key: string) {
 }
 
 beforeEach(() => {
+  // a date of this year is shown without it: "this year" is 2026 in these fixtures
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-12-01T12:00:00Z"));
   host = document.createElement("div");
   document.body.append(host);
   root = createRoot(host);
@@ -188,6 +191,7 @@ beforeEach(() => {
 afterEach(async () => {
   await act(async () => root.unmount());
   host.remove();
+  vi.useRealTimers();
 });
 
 describe("PropertiesPanel", () => {

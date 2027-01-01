@@ -4634,6 +4634,9 @@ pub(super) struct ControlStub {
     pub(super) calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     call_args: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
     hellos: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// The commands it took, each with the token of the connection that brought it. (The last of
+    /// `hellos` can be another connection's: the persistent one connects when it likes.)
+    tokens: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -4663,6 +4666,8 @@ impl ControlStub {
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let call_args = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let hellos = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tokens = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tokens_thread = std::sync::Arc::clone(&tokens);
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let give = std::sync::Arc::new(std::sync::Mutex::new(GiveReply::Accept));
         let give_thread = std::sync::Arc::clone(&give);
@@ -4714,6 +4719,7 @@ impl ControlStub {
                     let calls_thread = std::sync::Arc::clone(&calls_thread);
                     let call_args_thread = std::sync::Arc::clone(&call_args_thread);
                     let hellos_thread = std::sync::Arc::clone(&hellos_thread);
+                    let tokens_thread = std::sync::Arc::clone(&tokens_thread);
                     let lost = std::sync::Arc::clone(&lost);
                     let stop_thread = std::sync::Arc::clone(&stop_thread);
                     tokio::spawn(async move {
@@ -4735,15 +4741,11 @@ impl ControlStub {
                             Ok(Some(frame)) => frame,
                             _ => return,
                         };
-                        match first {
-                            crate::control::protocol::ControlFrame::Hello(hello) => {
-                                hellos_thread
-                                    .lock()
-                                    .unwrap()
-                                    .push(hello.token.unwrap_or_default());
-                            }
-                            _ => return,
-                        }
+                        let crate::control::protocol::ControlFrame::Hello(hello) = first else {
+                            return;
+                        };
+                        let token = hello.token.unwrap_or_default();
+                        hellos_thread.lock().unwrap().push(token.clone());
                         let welcome = crate::control::protocol::ControlFrame::Welcome(
                             crate::control::protocol::Welcome {
                                 v: crate::control::PROTOCOL_VERSION,
@@ -4810,6 +4812,10 @@ impl ControlStub {
                                     crate::control::protocol::Call { id, cmd, args },
                                 ) => {
                                     calls_thread.lock().unwrap().push(cmd.clone());
+                                    tokens_thread
+                                        .lock()
+                                        .unwrap()
+                                        .push((cmd.clone(), token.clone()));
                                     call_args_thread.lock().unwrap().push((
                                         cmd.clone(),
                                         crate::ipc::protocol::value_to_json(&args)
@@ -4914,6 +4920,7 @@ impl ControlStub {
             calls,
             call_args,
             hellos,
+            tokens,
             stop,
             join: Some(join),
         }
@@ -7190,8 +7197,9 @@ fn a_typed_secret_never_follows_a_rewritten_server() {
     // the same server, paired again meanwhile
     store::store_host_secret(&secrets, &host.host_id, "tok2", &pin).unwrap();
     put("JIRA_TOKEN", SENTINEL).unwrap();
-    assert_eq!(received(&m.stub, "secrets.put"), 1);
-    assert_eq!(m.stub.hellos.lock().unwrap().last().unwrap(), "tok2");
+    let sent = m.stub.tokens.lock().unwrap().clone();
+    let puts: Vec<_> = sent.iter().filter(|(c, _)| c == "secrets.put").collect();
+    assert_eq!(puts, [&("secrets.put".to_string(), "tok2".to_string())]);
 }
 
 /// A login takes minutes: its token goes to the server it was started for, or nowhere.
