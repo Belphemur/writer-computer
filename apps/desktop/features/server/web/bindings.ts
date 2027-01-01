@@ -48,6 +48,13 @@ export const commands = {
 	/** Takes a secret off the host. */
 	serverSecretsDelete: (id: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_secrets_delete", { id, name }, options),
 	/**
+	 * "Send secrets…": opens the secret-entry window, where the names are chosen. The main window
+	 * hears `secret-entry:done` when the server has them.
+	 */
+	serverSecretsSendOpen: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_secrets_send_open", { id }, options),
+	/** "Import file…": the same window for a file of an export and its password. */
+	serverSecretsImportOpen: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_secrets_import_open", { id }, options),
+	/**
 	 * Run the desktop's non-interactive OpenCode export CLI and forward its output to the host's
 	 * credential store (`credentials.put`) only: no desktop keychain copy is kept (only
 	 * `features.server.host-tokens` is stored locally). Claude Code uses the interactive streaming

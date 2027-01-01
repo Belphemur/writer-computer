@@ -14,6 +14,7 @@ mod followed_cards;
 mod login;
 mod questions;
 mod remote_setup;
+mod secret_send;
 pub(crate) mod store;
 mod terminal;
 mod update;
@@ -80,6 +81,8 @@ impl<R: Runtime> TauriFeature<R> for Server {
 
 #[cfg(test)]
 mod remote_setup_tests;
+#[cfg(test)]
+mod secret_send_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

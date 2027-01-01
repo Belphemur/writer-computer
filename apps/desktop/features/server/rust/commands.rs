@@ -555,12 +555,22 @@ pub(crate) fn maybe_stored() -> &'static str {
     &codes.maybe_stored
 }
 
+/// Why a write to a server failed, for the person. A write the server may have done begins with
+/// [`maybe_stored`], so nobody is told that it was not.
+pub(super) fn write_failed(error: ControlError) -> String {
+    if error.may_be_done() {
+        format!("{}: {}", maybe_stored(), error.message)
+    } else {
+        error.message
+    }
+}
+
 /// A server as it was when something for it began: a value typed, printed or exported later goes to
 /// this address, with this certificate, or nowhere. The record can be rewritten meanwhile by
 /// anything that runs in the main window, so it is never resolved again by its id alone.
 #[derive(Clone)]
 pub(crate) struct Target {
-    host: HostRecord,
+    pub(super) host: HostRecord,
     token: String,
     pin: String,
     device_id: String,
@@ -568,7 +578,7 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    fn of<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) -> Result<Self, AppError> {
+    pub(super) fn of<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) -> Result<Self, AppError> {
         let (host, token, pin, device_id, device_name) = stored_connection(app, id)?;
         Ok(Self {
             host,
@@ -590,6 +600,34 @@ impl Target {
             &other.host.host_id,
             &other.host.address,
             &other.pin,
+        )
+    }
+
+    /// The same server as it is recorded now, with the token of now: pairing it again changes only
+    /// that. Refused when the record names another address or certificate, or none.
+    pub(super) fn unchanged<R: Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+    ) -> Result<Target, AppError> {
+        let now = Target::of(app, &self.host.id)?;
+        if !now.is_same_server(self) {
+            return Err(AppError::Refused(
+                "This server was changed meanwhile. Nothing was sent: start again.".into(),
+            ));
+        }
+        Ok(now)
+    }
+
+    /// What the persistent connection to it is made of.
+    pub(super) fn persistent(self) -> super::connection::PersistentConfig {
+        super::connection::PersistentConfig::production(
+            self.host.id,
+            self.host.device_id,
+            self.host.address,
+            self.pin,
+            self.device_id,
+            self.device_name,
+            self.token,
         )
     }
 
@@ -622,8 +660,7 @@ impl Target {
     }
 
     /// Send a value that was given for this server: refused when the record names another one now.
-    /// A server that did not answer in time may have stored it: that error begins with
-    /// [`maybe_stored`], so nobody is told that it was not.
+    /// The error is [`write_failed`]'s.
     fn send_value<R: Runtime, A: Serialize>(
         &self,
         app: &tauri::AppHandle<R>,
@@ -631,22 +668,10 @@ impl Target {
         cmd: &str,
         args: &A,
     ) -> Result<(), AppError> {
-        // the same address and certificate, with the token of now: pairing the same server again
-        // changes only that
-        let now = Target::of(app, &self.host.id)?;
-        if !now.is_same_server(self) {
-            return Err(AppError::Refused(
-                "This server was changed meanwhile. Nothing was sent: start again.".into(),
-            ));
-        }
-        now.call_typed::<serde_json::Value, _>(limit, cmd, Some(args))
+        self.unchanged(app)?
+            .call_typed::<serde_json::Value, _>(limit, cmd, Some(args))
             .map(|_| ())
-            .map_err(|e| {
-                AppError::Refused(match e.code {
-                    ControlErrorCode::Timeout => format!("{}: {}", maybe_stored(), e.message),
-                    _ => e.message,
-                })
-            })
+            .map_err(|e| AppError::Refused(write_failed(e)))
     }
 }
 
@@ -3429,18 +3454,7 @@ fn connect_host<R: Runtime>(
     registry: &Arc<ConnectionRegistry>,
     id: &str,
 ) -> Result<Arc<PersistentClient>, AppError> {
-    registry.get_or_start(app, id, || {
-        let (host, token, pin, device_id, device_name) = stored_connection(app, id)?;
-        Ok(super::connection::PersistentConfig::production(
-            host.id,
-            host.device_id,
-            host.address,
-            pin,
-            device_id,
-            device_name,
-            token,
-        ))
-    })
+    registry.get_or_start(app, id, || Ok(Target::of(app, id)?.persistent()))
 }
 
 pub(super) fn control_err(error: crate::control::protocol::ControlError) -> AppError {

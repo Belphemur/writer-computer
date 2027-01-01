@@ -15,5 +15,6 @@ pub const COMMANDS: &[&str] = &[
     "export",
     "choose_file",
     "preview",
+    "preview_send",
     "import",
 ];

@@ -256,6 +256,14 @@ pub fn replaced_ids(data_dir: &Path, device_id: &str) -> Result<Vec<String>, Str
     })
 }
 
+/// Is the device that had `id` when it connected still paired, under that id or a newer one?
+pub fn is_paired(data_dir: &Path, id: &str) -> Result<bool, String> {
+    let _guard = DEVICES_LOCK.lock();
+    let doc = load_doc(data_dir)?;
+    let whose = id_of(data_dir, &doc, id);
+    Ok(matches!(whose, IdOf::Current(_) | IdOf::Replaced(_)))
+}
+
 /// The id the device that a note calls `id` is paired under now: `id` itself unless a record
 /// replaced it.
 pub fn current_id(data_dir: &Path, id: &str) -> Result<String, String> {
