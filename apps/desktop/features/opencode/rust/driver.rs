@@ -20,6 +20,7 @@ use crate::agent::binary::{self, AgentBinaryInfo};
 use crate::agent::config_sync::McpProbe;
 use crate::agent::events::{McpServerStatus, McpState};
 use crate::agent::mcp_menu::SwitchSpec;
+use crate::agent::mcp_servers::ReadServer;
 use crate::agent::model_cache;
 use crate::agent::title::{sanitize_title, TitleAsker, TitleFailure};
 use crate::agent::transport::{Transport, TransportInit};
@@ -135,6 +136,10 @@ pub fn models_kept(
 }
 
 impl BackendOps for Driver {
+    fn label(&self) -> &'static str {
+        "OpenCode"
+    }
+
     fn setting_keys(&self) -> &'static SettingKeys {
         config::setting_keys()
     }
@@ -207,6 +212,23 @@ impl BackendOps for Driver {
             .collect();
         rows.extend(held_off);
         Ok(rows)
+    }
+
+    fn mcp_definitions(
+        &self,
+        ctx: &HelperCtx<'_>,
+        _probe: &dyn McpProbe,
+    ) -> Result<Vec<ReadServer>, String> {
+        let server = self.servers.ensure_up(ctx.label, ctx.root)?;
+        server.mcp_definitions()
+    }
+
+    fn mcp_list_has_given(&self) -> bool {
+        true
+    }
+
+    fn mcp_replaced(&self, label: &str) {
+        self.servers.mcp_replaced(label);
     }
 
     /// A switch changed: the config is rendered again and read again when no turn runs.

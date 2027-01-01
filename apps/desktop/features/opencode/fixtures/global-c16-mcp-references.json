@@ -1,0 +1,104 @@
+{
+ "question": "C16: {env:NAME} in an MCP server's entry",
+ "version": "opencode v2.7.0",
+ "plain": {
+  "status": {
+   "emptied": "connected",
+   "local": "connected",
+   "remote": "connected",
+   "signed": "disabled"
+  },
+  "signed_oauth": [
+   {
+    "client_id": "writer",
+    "client_secret": "value-four"
+   }
+  ],
+  "http": [
+   {
+    "path": "/mcp?key=value-one",
+    "method": "initialize",
+    "x_key": "value-zero",
+    "x_gone": ""
+   },
+   {
+    "path": "/mcp?key=value-one",
+    "method": "initialize",
+    "x_key": "value-zero",
+    "x_gone": ""
+   }
+  ],
+  "local": {
+   "arg": "value two",
+   "own": "value-three",
+   "inherited": {
+    "OPENCODE_SERVER_PASSWORD": "set",
+    "OPENCODE_CONFIG": "set",
+    "OPENCODE_DISABLE_PROJECT_CONFIG": "set",
+    "OPENCODE_DISABLE_CLAUDE_CODE": "set",
+    "OPENCODE_DISABLE_AUTOUPDATE": "set"
+   }
+  },
+  "emptied": {
+   "arg": "value two",
+   "own": "value-three",
+   "inherited": {
+    "OPENCODE_SERVER_PASSWORD": "empty",
+    "OPENCODE_CONFIG": "empty",
+    "OPENCODE_DISABLE_PROJECT_CONFIG": "empty",
+    "OPENCODE_DISABLE_CLAUDE_CODE": "empty",
+    "OPENCODE_DISABLE_AUTOUPDATE": "empty"
+   }
+  }
+ },
+ "quotes": {
+  "status": {
+   "emptied": "connected",
+   "local": "connected",
+   "remote": "connected",
+   "signed": "disabled"
+  },
+  "signed_oauth": [
+   {
+    "client_id": "writer",
+    "client_secret": "value-four"
+   }
+  ],
+  "http": [
+   {
+    "path": "/mcp?key=value-one",
+    "method": "initialize",
+    "x_key": "quo\"te\\back",
+    "x_gone": ""
+   },
+   {
+    "path": "/mcp?key=value-one",
+    "method": "initialize",
+    "x_key": "quo\"te\\back",
+    "x_gone": ""
+   }
+  ],
+  "local": {
+   "arg": "quo\"te\\back two",
+   "own": "quo\"te\\back",
+   "inherited": {
+    "OPENCODE_SERVER_PASSWORD": "set",
+    "OPENCODE_CONFIG": "set",
+    "OPENCODE_DISABLE_PROJECT_CONFIG": "set",
+    "OPENCODE_DISABLE_CLAUDE_CODE": "set",
+    "OPENCODE_DISABLE_AUTOUPDATE": "set"
+   }
+  },
+  "emptied": {
+   "arg": "quo\"te\\back two",
+   "own": "quo\"te\\back",
+   "inherited": {
+    "OPENCODE_SERVER_PASSWORD": "empty",
+    "OPENCODE_CONFIG": "empty",
+    "OPENCODE_DISABLE_PROJECT_CONFIG": "empty",
+    "OPENCODE_DISABLE_CLAUDE_CODE": "empty",
+    "OPENCODE_DISABLE_AUTOUPDATE": "empty"
+   }
+  }
+ }
+}

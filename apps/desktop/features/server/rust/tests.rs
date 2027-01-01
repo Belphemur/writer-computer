@@ -79,6 +79,14 @@ pub(super) fn app() -> tauri::App<MockRuntime> {
 
 /// `app()` plus the managed app state the desktop adopt paths use (`AppState`).
 pub(super) fn server_app() -> tauri::App<MockRuntime> {
+    server_app_with(&[])
+}
+
+/// The same with other features beside it.
+pub(super) fn server_app_with(
+    others: &[&'static dyn crate::features::Feature],
+) -> tauri::App<MockRuntime> {
+    let features = [others, &[&Server]].concat();
     let dir = tempfile::tempdir().unwrap();
     let settings = crate::features::tests::settings_with(dir.path(), &[]);
     let appdata = dir.path().join("appdata");
@@ -90,7 +98,7 @@ pub(super) fn server_app() -> tauri::App<MockRuntime> {
         .setup(move |app| {
             app.manage(PluginSecrets::new(Box::new(MemoryBackend::default())));
             app.manage(crate::state::AppState::new());
-            install_features(app.handle(), vec![&Server], &settings);
+            install_features(app.handle(), features, &settings);
             Ok(())
         })
         .build(context)
@@ -1274,6 +1282,8 @@ fn desktop_control_budgets_match_the_host_command_descriptors() {
         ("secrets.put", control::SHORT),
         ("secrets.delete", control::SHORT),
         ("secrets.import", control::SECRETS_IMPORT),
+        ("mcp.list", control::MCP_LIST),
+        ("mcp.set", control::MCP_SET),
     ];
     for (cmd, budget) in budgets {
         let host = crate::control::commands::find(cmd)
@@ -7459,9 +7469,9 @@ fn a_login_never_follows_a_rewritten_server() {
 }
 
 /// The native dialog of a test: what it was asked, and what happens while it is open.
-struct Asked {
+pub(super) struct Asked {
     yes: std::sync::atomic::AtomicBool,
-    messages: std::sync::Mutex<Vec<String>>,
+    pub(super) messages: std::sync::Mutex<Vec<String>>,
     meanwhile: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -7473,7 +7483,7 @@ impl crate::secret_confirm::Confirm for Asked {
     }
 }
 
-fn ask_in(
+pub(super) fn ask_in(
     app: &tauri::App<MockRuntime>,
     yes: bool,
     meanwhile: impl Fn() + Send + Sync + 'static,

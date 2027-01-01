@@ -682,6 +682,10 @@ mod tests {
     struct PolicyOps(VersionPolicy);
 
     impl crate::agent::backend::BackendOps for PolicyOps {
+        fn label(&self) -> &'static str {
+            "A test"
+        }
+
         fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
             crate::agent::backend::SettingKeys::of_a_test()
         }

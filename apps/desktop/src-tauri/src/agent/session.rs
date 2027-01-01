@@ -1217,6 +1217,7 @@ impl AgentSessions {
                 skills,
                 user_skills,
                 denied_skills,
+                mcp_servers: None,
                 shell_gate: Some(shell_gate),
                 origin: p.origin,
                 settings,
@@ -1258,6 +1259,7 @@ impl AgentSessions {
             skills: Vec::new(),
             user_skills: None,
             denied_skills: Vec::new(),
+            mcp_servers: None,
             shell_gate: None,
             origin: SessionOrigin::Desktop,
             settings,
@@ -1473,6 +1475,7 @@ impl AgentSessions {
             skills: Vec::new(),
             user_skills: None,
             denied_skills: Vec::new(),
+            mcp_servers: None,
             shell_gate: None,
             origin: SessionOrigin::Desktop,
             settings: req.settings.clone(),
@@ -2313,23 +2316,30 @@ impl AgentSessions {
     /// Chats in the middle of a turn (starting, running, waiting for a permission, cancelling or
     /// reconnecting): what turning the agent off would cut short. An idle chat is not counted.
     pub fn working_total(&self) -> usize {
-        use AgentSessionState::{AwaitingPermission, Cancelling, Reconnecting, Running, Starting};
-        self.shared
-            .all()
-            .iter()
-            .filter(|s| {
-                matches!(
-                    s.state(),
-                    Starting | Running | AwaitingPermission | Cancelling | Reconnecting
-                )
-            })
-            .count()
+        let all = self.shared.all();
+        all.iter().filter(|s| in_a_turn(s.state())).count()
+    }
+
+    /// How many chats of `backend` are in the middle of a turn, or about to be: a process that starts
+    /// or a message that waits counts too.
+    pub fn working_on(&self, backend: &str) -> usize {
+        let works = |s: &Arc<Session>| in_a_turn(s.state()) || s.is_working();
+        let of_it = |s: &&Arc<Session>| s.backend().id == backend && works(s);
+        self.shared.all().iter().filter(of_it).count()
     }
 
     /// Processes the agent's own manager holds (the census of a stopped feature must read zero).
     pub fn process_count(&self) -> usize {
         self.shared.procs.active()
     }
+}
+
+fn in_a_turn(state: AgentSessionState) -> bool {
+    use AgentSessionState::{AwaitingPermission, Cancelling, Reconnecting, Running, Starting};
+    matches!(
+        state,
+        Starting | Running | AwaitingPermission | Cancelling | Reconnecting
+    )
 }
 
 // ------------------------------------------------------------------------ context refs
@@ -2550,6 +2560,10 @@ mod tests {
     }
 
     impl crate::agent::backend::BackendOps for RecordingOps {
+        fn label(&self) -> &'static str {
+            "A test"
+        }
+
         fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
             crate::agent::backend::SettingKeys::of_a_test()
         }

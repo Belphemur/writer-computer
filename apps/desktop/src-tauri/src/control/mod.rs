@@ -10,6 +10,7 @@ pub mod client;
 pub mod commands;
 pub mod devices;
 pub mod identity;
+pub mod mcp;
 pub mod pairing;
 pub mod protocol;
 pub mod secrets_import;

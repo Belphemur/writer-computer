@@ -1,7 +1,7 @@
 //! The server feature's typed IPC surface: its one command list and the TypeScript exporter.
 use super::{
-    commands, connections, followed_cards, followed_send, git_setup, login, remote_setup,
-    secret_send, update,
+    commands, connections, followed_cards, followed_send, git_setup, login, mcp_setup,
+    remote_setup, secret_send, update,
 };
 use tauri::{Runtime, Wry};
 use tauri_specta::{collect_commands, Builder};
@@ -43,6 +43,12 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_secrets_delete::<Wry>,
             secret_send::server_secrets_send_open::<Wry>,
             secret_send::server_secrets_import_open::<Wry>,
+            mcp_setup::server_mcp_read::<Wry>,
+            mcp_setup::server_mcp_view::<Wry>,
+            mcp_setup::server_mcp_check::<Wry>,
+            mcp_setup::server_mcp_enter::<Wry>,
+            mcp_setup::server_mcp_send::<Wry>,
+            mcp_setup::server_mcp_close::<Wry>,
             commands::server_forward_login::<Wry>,
             commands::server_login_start::<Wry>,
             commands::server_login_input::<Wry>,

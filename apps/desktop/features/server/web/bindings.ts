@@ -54,6 +54,24 @@ export const commands = {
 	serverSecretsSendOpen: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_secrets_send_open", { id }, options),
 	/** "Import file…": the same window for a file of an export and its password. */
 	serverSecretsImportOpen: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_secrets_import_open", { id }, options),
+	/** Opens the list of `backend` for the server `id`: what this computer has, and what the server has. */
+	serverMcpRead: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<McpSetup>("plugin:server|server_mcp_read", { id, backend }, options),
+	/** The open list as it is now: a value was typed. */
+	serverMcpView: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<McpSetup>("plugin:server|server_mcp_view", { id, backend }, options),
+	/** Asks the server how each does now: its agent may start them for it. */
+	serverMcpCheck: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<McpSetup>("plugin:server|server_mcp_check", { id, backend }, options),
+	/**
+	 * Opens the secret-entry window for the value `name` of `server`. It is typed there; this command
+	 * takes and returns none.
+	 */
+	serverMcpEnter: (id: string, backend: string, server: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_mcp_enter", { id, backend, server, name }, options),
+	/**
+	 * Sends the servers `servers` of the list, in place of those the server has. `null`: the person said
+	 * no in the native dialog, and nothing was sent.
+	 */
+	serverMcpSend: (id: string, backend: string, servers: string[], options?: InvokeOptions) => __TAURI_INVOKE<McpSetup | null>("plugin:server|server_mcp_send", { id, backend, servers }, options),
+	/** The step is closed: what it read and what was typed is forgotten. */
+	serverMcpClose: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_mcp_close", { id }, options),
 	/**
 	 * Run the desktop's non-interactive OpenCode export CLI and forward its output to the host's
 	 * credential store (`credentials.put`) only: no desktop keychain copy is kept (only
@@ -1246,6 +1264,23 @@ export type LoginOutput = {
 	text: string,
 };
 
+/**  A value the agent's program does not say, which the person types. */
+export type McpAsk = {
+	name: SecretRef,
+	label: string,
+	/**  It was typed here, or the server has it from before. */
+	known: boolean,
+	/**  Its program says it in a way that can be read wrong: the person looks at what was read. */
+	check: boolean,
+};
+
+/**  How a server does. A state this side does not know reads as [`McpServerState::Unknown`]. */
+export type McpServerState = "connected" | "needs-auth" | "failed" | "off" | 
+/**  It cannot run here: `reason` says why. */
+"unavailable" | 
+/**  No chat started it yet. */
+string;
+
 /**  One entry of `init.mcp_servers` (or of a backend's own list): the server name and its state. */
 export type McpServerStatus = {
 	name: string,
@@ -1258,6 +1293,33 @@ export type McpServerStatus = {
 	in_process?: boolean,
 };
 
+export type McpSetup = {
+	servers: McpSetupServer[],
+	/**  Can the server be asked how each does? */
+	canCheck: boolean,
+	/**  The list the server has cannot be read. */
+	damaged: boolean,
+	/**  Why this computer's own servers could not be read: only those of the server are in the list. */
+	unread?: string | null,
+	/**  Why the server could not say how each does. */
+	unchecked?: string | null,
+};
+
+export type McpSetupServer = {
+	name: string,
+	/**  Its host, or its command. */
+	target: string,
+	/**  Is it on this computer? One that is not goes with the next send. */
+	here: boolean,
+	/**  Is it on, on this computer? */
+	enabled: boolean,
+	/**  Why it cannot be sent. */
+	reason?: string | null,
+	asks: McpAsk[],
+	/**  `None`: the server does not have it. */
+	there?: McpThere | null,
+};
+
 /**
  *  The connection state of an MCP server, one vocabulary for every backend (the status words of
  *  Claude's `init.mcp_servers` and `claude mcp list`, and of OpenCode's `GET /api/mcp`, both
@@ -1267,6 +1329,12 @@ export type McpServerStatus = {
 export type McpState = "connected" | "pending" | "failed" | "needs-auth" | "disconnected" | 
 /**  Switched off by the harness's own config (OpenCode's `disabled`). */
 "disabled" | string;
+
+/**  How a server of the list does on the paired server. */
+export type McpThere = {
+	state: McpServerState,
+	reason?: string | null,
+};
 
 /**  What a granted folder may be used for. On the wire (`read`, `readWrite`) the cards render it. */
 export type Mode = "read" | "readWrite";
@@ -1437,6 +1505,13 @@ export type SecretOutcome =
 "approved" | 
 /**  The user denied the run's secrets. */
 "denied";
+
+/**
+ *  The name of one value of a server that can be a secret: `header.<name>`, `env.<name>`, `args`,
+ *  `path`, `client-secret` or `client-id` (only where the program does not say it). The same text on the wire, in the list and at the end of the name it is
+ *  stored under. `args` is the JSON array of the arguments.
+ */
+export type SecretRef = string;
 
 /**  One secret a request card asks for: a name, the agent's own reason and hint, never a value. */
 export type SecretRow = {

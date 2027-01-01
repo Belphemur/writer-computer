@@ -185,7 +185,7 @@ impl HandedOff {
     }
 }
 
-fn app_sessions<R: Runtime>(app: &AppHandle<R>) -> Option<Arc<AgentSessions>> {
+pub(super) fn app_sessions<R: Runtime>(app: &AppHandle<R>) -> Option<Arc<AgentSessions>> {
     app.try_state::<Arc<crate::features::runtime::Features>>()
         .and_then(|features| crate::features::agent_sessions(&features))
 }

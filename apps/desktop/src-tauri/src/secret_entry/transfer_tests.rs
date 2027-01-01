@@ -1224,6 +1224,16 @@ fn nothing_but_this_window_exports_or_imports() {
             sender
         ]
     );
+    // the other command that carries values, those of MCP servers: the host's side, the desktop's
+    // call, and nothing else that writes them or opens their window
+    let servers = "features/server/rust/mcp_setup.rs";
+    assert_eq!(naming(&["\"mcp.set\""]), ["control/mcp.rs", servers]);
+    assert_eq!(naming(&["mcp_servers::replace("]), ["control/mcp.rs"]);
+    assert_eq!(
+        naming(&["feature_replace("]),
+        ["agent/mcp_servers.rs", "plugin_secrets.rs"]
+    );
+    assert_eq!(naming(&["Purpose::Held"]), [servers, "secret_entry.rs"]);
     // the table is reached from the control server only, behind the pairing: called by its path with
     // any argument, or brought in by a `use`
     let reaches_the_table = |code: &str| {

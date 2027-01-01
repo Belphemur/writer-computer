@@ -1086,11 +1086,13 @@ impl StdioTransport {
         // unknown option and the chat could not start, so it only gets the default.
         let mut settings = launch.settings.clone();
         settings.show_thinking &= !is_older_than_verified(launch.cli_version.as_deref());
-        // the user skills first, Writer's bundle last, each a plugin directory
+        // the user skills first, Writer's bundle last, each a plugin directory; then a server's MCP
+        // servers, arguments too
         let skills: Vec<_> = launch
             .user_skills
             .iter()
             .chain(&launch.skills)
+            .chain(&launch.mcp_servers)
             .cloned()
             .collect();
         // Writer's server, served in-process to this chat (ADR 2026-12-15): its tools read the app's

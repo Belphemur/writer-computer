@@ -351,6 +351,7 @@ fn start_host_chats(host: &dyn Host, sessions: Arc<AgentSessions>, scope: &Featu
     let ports = sessions.ports();
     // before any chat: a model list or a hand-over's summary runs the agent's program too
     ports.set_credentials(Arc::new(host_ports::Credentials(host.clone_host())));
+    ports.set_mcp_servers(Arc::new(host_ports::McpServers(host.clone_host())));
     let chats = scope.manage(HostChats::new(
         host.clone_host(),
         crate::serve::SERVE_LABEL,

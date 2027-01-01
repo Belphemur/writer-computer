@@ -12,6 +12,8 @@ import { SecretField } from "./secret-field";
 
 /** Where the value goes, in one line. */
 function where(info: EntryInfo): string {
+  if (info.held)
+    return `Kept until you press Send, then stored on ${info.server} (${info.serverAddress}), for its agent.`;
   if (info.server)
     return `Stored on ${info.server} (${info.serverAddress}), for its agent. Values are never shown.`;
   if (info.agent) {
@@ -93,7 +95,9 @@ export function ValueForm({ client, info, onCancel }: EntryFormProps) {
       )}
       {held ? (
         <div className="row" data-entry-held>
-          <span>Value from your message (hidden)</span>
+          <span>
+            {info.held ? "As Writer read it (hidden)" : "Value from your message (hidden)"}
+          </span>
           <button type="button" onClick={() => setUseHeld(false)}>
             Change
           </button>
@@ -108,6 +112,11 @@ export function ValueForm({ client, info, onCancel }: EntryFormProps) {
           onPasted={emptyClipboard(client)}
           data-entry-value
         />
+      )}
+      {info.note && (
+        <p className="note" data-entry-note>
+          {info.note}
+        </p>
       )}
       <p className="never" data-entry-never-sees>
         {NEVER_SEES}
