@@ -84,10 +84,10 @@ fn drain_engine(engine: &Arc<Mutex<Engine>>, stop: &dyn Fn() -> bool, now: u64) 
             break;
         }
         let action = { engine.lock().pop_action() };
-        let Some(action) = action else {
+        let Some(mut action) = action else {
             break;
         };
-        let result = io.execute(&action);
+        let result = io.execute(&mut action);
         if stop() {
             break;
         }

@@ -3,10 +3,12 @@
 //! feature glue; tests use a fake. The core never holds a second session state machine.
 
 use super::cards::CardKey;
+use super::incoming::NotFetched;
 use crate::agent::backend::AgentModel;
 use crate::agent::cards::{CardReply, ClosedCard, OpenCard};
 use crate::agent::chat_store::handoff_in_progress_message;
 use crate::agent::events::{AgentEvent, TurnChangesSummary, TurnFinishReason};
+use crate::agent::files::{FileKind, FileRefused, NewFile};
 use crate::agent::session::{AGENT_UNAVAILABLE, OTHER_PROJECT};
 use crate::control::protocol::OwnershipRefusal;
 use crate::features::gateway::core::render::ChangeEntry;
@@ -68,6 +70,11 @@ pub enum AgentNotification {
         ask: ModelAsk,
         models: Result<Vec<AgentModel>, String>,
     },
+    /// What came of fetching a file of the room (`core::incoming`), from the thread that did.
+    FileFetched {
+        batch: u64,
+        file: Result<NewFile, NotFetched>,
+    },
 }
 
 pub type AgentSink = Arc<dyn Fn(AgentNotification) + Send + Sync>;
@@ -127,8 +134,8 @@ pub struct ProjectChoice {
     pub unknown_agent: bool,
 }
 
-/// What [`AgentPort::send`] answers when the backend dropped the message.
-pub use crate::agent::host_chats::NOT_ACCEPTED;
+/// What [`AgentPort::send`] takes, and why it did not deliver.
+pub use crate::agent::host_chats::{HostMessage, SendRefused, NOT_ACCEPTED};
 
 /// Why the agent took no message, as far as the room can use it. The agent's own error text may
 /// hold a path, so it is never shown or logged: only the fixed line and the class are.
@@ -297,9 +304,15 @@ pub trait AgentPort: Send + Sync {
     /// nothing for a port without one).
     fn close_chat(&self, _chat_id: &str) {}
 
-    /// Send a user message (queued during a running turn, never an implicit steer). Starting the
-    /// session lazily on the first message is the port's job.
-    fn send(&self, chat_id: &str, text: &str) -> Result<(), String>;
+    /// Send a user message (queued during a running turn, never an implicit steer), once per message
+    /// id. Starting the session lazily on the first message is the port's job.
+    fn send(&self, chat_id: &str, message: HostMessage) -> Result<(), SendRefused>;
+
+    /// Whether the chat's model takes files of these kinds, before one is fetched. What is not known
+    /// is no refusal: [`Self::send`] can still refuse them. Starts nothing; reads the disk.
+    fn takes_files(&self, _chat_id: &str, _kinds: &[FileKind]) -> Result<(), FileRefused> {
+        Ok(())
+    }
 
     /// Cancel the running turn; whether there was one to stop.
     fn cancel(&self, chat_id: &str) -> Result<bool, String>;

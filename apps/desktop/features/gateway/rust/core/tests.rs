@@ -52,7 +52,7 @@ fn rf_action(h: &Harness, chat: &str, action: chat_store::ChatAction) {
     .unwrap();
 }
 
-fn sent_in(h: &Harness, room: &str) -> Vec<String> {
+pub(super) fn sent_in(h: &Harness, room: &str) -> Vec<String> {
     h.transport
         .sent()
         .into_iter()
@@ -132,14 +132,14 @@ fn left_room(room: &str, user: &str) -> TransportEvent {
     })
 }
 
-fn pair_and_ready() -> Harness {
+pub(super) fn pair_and_ready() -> Harness {
     let mut h = Harness::configured();
     pair_alice(&mut h, T);
     h
 }
 
 /// Start a chat from the control room and return (chat_id, room_id).
-fn new_chat(h: &mut Harness, now: u64, args: &str) -> (String, String) {
+pub(super) fn new_chat(h: &mut Harness, now: u64, args: &str) -> (String, String) {
     let before = h.agent.opened().len();
     let cmd = if args.is_empty() {
         "/new".to_string()
@@ -334,6 +334,7 @@ impl FileHarness {
             encrypted: true,
             body: format!("/pair {code}"),
             sent_at: None,
+            reply_to: None,
         };
         self.transport.set_join_messages(&room, vec![msg]);
         self.push(Harness::invite(&room, ALICE, true), now);
@@ -518,6 +519,7 @@ fn unlisted_and_unverified_are_ignored_and_unencrypted_refused() {
             encrypted: true,
             body: "hi".into(),
             sent_at: None,
+            reply_to: None,
         }),
         T,
     );
@@ -547,6 +549,7 @@ fn a_pre_code_invite_is_declined_and_a_new_invite_pairs_after_a_code() {
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     h.transport.set_join_messages("!pre", vec![msg]);
     h.push(Harness::invite("!pre", ALICE, true), T + 2);
@@ -568,6 +571,7 @@ fn a_pre_code_invite_is_declined_and_a_new_invite_pairs_after_a_code() {
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     h.transport.set_join_messages("!retry", vec![msg]);
     h.transport.fail_next_joins(1);
@@ -615,6 +619,7 @@ fn a_non_direct_pairing_room_pairs_without_becoming_the_control_room() {
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     h.transport.set_join_messages("!group", vec![msg]);
     h.push(Harness::invite_direct("!group", ALICE, true, false), T + 1);
@@ -652,6 +657,7 @@ fn a_non_direct_pairing_room_pairs_without_becoming_the_control_room() {
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     h.transport.set_join_messages("!dm", vec![msg]);
     h.push(Harness::invite_direct("!dm", ALICE, true, true), T + 1);
@@ -681,6 +687,7 @@ fn pairing_requires_an_outstanding_code_and_binds_one_paired_control_room() {
         encrypted: true,
         body: format!("/pair {}", issued.code.to_ascii_lowercase()),
         sent_at: None,
+        reply_to: None,
     };
     h.transport.set_join_messages("!ctrl", vec![msg]);
     // a burst of invites beyond the per-sender cap: only the first joins
@@ -721,6 +728,7 @@ fn pairing_requires_an_outstanding_code_and_binds_one_paired_control_room() {
             encrypted: true,
             body: "/new".into(),
             sent_at: None,
+            reply_to: None,
         }),
         T + 4,
     );
@@ -747,6 +755,7 @@ fn wrong_code_leaves_the_room_and_the_allowlist_unchanged_and_throttles() {
         encrypted: true,
         body: format!("/pair {wrong}"),
         sent_at: None,
+        reply_to: None,
     };
     h.transport.set_join_messages("!ctrl", vec![msg]);
     h.push(Harness::invite("!ctrl", ALICE, true), T);
@@ -771,6 +780,7 @@ fn wrong_code_leaves_the_room_and_the_allowlist_unchanged_and_throttles() {
             encrypted: true,
             body: format!("/pair WRONG{i}02"),
             sent_at: None,
+            reply_to: None,
         })
         .collect();
     h.transport.set_join_messages("!burst", burst);
@@ -803,6 +813,7 @@ fn wrong_code_leaves_the_room_and_the_allowlist_unchanged_and_throttles() {
         encrypted: true,
         body: "/pair WRONG602".into(),
         sent_at: None,
+        reply_to: None,
     };
     h.transport.set_join_messages("!sixth", vec![msg6]);
     h.push(Harness::invite("!sixth", ALICE, true), T + 4);
@@ -833,6 +844,7 @@ fn a_wrong_then_valid_pair_batch_pairs_without_leaving_the_room() {
         encrypted: true,
         body,
         sent_at: None,
+        reply_to: None,
     };
     h.transport.set_join_messages(
         "!pair",
@@ -1113,6 +1125,7 @@ fn two_allowlisted_users_have_isolated_control_rooms() {
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     h.transport.set_join_messages("!alice", vec![msg]);
     h.push(Harness::invite("!alice", ALICE, true), T + 1);
@@ -1128,6 +1141,7 @@ fn two_allowlisted_users_have_isolated_control_rooms() {
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     h.transport.set_join_messages("!bob", vec![msg]);
     h.push(Harness::invite("!bob", BOB, true), T + 3);
@@ -1582,6 +1596,7 @@ fn messages_are_forwarded_queued_and_rate_limited_and_verification_required() {
             encrypted: true,
             body: "sneaky".into(),
             sent_at: None,
+            reply_to: None,
         }),
         T + 2,
     );
@@ -1599,6 +1614,7 @@ fn messages_are_forwarded_queued_and_rate_limited_and_verification_required() {
             encrypted: true,
             body: "hi".into(),
             sent_at: None,
+            reply_to: None,
         }),
         T + 3,
     );
@@ -1615,6 +1631,7 @@ fn messages_are_forwarded_queued_and_rate_limited_and_verification_required() {
             encrypted: false,
             body: "plain".into(),
             sent_at: None,
+            reply_to: None,
         }),
         T + 4,
     );
@@ -2920,6 +2937,7 @@ fn issuing_a_new_pairing_code_replaces_the_old_and_closes_its_live_room() {
             encrypted: true,
             body: format!("/pair {}", first.code),
             sent_at: None,
+            reply_to: None,
         }],
     );
     h.push(Harness::invite("!ctrl2", ALICE, true), T + 3);
@@ -3717,6 +3735,7 @@ fn the_first_message_after_the_initial_invite_is_answered() {
             encrypted: true,
             body: "/help".into(),
             sent_at: None,
+            reply_to: None,
         }],
     );
     h.push(Harness::invite("!dm", ALICE, true), T);
@@ -4422,6 +4441,7 @@ fn config_set_clears_a_settings_error_and_a_write_failure_records_it() {
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     transport.set_join_messages("!ctrl", vec![msg]);
     engine.handle_transport_event(Harness::invite("!ctrl", ALICE, true), T);
@@ -5272,6 +5292,7 @@ fn pair_message_from(room: &str, user: &str, code: &str) -> MessageEvent {
         encrypted: true,
         body: format!("/pair {code}"),
         sent_at: None,
+        reply_to: None,
     }
 }
 
@@ -5391,9 +5412,12 @@ fn an_attachment_gets_one_line_in_a_bound_room_and_silence_for_anyone_else() {
             unreachable!()
         };
         m.device_verified = verified;
-        TransportEvent::Attachment(m)
+        TransportEvent::Attachment {
+            message: m,
+            file: None,
+        }
     };
-    let line = "Only text messages work here.".to_string();
+    let line = "Only text, images and PDFs work here.".to_string();
     h.push(photo(&room, BOB, true), T + 1);
     h.push(photo(&room, ALICE, false), T + 2);
     h.push(photo("!unknown", ALICE, true), T + 3);
@@ -5715,8 +5739,8 @@ fn a_retried_part_keeps_its_place_and_its_transaction() {
     h.transport.lose_next_answers(1);
     h.engine.tick(T + 5 + super::engine::TURN_FLUSH_MS);
     let io = h.engine.io();
-    let first = h.engine.pop_action().unwrap();
-    let result = io.execute(&first);
+    let mut first = h.engine.pop_action().unwrap();
+    let result = io.execute(&mut first);
     h.engine.apply_action(first, result, T + 200);
     h.transport.fail_next_sends(5);
     let mut now = T + 200;
@@ -6128,12 +6152,12 @@ fn another_users_open_tells_the_first_room_before_it_is_left() {
         .handle_transport_event(Harness::bound_message("!bob", BOB, &open), T + 2);
     let mut told_before_leaving = false;
     let io = h.engine.io();
-    while let Some(action) = h.engine.pop_action() {
+    while let Some(mut action) = h.engine.pop_action() {
         if matches!(&action, super::engine::EngineAction::LeaveRoom { .. }) {
             told_before_leaving =
                 sent_in(&h, &room).contains(&"This chat moved to a new room.".to_string());
         }
-        let result = io.execute(&action);
+        let result = io.execute(&mut action);
         h.engine.apply_action(action, result, T + 2);
     }
     assert!(told_before_leaving);
@@ -6526,8 +6550,8 @@ fn angle_brackets_in_replies_stay_visible() {
 /// thread does while an action is under way.
 fn act_during(h: &mut Harness, now: u64, between: impl FnOnce(&mut Harness)) {
     let io = h.engine.io();
-    let action = h.engine.pop_action().expect("an action is queued");
-    let result = io.execute(&action);
+    let mut action = h.engine.pop_action().expect("an action is queued");
+    let result = io.execute(&mut action);
     between(h);
     h.engine.apply_action(action, result, now);
 }

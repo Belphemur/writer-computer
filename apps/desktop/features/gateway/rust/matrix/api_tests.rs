@@ -24,6 +24,10 @@ struct State {
     identities: HashMap<String, Value>,
     /// (event type, user, device) of every to-device message.
     to_device: Vec<(String, String, String)>,
+    /// Every to-device message for one device that nobody has synced yet: `(user, device, event)`.
+    to_device_events: Vec<(String, String, Value)>,
+    /// What was uploaded, or put there by [`TestApi::put_media`], by the id in its address.
+    media: HashMap<String, Media>,
     /// Sync answers waiting for the bot.
     syncs: VecDeque<Value>,
     /// `(event id, event type, content)` of every message sent to a room.
@@ -33,6 +37,16 @@ struct State {
     slow_syncs: std::time::Duration,
     /// `(part of the path, status, body)`: such a request is answered with it.
     failure: Option<(String, u16, String)>,
+}
+
+/// How a download is answered.
+#[derive(Clone)]
+pub enum Media {
+    Bytes(Vec<u8>),
+    /// The bytes, with no word of how many they are.
+    Unsized(Vec<u8>),
+    /// A first byte, and then nothing until the client goes.
+    Stalled,
 }
 
 pub struct TestApi {
@@ -153,6 +167,32 @@ impl TestApi {
         self.state.lock().slow_syncs = delay;
     }
 
+    pub fn put_media(&self, id: &str, media: Media) {
+        self.state.lock().media.insert(id.to_string(), media);
+    }
+
+    pub fn forget_media(&self, id: &str) {
+        self.state.lock().media.remove(id);
+    }
+
+    /// The ids of what was uploaded, in no order.
+    pub fn media_ids(&self) -> Vec<String> {
+        self.state.lock().media.keys().cloned().collect()
+    }
+
+    /// The to-device messages that wait for one device, for its next sync.
+    pub fn to_device_events(&self, user: &str, device: &str) -> Vec<Value> {
+        let mut events = Vec::new();
+        self.state.lock().to_device_events.retain(|(u, d, event)| {
+            let hit = u == user && d == device;
+            if hit {
+                events.push(event.clone());
+            }
+            !hit
+        });
+        events
+    }
+
     /// How many requests had `part` in their method and path.
     pub fn count(&self, part: &str) -> usize {
         let state = self.state.lock();
@@ -203,12 +243,21 @@ fn answer(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let raw = body;
+    let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let path = target.split('?').next().unwrap_or("");
     let path = path
         .trim_start_matches("/_matrix/client/")
         .replace("%21", "!")
         .replace("%3A", ":");
+    if path.contains("media/download/") {
+        return download(stream, &mut reader, state, &path);
+    }
+    if method == "POST" && path.ends_with("media/v3/upload") {
+        let mut s = state.lock();
+        let id = format!("up{}", s.requests.len());
+        s.media.insert(id, Media::Bytes(raw));
+    }
     let Some(reply) = reply(state, method, &path, &token, &body) else {
         return Ok(()); // the answer is lost
     };
@@ -228,6 +277,46 @@ fn answer(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
          Connection: close\r\n\r\n{text}",
         text.len()
     )
+}
+
+fn download(
+    mut stream: TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    state: &Mutex<State>,
+    path: &str,
+) -> std::io::Result<()> {
+    let media = {
+        let mut s = state.lock();
+        s.requests.push(format!("GET {path}"));
+        s.media.get(path.rsplit('/').next().unwrap_or("")).cloned()
+    };
+    let head = "HTTP/1.1 200 X\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n";
+    match media {
+        Some(Media::Bytes(bytes)) => {
+            write!(stream, "{head}Content-Length: {}\r\n\r\n", bytes.len())?;
+            stream.write_all(&bytes)
+        }
+        Some(Media::Unsized(bytes)) => {
+            write!(stream, "{head}\r\n")?;
+            stream.write_all(&bytes)
+        }
+        Some(Media::Stalled) => {
+            write!(stream, "{head}Content-Length: 1000\r\n\r\nx")?;
+            stream.flush()?;
+            // until the client hangs up
+            let _ = reader.read(&mut [0; 1]);
+            Ok(())
+        }
+        None => {
+            let text = r#"{"errcode":"M_NOT_FOUND","error":"no such file"}"#;
+            write!(
+                stream,
+                "HTTP/1.1 404 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+                 Connection: close\r\n\r\n{text}",
+                text.len()
+            )
+        }
+    }
 }
 
 fn reply(
@@ -296,9 +385,12 @@ fn reply(
     } else if has("sendToDevice") {
         let kind = parts[parts.len() - 2].to_string();
         for (who, devices) in body["messages"].as_object().into_iter().flatten() {
-            for (device, _) in devices.as_object().into_iter().flatten() {
+            for (device, content) in devices.as_object().into_iter().flatten() {
                 s.to_device
                     .push((kind.clone(), who.clone(), device.clone()));
+                let event = json!({"type": kind, "sender": user, "content": content});
+                s.to_device_events
+                    .push((who.clone(), device.clone(), event));
             }
         }
         json!({})
@@ -324,6 +416,11 @@ fn reply(
         let kind = parts[parts.len() - 2].to_string();
         s.sent.push((id.clone(), kind, body.clone()));
         json!({"event_id": id})
+    } else if has("upload") {
+        // stored just before, under the number of requests there were then
+        json!({"content_uri": format!("mxc://m.example/up{}", s.requests.len() - 1)})
+    } else if path.contains("media/") && has("config") {
+        json!({"m.upload.size": 50_000_000})
     } else if has("createRoom") {
         if s.lose_create {
             return None;

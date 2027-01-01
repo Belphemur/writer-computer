@@ -1,6 +1,6 @@
 # Gateway attachments: generated charts and drawings sent to the user
 
-**The user sending pictures and PDFs to the bot is phase 17** (2026-12-31, [ADR](../decisions/2026-12-31-take-images-in-a-servers-chats-from-the-matrix-room-and-from-the-desktop.md)). What follows is parked for the other direction only.
+**The user sending pictures and PDFs to the bot is built** (phase 17, 2026-12-31, spec §6.6, [ADR](../decisions/2026-12-31-take-images-in-a-servers-chats-from-the-matrix-room-and-from-the-desktop.md)). What follows is parked for the other direction only.
 
 Status: **parked future work** (2026-12-25). Not planned, no phase, no ADR. The gateway today sends
 text only; this idea covers the bot sending a **generated artifact** into the chat room — a chart as
@@ -29,8 +29,8 @@ call.
   path is ECharts with the SVG renderer (`echarts-lib.ts` `init(null, null, { renderer: "svg", ssr: true })`
   → `renderToSVGString()`), which is DOM-free in principle. The Excalidraw export is the browser
   webview's own export. A headless host has no window and no webview.
-- **Inbound files** (user → bot) are not implemented either: an `m.image`/`m.audio`/`m.file` event is
-  not downloaded through encrypted media into the vault's attachment store.
+- **Inbound files** (user → bot): images and PDFs are taken (phase 17); audio, video and other files are
+  not.
 - The vault has one attachment store with existing size/type rules (`apps/desktop/shared/attachments.json`,
   `src-tauri/src/attachments.rs`, `agent/files.rs`).
 
@@ -51,9 +51,7 @@ call.
 3. **Matrix upload.** `matrix-sdk`'s encrypted media path (`m.image`/`m.file` with an encrypted
    attachment, the file in the SDK's media cache or `mxc://`), thumbnail for images; the adapter gets
    a real `send_media` beside `send_message`, the fake transport a test-only capture.
-4. **Inbound attachments.** Download an encrypted `m.image`/`m.file` through media into the chat's
-   attachment folder with the §`attachments.json` size rules, and append it to the user message like
-   the desktop composer does (spec §6.6's "attachments are a later phase").
+4. **Inbound attachments.** Done for images and PDFs (phase 17, spec §6.6).
 5. **Voice notes** stay out of scope (spec §1.1: Matrix E2EE voice transcription).
 
 ## What must be answered before this becomes a spec
@@ -67,8 +65,7 @@ call.
    image per turn or per file, what the user sees when render or upload fails.
 4. **Fidelity and secrets.** A chart can plot vault data: the image is as sensitive as the chat, sent
    only into the same encrypted room; font/theme come from the host settings (`readChartTheme`).
-5. **Inbound files.** Type allowlist, size, where they land in the vault, and how the agent is told
-   about them (the desktop's `agent/files.rs` path is the model).
+5. **Inbound files.** Answered by phase 17.
 6. **Phase placement.** If accepted, it appends a **new** phase after phase 8 (no renumbering: the
    spec's phase list is append-only) — tagged future work in `SPECs/server-mode-spec.md` §9.2 and
    the campaign board.
