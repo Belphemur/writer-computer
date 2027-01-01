@@ -1296,8 +1296,16 @@ RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends openssh
  && mv /usr/bin/ssh-keygen /usr/bin/ssh-keygen.real
 COPY --chmod=0755 hold /usr/local/bin/hold
 COPY --chmod=0755 ssh-keygen /usr/bin/ssh-keygen
+COPY --chmod=0755 sshd /etc/s6-overlay/s6-rc.d/git-host/run
 COPY sshd_config /etc/ssh/git-host
+RUN echo longrun > /etc/s6-overlay/s6-rc.d/git-host/type && touch /etc/s6-overlay/user-bundles.d/user/contents.d/git-host
 DOCKERFILE
+# A service of the init, which is root's: sshd logs another user in, and no docker exec here is root.
+cat > "$tmp/git-host/sshd" <<'SERVICE'
+#!/bin/sh
+mkdir -p -m 0755 /run/sshd
+exec /usr/sbin/sshd -D -f /etc/ssh/git-host
+SERVICE
 cat > "$tmp/git-host/hold" <<'HOLD'
 #!/bin/sh
 : > /srv/hold/in-call
@@ -1430,12 +1438,11 @@ docker volume rm -f "$data" >/dev/null
 in_volumes 'rm -rf /data/vault/.git'
 start_container deploy-key "$broken"
 wait_healthy
-docker exec -d "$container" sh -c 'mkdir -p -m 0755 /run/sshd && exec /usr/sbin/sshd -D -f /etc/ssh/git-host'
 set_up_server
 confinement=$(sed -n 's/^CONFINEMENT=//p' "$tmp/control.out")
 reach=$(reach_of "$confinement")
 deploy prepare
-sed -n 's/^PUBLIC=//p' "$tmp/deploy.out" | docker exec -i "$container" sh -c 'cat > /srv/hold/authorized_keys'
+sed -n 's/^PUBLIC=//p' "$tmp/deploy.out" | docker exec -i --user writer-host:writer-agent "$container" sh -c 'cat > /srv/hold/authorized_keys'
 deploy setup
 tries=0
 until host_exec test -e /srv/hold/in-call; do
