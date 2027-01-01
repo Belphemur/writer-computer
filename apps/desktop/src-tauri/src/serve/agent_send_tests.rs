@@ -724,9 +724,12 @@ fn a_message_the_note_has_unsent_is_sent_in_its_place() {
         Arc::clone(h.chats().sessions()),
         crate::features::scope::Spawner::detached(),
     );
-    again
-        .send(&chat, SessionOrigin::HostControl, None, look.clone())
-        .unwrap();
+    // where its file is, is said of the copy that was there too
+    let door = SessionOrigin::HostControl;
+    let files = again.send_saving(&chat, door, None, look.clone());
+    let path = format!("{ASSETS}/a.png");
+    let at = crate::agent::events::ContextRef::Image { path };
+    assert_eq!(files, Ok(vec![at]));
     let note = h.written(&chat, "FAKE-CLAUDE-REPLY: look");
     let turns = note.matches(&format!("\"id\":\"{}\"", look.id)).count();
     assert_eq!(turns, 1, "{note}");
@@ -807,9 +810,13 @@ fn a_look_that_finds_nothing_leaves_the_message_to_the_next_one() {
         assert_eq!(looked.load(std::sync::atomic::Ordering::SeqCst), 0);
         go.send(()).unwrap();
         assert_eq!(first.join().unwrap(), Err("no files"));
-        assert_eq!(second.join().unwrap(), Ok(Ok(())));
+        assert_eq!(second.join().unwrap(), Ok(Ok(Vec::new())));
     });
-    assert_eq!(once(&|| Err("not asked")), Ok(Ok(())), "it is remembered");
+    assert_eq!(
+        once(&|| Err("not asked")),
+        Ok(Ok(Vec::new())),
+        "it is remembered"
+    );
 }
 
 /// A chat that is handed over while a message for it is on its way gets no session here, by whatever

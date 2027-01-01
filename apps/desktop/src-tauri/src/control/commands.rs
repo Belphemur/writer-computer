@@ -2443,7 +2443,7 @@ impl Rpc for ChatSendCmd {
                     look,
                 )?;
                 Ok(match sent {
-                    Ok(()) => ChatSendReply::Taken,
+                    Ok(_) => ChatSendReply::Taken,
                     Err(why) => ChatSendReply::Refused {
                         message: why.to_string(),
                     },

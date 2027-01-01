@@ -112,6 +112,14 @@ struct Ready {
     repeats: bool,
 }
 
+impl Ready {
+    /// The files that came with it, where they are now.
+    fn new_files(&self) -> Vec<ContextRef> {
+        let new = self.saved.paths.len() + self.saved.earlier.len();
+        self.context[self.context.len() - new..].to_vec()
+    }
+}
+
 /// The files a send saved: taken away again when it ends before the message has a place (the note, or
 /// the agent's queue).
 #[derive(Default)]
@@ -285,6 +293,9 @@ struct Sending {
 /// How many sends are remembered, those that are not over yet aside.
 const REMEMBERED_SENDS: usize = 256;
 
+/// What a send came to: where the files that came with it are in the vault, in order.
+pub type Sent = Result<Vec<ContextRef>, SendRefused>;
+
 /// What a send came to, once it is over; who repeats it meanwhile waits.
 #[derive(Default)]
 struct Answer {
@@ -293,7 +304,7 @@ struct Answer {
 }
 
 /// `None`: there was nothing to send after all, and who waited looks itself.
-type Said = Option<Result<(), SendRefused>>;
+type Said = Option<Sent>;
 
 impl Answer {
     fn wait(&self) -> Said {
@@ -336,8 +347,8 @@ impl Sends {
         &self,
         chat_id: &str,
         message_id: Uuid,
-        send: impl FnOnce() -> Result<Result<(), SendRefused>, E>,
-    ) -> Result<Result<(), SendRefused>, E> {
+        send: impl FnOnce() -> Result<Sent, E>,
+    ) -> Result<Sent, E> {
         /// A send that panics is over too.
         struct Over(Arc<Answer>);
         impl Drop for Over {
@@ -781,6 +792,18 @@ impl HostChats {
         sink: Option<ChatSink>,
         message: HostMessage,
     ) -> Result<(), SendRefused> {
+        self.send_saving(chat, origin, sink, message).map(drop)
+    }
+
+    /// [`Self::send`], for a caller that names the files again later ([`HostMessage::context`]): where
+    /// each of [`HostMessage::files`] was saved, in their order.
+    pub fn send_saving(
+        &self,
+        chat: &HostChat,
+        origin: SessionOrigin,
+        sink: Option<ChatSink>,
+        message: HostMessage,
+    ) -> Sent {
         let (chat_id, id) = (chat.chat_id.clone(), message.id.clone());
         let look = || Ok(Look::Send(Box::new((chat.clone(), message))));
         let sent = self.send_once::<std::convert::Infallible>(&chat_id, &id, origin, sink, look);
@@ -789,7 +812,8 @@ impl HostChats {
 
     /// [`Self::send`] for a caller that has to look first whether and what to send: `look` runs only for
     /// the first send of this id, once that one is registered. A repeat meanwhile waits for its answer,
-    /// and when `look` fails (nothing was sent, nothing is remembered) it looks itself.
+    /// and when `look` fails (nothing was sent, nothing is remembered) it looks itself. The answer is
+    /// [`Self::send_saving`]'s; of a message [`Look::Delivered`] before it names no file.
     pub fn send_once<E>(
         &self,
         chat_id: &str,
@@ -797,14 +821,14 @@ impl HostChats {
         origin: SessionOrigin,
         sink: Option<ChatSink>,
         look: impl FnOnce() -> Result<Look, E>,
-    ) -> Result<Result<(), SendRefused>, E> {
+    ) -> Result<Sent, E> {
         let Ok(id) = Uuid::try_parse(message_id) else {
             let why = "a message id must be a UUID".into();
             return Ok(Err(SendRefused::Invalid(why)));
         };
         self.sends.once(chat_id, id, || {
             Ok(match look()? {
-                Look::Delivered => Ok(()),
+                Look::Delivered => Ok(Vec::new()),
                 Look::Send(found) => self.send_first(&found.0, origin, sink, found.1),
             })
         })
@@ -816,7 +840,7 @@ impl HostChats {
         origin: SessionOrigin,
         sink: Option<ChatSink>,
         message: HostMessage,
-    ) -> Result<(), SendRefused> {
+    ) -> Sent {
         let sending = Arc::new(Sending {
             chat_id: chat.chat_id.clone(),
             ended: AtomicBool::new(false),
@@ -830,7 +854,9 @@ impl HostChats {
         let sent = ready.and_then(|message| {
             #[cfg(test)]
             run(&self.ready_hook);
+            let saved = message.new_files();
             self.send_unless_ended(chat, origin, sink, message, &sending)
+                .map(|()| saved)
         });
         if sent.is_ok() {
             let news = ChatNews::Sent {
