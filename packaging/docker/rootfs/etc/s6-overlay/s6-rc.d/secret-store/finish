@@ -1,2 +1,2 @@
 #!/bin/sh
-exec /usr/local/lib/writer-server/finish
+exec /usr/local/lib/writer-server/finish "the secret store ended while the server ran"

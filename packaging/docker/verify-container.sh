@@ -84,11 +84,15 @@ agent_field() {
   }'
 }
 
+# host.info's words for Landlock on a kernel that closes the secret store's bus. The store's gpg-agent
+# listens on a socket file, which Landlock has no say over: accepted, and said.
+LANDLOCK="confined (Landlock, the secret store's key agent is reachable)"
+
 # What an agent may reach on a server whose agents are `$1` (host.info's words). `closed` is what
 # holds everywhere but there: without a confinement the shell gate and the file rules are all there is.
 reach_of() {
   case "$1" in
-    "confined (bubblewrap)" | "confined (Landlock)") echo "closed closed" ;;
+    "confined (bubblewrap)" | "$LANDLOCK") echo "closed closed" ;;
     "confined ("*", secret store reachable"*) echo "closed open" ;;
     "not confined") echo "open open" ;;
     *) fail "unknown confinement '$1'" ;;
@@ -556,7 +560,7 @@ $extra") 2>/dev/null; then
   good_opencode="${good_opencode%present}absent"
   good_log="$good_claude
 $good_opencode"
-  for how in "confined (bubblewrap)" "confined (Landlock)"; do
+  for how in "confined (bubblewrap)" "$LANDLOCK"; do
     assert_agent_reports 1500:1600 "$how" "$good_log" >/dev/null
   done
   broken_agent() {
@@ -566,7 +570,7 @@ $good_opencode"
     's/amb=0000000000000000/amb=00000000000000c0/' 's/nnp=1/nnp=0/' 's/folders=closed/folders=open/' \
     's/bus=closed/bus=open/' 's/memory=closed/memory=open/' 's/memory=closed/memory=/' \
     's/launcher=ok/launcher=FAIL/' 's/tools=ok/tools=FAIL/' 's/skills=ok/skills=FAIL/' 's/git=ok/git=FAIL/'; do
-    if (assert_agent_reports 1500:1600 "confined (Landlock)" "$(broken_agent "$edit")") >/dev/null 2>&1; then
+    if (assert_agent_reports 1500:1600 "$LANDLOCK" "$(broken_agent "$edit")") >/dev/null 2>&1; then
       fail "self-check: broken agent fixture '$edit' passed"
     fi
   done
@@ -579,21 +583,21 @@ $good_opencode"
       fail "self-check: a server that says '$how' of confined agents passed"
     fi
   done
-  if (assert_agent_reports 1500:1600 "confined (Landlock)" "$(printf '%s\n' "$good_log" | sed 's/token=absent/token=present/')") >/dev/null 2>&1; then
+  if (assert_agent_reports 1500:1600 "$LANDLOCK" "$(printf '%s\n' "$good_log" | sed 's/token=absent/token=present/')") >/dev/null 2>&1; then
     fail "self-check: OpenCode receiving the Claude token passed"
   fi
   for only in "$good_opencode" "$good_claude"; do
-    if (assert_agent_reports 1500:1600 "confined (Landlock)" "$only") >/dev/null 2>&1; then
+    if (assert_agent_reports 1500:1600 "$LANDLOCK" "$only") >/dev/null 2>&1; then
       fail "self-check: a log of one agent only passed"
     fi
   done
   assert_python "confined (bubblewrap)" "online and offline" on
   assert_python "confined (bubblewrap)" "offline only: the network is off for Python; x" off
   for network in on off; do
-    assert_python "confined (Landlock)" "offline only: bubblewrap is not installed" $network
+    assert_python "$LANDLOCK" "offline only: bubblewrap is not installed" $network
     assert_python "not confined" "not available: no sandbox" $network
-    for pair in "confined (Landlock)|online and offline" "confined (bubblewrap)|offline only: x" \
-      "confined (Landlock)|offline only: " "not confined|offline only: x" "confined (bubblewrap)|None"; do
+    for pair in "$LANDLOCK|online and offline" "confined (bubblewrap)|offline only: x" \
+      "$LANDLOCK|offline only: " "not confined|offline only: x" "confined (bubblewrap)|None"; do
       if (assert_python "${pair%%|*}" "${pair#*|}" $network) 2>/dev/null; then fail "self-check: '$pair' passed"; fi
     done
   done
@@ -605,7 +609,7 @@ $good_opencode"
   [ "$(printf '%s\n' "$options" | grep -c '^--security-opt [a-z]*=')" = 3 ] || fail "self-check: the Compose file gives the options '$options'"
   case "$options" in *"seccomp=$here/seccomp.json"*) ;; *) fail "self-check: no seccomp profile in '$options'" ;; esac
   assert_reach "confined (bubblewrap)" "sum 42 False False False"
-  assert_reach "confined (Landlock)" "sum 42 False False False"
+  assert_reach "$LANDLOCK" "sum 42 False False False"
   assert_reach "confined (Landlock, secret store reachable: kernel older than 6.12)" "sum 42 False False True"
   for said in "sum 42 True False False" "sum 42 False True False" "sum 42 False False True" ""; do
     if (assert_reach "confined (bubblewrap)" "$said") 2>/dev/null; then fail "self-check: a script that says '$said' passed"; fi
@@ -1468,8 +1472,23 @@ wait_healthy
 [ "$(host_exec cat /data/writer/device-id | first_line)" = "$device_id" ] || fail "device-id changed in a new container"
 control "$pin" login "$token" "$host_id" "$device_id"
 host_exec /data/agents/bin/writer --version >/dev/null || fail "the agents' own writer link was not restored"
-stop_container
 ok "a new container on the same data has the login, the pairing and the identity; no plain file has the login"
+
+# The server has one connection to its secrets: when what is behind it ends, it starts again with them.
+for program in dbus-daemon pass-secret-service; do
+  host_exec sh -c 'for p in /proc/[0-9]*; do
+    case "$(tr "\0" " " 2>/dev/null < "$p/cmdline")" in "$1 "*) kill "${p#/proc/}" ;; esac
+  done' sh "$program"
+  code=$(timeout 90 docker wait "$container") || fail "$program ended, and the container did not stop"
+  [ "$code" = 1 ] || fail "$program ended, and the container stopped with $code"
+  docker logs "$container" 2>&1 | grep -q '^writer-server: .* ended while the server ran$' ||
+    fail "$program ended, and nothing says why the container stopped"
+  docker start "$container" >/dev/null
+  wait_healthy
+  control "$pin" login "$token" "$host_id" "$device_id"
+done
+stop_container
+ok "a bus or a secret store that ends stops the container with a reason, and the next start has the login"
 
 # ----- a start that fails stops the container and says why -----
 # random_seed is GnuPG's own randomness, which every start of it stirs.
@@ -1497,6 +1516,7 @@ assert_refused "a key without its store" "a key (gnupg) and no store" 'mv /data/
 assert_refused "no passphrase" "the passphrase of the secrets is missing" 'mv /data/store.away /data/pass/store; mv /data/pass/passphrase /data/passphrase.away'
 assert_refused "a bad PUID" "PUID must be the number" 'mv /data/passphrase.away /data/pass/passphrase' -e PUID=0
 assert_refused "secrets in the data volume" "also in the vault or the data folder" true -v "$data:/data/pass"
+assert_refused "the data volume inside the vault" "also in the vault or the data folder" true -v "$data:/data/vault/all"
 
 # A program of the image that does something else: an image of one more layer, gone after the check.
 # Usage: assert_broken <what> <program> <what it does> <text of the reason>

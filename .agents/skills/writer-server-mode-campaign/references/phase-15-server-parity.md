@@ -92,21 +92,24 @@ path rule for file tools; the move from today's image; the claims corrected (lis
 write, the read back and the removal), the tool table against the path rule, gate vectors. No test
 opens a real bus or keychain. Shell: `verify-container.sh` rewritten.
 
-**Proven in a real container.** One uid for everything; the secret of a paired desktop is there after a
+**To prove in a real container.** One uid for everything; the secret of a paired desktop is there after a
 restart and in no plain file; **a volume made by the last released image is updated, and the old image
 runs on it again when the update fails**; a failing start stops the container with its reason.
 
 **As built (2026-12-31).** The agents are confined, bubblewrap else Landlock
 ([decision](../../../../docs/decisions/2026-12-31-confine-a-servers-agents-so-they-cannot-reach-the-secret-store-or-the-protected-folders.md)),
-which answers the maintainer's question below on every kernel from 6.12. `/data/agents/shared`,
+which answers the maintainer's question below on every supported kernel (6.18 and newer). `/data/agents/shared`,
 `child_readable_dir` and the settings copy stay: a confined agent cannot read the data folder, so lane 2
-keeps the copy too. The container proof has not been run: only the services with a stand-in for `writer`.
+keeps the copy too. `verify-container.sh` passed on the arm64 image of `de3a2ce2` on
+2027-01-01, and the real agents used it with a scripted model. What that did not show is in `TODOS.md`:
+"Before a release with phase 15" and the "Needs you, not proven anywhere" lines.
 
-**Open.** Which of the six capabilities s6 can do without; whether `keyring` finds a restarted bridge in
-the same process; the `finish` script that stops the container; whether the Matrix store's passphrase
-can be changed; NFS and SMB vaults. For the maintainer: the vault owner as the default user. **To answer
-before the release**: the agent can write its own approvals into the store (ADR (b), section 5: the sealed
-document would close it), and reach the Git history, settings and paired devices (ADR (a), section 5).
+**Settled 2027-01-01.** `keyring` does not find a restarted bus or bridge in the same process, so the
+container stops when one ends under a running server (`writer-server/finish`).
+
+**Open.** Which of the six capabilities s6 can do without; whether the Matrix store's passphrase
+can be changed; NFS and SMB vaults. For the maintainer: the vault owner as the default user. What an
+agent can reach was answered by its confinement and the rulings of 2027-01-01 (`closed-phases.md`).
 
 ## Lane 2: every tool for every agent, Python on the image
 
@@ -119,7 +122,7 @@ sandbox is in force; shell commands in auto mode follow the gate alone.
 **Tests.** Tool lists of the desktop and the host compared as sets, for both backends; the plugin's shell
 hook in auto mode against a host; the desktop's arguments; the refusals of a caller outside the chat.
 
-**Proven in a real container.** `run_python` offline, online, with a secret and with a dependency;
+**To prove in a real container.** `run_python` offline, online, with a secret and with a dependency;
 `skill_run`; **OpenCode calls every Writer tool once**; the same image with a plain `docker run` runs
 Python offline and says why not online.
 
@@ -137,7 +140,7 @@ room's line; lasting approvals from both; skills created in `suggest` mode.
 **Tests.** Table-driven over `CARD_KINDS` × origin × place; the race of two answers; a fake clock past
 every old limit; Stop; a lost connection.
 
-**Proven in a real container.** A chat with a room: **its card is answered in the room, and another one of
+**To prove in a real container.** A chat with a room: **its card is answered in the room, and another one of
 it in a desktop that follows it**; a chat a desktop started: in the desktop. A real phone and a real
 window are the maintainer's.
 
@@ -155,7 +158,7 @@ descriptor.
 
 **Tests.** Those of the decision; `ssh-agent` gone after each call, a failed and a cut one included.
 
-**Proven in a real container.** **A server set up from the desktop syncs over SSH with a deploy key** (a
+**To prove in a real container.** **A server set up from the desktop syncs over SSH with a deploy key** (a
 local forge in a second container), and neither `/data` nor `/run` holds the private key in plain.
 
 **Open.** The forge items of the decision's own list. For the maintainer: a deploy key test on a real GitHub repository.

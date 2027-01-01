@@ -9,7 +9,7 @@ use crate::ipc::host::BoxFuture;
 use crate::ipc::protocol::{ErrorCode, IpcError};
 use crate::plugin_secrets::{Flaky, Import, ImportPlan, PluginSecrets};
 use crate::secret_entry::{Ctx, Entries, FileDialogs, Purpose, Request};
-use crate::secret_export::{seal_cheaply, Password};
+use crate::secret_export::{seal_cheaply, Password, TEST_PASSWORD as PASSWORD, WRONG_PASSWORD};
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,7 +17,6 @@ use std::time::Duration;
 use tauri::test::MockRuntime;
 
 const SENTINEL: &str = "sentinel-Zq93-VALUE";
-const PASSWORD: &str = "correct horse battery";
 const W: &str = "secret-entry-w";
 
 struct StoreHost(PluginSecrets);
@@ -457,7 +456,7 @@ fn a_file_is_imported_on_the_paired_server() {
     p.entries.choose_file(W, &p).unwrap();
     let preview = |password: &str| p.with(|ctx| p.entries.preview(W, password, ctx));
     assert_eq!(
-        preview("another password").unwrap_err(),
+        preview(WRONG_PASSWORD).unwrap_err(),
         "Wrong password or damaged file"
     );
     let plan = preview(PASSWORD).unwrap();

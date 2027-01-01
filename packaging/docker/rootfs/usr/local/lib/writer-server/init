@@ -60,22 +60,33 @@ cat "$STATE/group" > /etc/group
 
 # ----- the folders -----
 # Secrets that are also somewhere in the vault or the data folder are open to the agents there, under
-# another name than the one that is kept from them. What each mount shows is compared, so a link or
-# another spelling hides nothing. (`/data/pass` itself, mounted from the data folder, is what it is
-# without a mount.)
+# another name than the one that is kept from them. What every mount at or below /data shows is compared
+# with what the secrets folder and each mount below it is, so a link or another spelling hides nothing.
+# (A mount that has that folder at the very path of the secrets shows it nowhere else by that.)
 step="what is mounted on the secrets folder could not be read"
 double=$(awk '
-  function holds(outer, inner) { return outer == "/" || index(inner "/", outer "/") == 1 }
+  function under(path, top) { return top == "/" || index(path "/", top "/") == 1 }
+  # the folder that the mount at `mount` has at `path`
+  function shown(mount, path) {
+    path = mount == "/" ? path : substr(path, length(mount) + 1)
+    return from[mount] == "/" && path != "" ? path : from[mount] path
+  }
   { device[$5] = $3; from[$5] = $4 }
   END {
-    if (!("/data/pass" in from)) exit
-    secrets = from["/data/pass"]
-    split("/data /data/vault", others, " ")
-    for (n in others) {
-      other = others[n]
-      if (!(other in from) || device[other] != device["/data/pass"]) continue
-      if (other == "/data" && secrets == (from[other] == "/" ? "" : from[other]) "/pass") continue
-      if (holds(secrets, from[other]) || holds(from[other], secrets)) { print "yes"; exit }
+    secrets = "/data/pass"
+    for (at in from) {
+      if (under(secrets, at) && length(at) > length(whole)) whole = at
+      if (at != secrets && under(at, secrets)) by[at] = at
+    }
+    if (whole != "") by[secrets] = whole
+    for (at in from) {
+      if (!under(at, "/data") || under(at, secrets)) continue
+      for (path in by) {
+        folder = shown(by[path], path)
+        if (device[at] != device[by[path]]) continue
+        if (under(path, at) && shown(at, path) == folder) continue
+        if (under(folder, from[at]) || under(from[at], folder)) { print "yes"; exit }
+      }
     }
   }' /proc/self/mountinfo)
 [ -z "$double" ] || refuse "the secrets folder is also in the vault or the data folder. Give the secrets a folder or a volume of their own"

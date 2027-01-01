@@ -1537,9 +1537,9 @@ export type SecretOutcome =
 "denied";
 
 /**
- *  The name of one value of a server that can be a secret: `header.<name>`, `env.<name>`, `args`,
- *  `path`, `client-secret` or `client-id` (only where the program does not say it). The same text on the wire, in the list and at the end of the name it is
- *  stored under. `args` is the JSON array of the arguments.
+ *  The name of one value of a server that can be a secret: `header.<name>`, `env.<name>`, `args` (the
+ *  JSON array of the arguments), `path`, `client-secret`, or `client-id` where the agent's program does
+ *  not say it itself. It is the same text on the wire, in the list and at the end of [`store_key`].
  */
 export type SecretRef = string;
 

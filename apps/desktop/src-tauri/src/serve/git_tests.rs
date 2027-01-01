@@ -1629,16 +1629,32 @@ fn a_new_token_takes_over_only_once_it_works() {
     assert_eq!(s["remote"], "forge.test/ada/vault");
     let got = r.answer();
     assert!(got.contains(NEW) && !got.contains(TOKEN), "{got}");
-    assert_eq!(kept(), (old.clone(), new.clone()), "and can be tried again");
+    assert_eq!(kept(), (old.clone(), None), "a refused login is not kept");
     // the one there is works as before, with its own
     r.play(&r.asks("forge.test", "return 0"));
     assert_eq!(r.sync()["error"], Value::Null);
     let got = r.answer();
     assert!(got.contains(TOKEN) && !got.contains(NEW), "{got}");
+    // the button again, with nothing entered: the token in use is not for that host
+    let line = r.try_setup(other.clone()).unwrap_err();
+    assert_eq!(line, "Enter a token for other.test");
+    assert_eq!(r.status()["remote"], "forge.test/ada/vault");
+    // another repository of its own host is asked with it, and never with the refused one
+    r.play(&r.asks("forge.test", REFUSED));
+    r.setup(json!({"url":"https://forge.test/ada/diary.git","tokenForUrl":true}));
+    let got = r.answer();
+    assert!(got.contains(TOKEN) && !got.contains(NEW), "{got}");
+    assert_eq!(r.status()["remote"], "forge.test/ada/vault");
     // the same when it is the same repository that refuses it
+    r.put("token-next", NEW);
     r.play(REFUSED);
     let s = r.setup(json!({"url":URL,"tokenForUrl":true}));
     assert_eq!(s["error"], "Authentication failed");
+    assert_eq!(kept(), (old.clone(), None));
+    // what is no refusal says nothing of it: it waits for another try
+    r.put("token-next", NEW);
+    r.play(AWAY);
+    r.setup(other.clone());
     assert_eq!(kept(), (old, new.clone()));
 
     r.play(&r.asks("other.test", "return 0"));

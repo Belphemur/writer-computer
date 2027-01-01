@@ -97,6 +97,9 @@ fn setup(host: &dyn Host, args: &GitSetupArgs) -> Result<(), IpcError> {
             let before = Before::of(&root, way.as_ref());
             // the token there is is for its own host until the new one takes over
             let new = way.as_ref().is_some_and(Way::has_new_token);
+            if let (true, Some(way)) = (args.token_for_url, &way) {
+                way.asks_token(&root)?;
+            }
             let next = engine::setup(&root, &want(args.token_for_url && !new))
                 .map_err(|e| refused(e.line))?;
             way.as_ref().map_or(Ok(()), |w| w.begin(host, &root))?;

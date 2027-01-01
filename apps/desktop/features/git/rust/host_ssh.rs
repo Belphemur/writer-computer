@@ -172,6 +172,17 @@ impl Way {
         self.new_token != NewToken::None
     }
 
+    /// The token in use is for the host it was given for: a setup for another one brings its own.
+    pub(super) fn asks_token(&self, root: &Path) -> Result<(), IpcError> {
+        let (had, wants) = (state::token_host(root), self.url.https_host());
+        match (had, wants) {
+            (Some(had), Some(wants)) if !self.has_new_token() && had != wants => {
+                Err(refused(format!("Enter a token for {wants}")))
+            }
+            _ => Ok(()),
+        }
+    }
+
     /// The new token is the one in use, for the host of this way. The token goes first: the one before
     /// is never for the new host.
     fn take_token(&self, host: &dyn Host, root: &Path) -> Result<(), TransportError> {
@@ -282,7 +293,14 @@ impl Way {
             secrets: Vec::new(),
         }
         .check_access(&step)
-        .map_err(|e| sync::said(e, root, helper.as_ref()))?;
+        .map_err(|e| {
+            // no other setup is to be tried with a login that was refused; any other failure says
+            // nothing of it, and it is there for another try
+            if self.new_token == NewToken::Checked && e.kind == transport::Kind::Auth {
+                forget_new_token(host);
+            }
+            sync::said(e, root, helper.as_ref())
+        })?;
         match self.slot {
             None => {
                 if self.new_token == NewToken::Checked {

@@ -4,11 +4,12 @@
 use super::*;
 use crate::control::secrets_import::{self, SecretsImportArgs, SecretsImportReply, TIMEOUT};
 use crate::plugin_secrets::SecretValues;
-use crate::secret_export::{seal_cheaply, sealed_by_hand, Password};
+use crate::secret_export::{
+    seal_cheaply, sealed_by_hand, Password, TEST_PASSWORD as PASSWORD, WRONG_PASSWORD,
+};
 use std::collections::BTreeMap;
 
 const SENTINEL: &str = "sentinel-Kx71-import-value";
-const PASSWORD: &str = "password-Kx71 of an import";
 const CMD: &str = "secrets.import";
 
 fn file_of(pairs: &[(&str, &str)]) -> String {
@@ -234,7 +235,7 @@ fn a_file_that_does_not_open_says_one_thing_and_nothing_leaks() {
         };
         damaged.replace_range(last..=last, other);
         let cases = [
-            (good.clone(), "another password"),
+            (good.clone(), WRONG_PASSWORD),
             (damaged, PASSWORD),
             (own("features.server.host-tokens"), PASSWORD),
             (own("features.git.token"), PASSWORD),
@@ -257,7 +258,7 @@ fn a_file_that_does_not_open_says_one_thing_and_nothing_leaks() {
         said.push(format!("{read:?}"));
         said.extend(crate::logging::test_records());
         let body = good.lines().nth(1).unwrap();
-        for (nth, never) in [SENTINEL, PASSWORD, "another password", body]
+        for (nth, never) in [SENTINEL, PASSWORD, WRONG_PASSWORD, body]
             .iter()
             .enumerate()
         {

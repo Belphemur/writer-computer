@@ -100,7 +100,7 @@ Chosen option: 1. It is the only one that both confinements close, and it needs 
 - [x] A mounted key is refused without a confinement, also by a server that was started again, and a made one works there: `serve::git_tests::a_mounted_key_is_refused_where_nothing_confines_the_agents`.
 - [x] Another key file than the checked one is not used: `a_mounted_key_is_used_only_as_it_was_checked_and_beside_confined_agents`.
 - [x] What a killed server on a Mac left is removed: `a_key_that_was_left_is_removed_once_no_call_can_have_it`.
-- [x] `verify-container.sh` passes on the image of this change. Its block "Git over SSH" runs twice: with the options of `compose.yaml` (bubblewrap) and with Docker's defaults (Landlock).
+- [x] `verify-container.sh` passes on the image of this change. Its block "Git over SSH" runs twice: with the options of `compose.yaml` (bubblewrap) and with Docker's defaults (Landlock). It passed again on the image of `de3a2ce2` on 2027-01-01 (arm64, dev profile): set up with `git.setup` over the control channel, with a made key, against an `sshd` in the container. Not shown by it: a real forge, and the desktop's window.
 - [x] The same with a mounted key, under both: tried by hand with the same probe on 2027-01-01, not part of the script.
 
 ## Pros and Cons of the Options

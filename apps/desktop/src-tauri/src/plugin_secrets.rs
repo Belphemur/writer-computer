@@ -1902,9 +1902,9 @@ mod tests {
         )
         .unwrap();
         let e = s2.load_granted("plugins").unwrap_err();
-        assert!(!e.contains(secret), "{e}");
+        assert!(!e.contains(secret));
         let e = s2.set("c", "v").unwrap_err();
-        assert!(!e.contains(secret), "{e}");
+        assert!(!e.contains(secret));
     }
 
     #[test]

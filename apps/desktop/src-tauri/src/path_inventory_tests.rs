@@ -119,6 +119,8 @@ const CONTENT: Table = &[
         &[
             ("ipc/peer.rs", 2),
             ("local_time.rs", 1),
+            // the version of the kernel
+            ("platform.rs", 1),
             ("pysandbox/boot.rs", 1),
             ("pysandbox/mode.rs", 1),
         ],
