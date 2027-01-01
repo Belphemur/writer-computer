@@ -1184,6 +1184,15 @@ pub fn unrecord_send(mut note: NoteState, message_id: &str) -> NoteState {
     note
 }
 
+/// [`unrecord_send`] for a turn that is marked unsent only. A host's own: the pane keeps no message id
+/// across its runs.
+pub fn forget_unsent(mut note: NoteState, message_id: &str) -> NoteState {
+    let stays = |m: &ChatNoteMessage| m.id != message_id || !m.unsent;
+    note.messages.retain(stays);
+    note.steers.retain(stays);
+    note
+}
+
 pub fn record_steer(mut note: NoteState, msg: &SentMessage) -> NoteState {
     let mut m = user_note_message(msg);
     m.steer = true;

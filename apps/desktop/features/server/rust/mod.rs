@@ -11,8 +11,10 @@ pub(crate) mod connection;
 pub(crate) mod connections;
 pub(crate) mod control;
 mod followed_cards;
+mod followed_send;
 mod git_setup;
 mod login;
+mod mcp_setup;
 mod questions;
 mod remote_setup;
 mod secret_send;
@@ -33,6 +35,16 @@ impl Feature for Server {
 
     fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
         crate::features::with_tauri_app!(start, host, "server", app => start_in(app, scope))
+    }
+
+    /// A window that closes without its page saying so (a reload of it opens the step again).
+    fn on_workspace_close(&self, host: &dyn Host, label: &str) {
+        let drafts = host
+            .features()
+            .and_then(|f| crate::features::lifecycle::state_of::<mcp_setup::Drafts>(&f, "server"));
+        if let Some(drafts) = drafts {
+            drafts.close(label, None);
+        }
     }
 }
 
@@ -56,6 +68,14 @@ fn start_in<R: Runtime>(app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), 
         }
     });
     scope.manage(remote_setup::RemoteChecks::new(scope.spawner()));
+    scope.manage(followed_send::Sends::default());
+    let drafts = scope.manage(mcp_setup::Drafts::default());
+    let weak_drafts = std::sync::Arc::downgrade(&drafts);
+    scope.on_stop(move || {
+        if let Some(drafts) = weak_drafts.upgrade() {
+            drafts.clear();
+        }
+    });
     scope.manage(git_setup::Forges::new(scope.spawner()));
     let told = app.clone();
     connections.on_operation(move || commands::hosts_changed(&told));

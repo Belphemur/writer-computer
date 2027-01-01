@@ -31,6 +31,33 @@ export interface RemoteFollowSnapshot<E = RemoteFollowEvent> {
   resync: boolean;
   /** The events that opened the cards open now, read after `events`. Null: the host does not say. */
   openCards?: E[] | null;
+  /** What can be sent to the chat from here. Null: the host takes no message from here. */
+  takes?: RemoteChatTakes | null;
+}
+
+/** What the chat's model does not read, each as the sentence the user gets. Absent: it reads it, or
+ *  nobody knows (the file is offered, and a refusal shown). */
+export interface RemoteChatTakes {
+  /** Set: the owner takes no message at all now, and why. */
+  noMessages?: string | null;
+  noImages?: string | null;
+  noPdfs?: string | null;
+}
+
+/** A message to a chat its owner runs. */
+export interface RemoteChatMessage {
+  chatId: string;
+  /** A UUID: the same one again never sends twice and gets the first answer. */
+  messageId: string;
+  text: string;
+  /** What the agent reads, when that is more than `text`. */
+  prompt?: string | null;
+  /** The context refs of the message, its pictures and PDFs aside. */
+  context: unknown[];
+  /** The vault paths of its pictures and PDFs. */
+  files: string[];
+  /** The answer to this same message was lost before. */
+  again: boolean;
 }
 
 /** What a card of the chat shows (`agent/cards.rs` `CardView`): the pane draws it as it is told. */
@@ -55,10 +82,11 @@ export type RemoteCardChoice =
 /** One choice, or the picked options of each question, from 0. */
 export type RemoteCardReply = { chose: RemoteCardChoice } | { picked: number[][] };
 
-/** What became of an answer. How the card ended comes with the chat's events. */
-export type RemoteCardAnswer =
+/** What became of something the user sent to the owner: the answer to a card (how the card ended
+ *  comes with the chat's events), or a message. */
+export type RemoteAnswer =
   | { state: "taken" }
-  /** The user said no to the app's own question: nothing was sent. */
+  /** The user said no to the app's own question, or took the message back: nothing was sent. */
   | { state: "cancelled" }
   | { state: "refused"; message: string }
   /** No answer came back: whether it counts is not known. */
@@ -103,7 +131,20 @@ export interface AgentRemoteChat<E = RemoteFollowEvent> {
   /** What an open card shows; null for one that waits for nobody any more. */
   viewCard(chatId: string, cardId: string): Promise<RemoteCardView | null>;
   /** The user's answer to an open card. One that lasts is confirmed by the app first. */
-  answerCard(chatId: string, cardId: string, reply: RemoteCardReply): Promise<RemoteCardAnswer>;
+  answerCard(chatId: string, cardId: string, reply: RemoteCardReply): Promise<RemoteAnswer>;
+  /** Sends a message with its files; `onProgress` says how many of their bytes are there. A
+   *  rejection: it never went. */
+  send(
+    message: RemoteChatMessage,
+    onProgress: (sent: number, total: number) => void,
+  ): Promise<RemoteAnswer>;
+  /** Takes a message back: `true` when it will not go, `false` when it may have. */
+  cancelSend(messageId: string): Promise<boolean>;
+  /** What tells each of these vault files from a changed one at the same path; null: not known. */
+  fileStamps(paths: string[]): Promise<(string | null)[]>;
+  /** A picture that the chat's note names, as the owner has it: a `data:` URL. Null: this vault has
+   *  the same one. */
+  picture(chatId: string, path: string): Promise<string | null>;
   /** Open the window where the user types the value of a secret a card wants. */
   enterSecret(name: string): Promise<void>;
   /** Route a chat action (rename, pin, unpin, archive, unarchive, delete, stop) to the owner. */

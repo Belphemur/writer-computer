@@ -18,7 +18,7 @@ vi.mock("@tauri-apps/plugin-store", () => ({
 
 import type {
   AgentRemoteChat,
-  RemoteCardAnswer,
+  RemoteAnswer,
   RemoteCardReply,
   RemoteCardView,
   RemoteFollowHandlers,
@@ -139,7 +139,7 @@ let handlers: RemoteFollowHandlers<AgentEvent>;
 let seq = 0;
 let view: RemoteCardView | null;
 let target: AgentRemoteChat<AgentEvent>;
-let answer: (a: RemoteCardAnswer | Error) => Promise<void>;
+let answer: (a: RemoteAnswer | Error) => Promise<void>;
 
 function Pane() {
   const chat = useAgentStore((s) => s.chats[RID]);
@@ -187,7 +187,7 @@ beforeEach(async () => {
     viewCard: vi.fn(async () => view),
     answerCard: vi.fn(
       () =>
-        new Promise<RemoteCardAnswer>((resolve, reject) => {
+        new Promise<RemoteAnswer>((resolve, reject) => {
           answer = async (a) => {
             act(() => (a instanceof Error ? reject(a) : resolve(a)));
             await settle();
@@ -195,6 +195,10 @@ beforeEach(async () => {
         }),
     ),
     enterSecret: vi.fn(async () => {}),
+    send: vi.fn(async () => ({ state: "taken" as const })),
+    cancelSend: vi.fn(async () => true),
+    fileStamps: vi.fn(async () => []),
+    picture: vi.fn(async () => "data:image/png;base64,AA=="),
     read: vi.fn(async () => ({ markdown: NOTE, summary: {} })),
     action: vi.fn(async () => ({})),
     takeOver: vi.fn(async () => ({ markdown: NOTE, epoch: 3 })),

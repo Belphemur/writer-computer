@@ -54,6 +54,24 @@ export const commands = {
 	serverSecretsSendOpen: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_secrets_send_open", { id }, options),
 	/** "Import file…": the same window for a file of an export and its password. */
 	serverSecretsImportOpen: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_secrets_import_open", { id }, options),
+	/** Opens the list of `backend` for the server `id`: what this computer has, and what the server has. */
+	serverMcpRead: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<McpSetup>("plugin:server|server_mcp_read", { id, backend }, options),
+	/** The open list as it is now: a value was typed. */
+	serverMcpView: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<McpSetup>("plugin:server|server_mcp_view", { id, backend }, options),
+	/** Asks the server how each does now: its agent may start them for it. */
+	serverMcpCheck: (id: string, backend: string, options?: InvokeOptions) => __TAURI_INVOKE<McpSetup>("plugin:server|server_mcp_check", { id, backend }, options),
+	/**
+	 * Opens the secret-entry window for the value `name` of `server`. It is typed there; this command
+	 * takes and returns none.
+	 */
+	serverMcpEnter: (id: string, backend: string, server: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_mcp_enter", { id, backend, server, name }, options),
+	/**
+	 * Sends the servers `servers` of the list, in place of those the server has. `null`: the person said
+	 * no in the native dialog, and nothing was sent.
+	 */
+	serverMcpSend: (id: string, backend: string, servers: string[], options?: InvokeOptions) => __TAURI_INVOKE<McpSetup | null>("plugin:server|server_mcp_send", { id, backend, servers }, options),
+	/** The step is closed: what it read and what was typed is forgotten. */
+	serverMcpClose: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_mcp_close", { id }, options),
 	/**
 	 * Run the desktop's non-interactive OpenCode export CLI and forward its output to the host's
 	 * credential store (`credentials.put`) only: no desktop keychain copy is kept (only
@@ -114,6 +132,20 @@ export const commands = {
 	serverChatAction: (hostId: string, chatId: string, action: string, title: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ChatActionReply>("plugin:server|server_chat_action", { hostId, chatId, action, title }, options),
 	serverChatCardView: (hostId: string, chatId: string, cardId: string, options?: InvokeOptions) => __TAURI_INVOKE<ChatCardReply>("plugin:server|server_chat_card_view", { hostId, chatId, cardId }, options),
 	serverChatCardAnswer: (hostId: string, chatId: string, cardId: string, reply: CardReply, options?: InvokeOptions) => __TAURI_INVOKE<CardAnswered>("plugin:server|server_chat_card_answer", { hostId, chatId, cardId, reply }, options),
+	/**
+	 * Sends the message to its chat on the server; the answer ends the wait, the progress events only
+	 * say how far its files are.
+	 */
+	serverChatSend: (hostId: string, message: ChatMessage, options?: InvokeOptions) => __TAURI_INVOKE<ChatSent>("plugin:server|server_chat_send", { hostId, message }, options),
+	/** Takes a message back. True: it will not be sent. False: the server has been asked to send it. */
+	serverChatSendCancel: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_chat_send_cancel", { messageId }, options),
+	/**
+	 * A picture that the chat's note names, as the server has it: a `data:` URL, never written here.
+	 * `None`: this vault has the same one at that path. Another picture can be there under the same name.
+	 */
+	serverChatPicture: (hostId: string, chatId: string, path: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("plugin:server|server_chat_picture", { hostId, chatId, path }, options),
+	/** Each of these files of the vault as it is now, to tell whether one changed; `None`: it is not there. */
+	serverChatFileStamps: (paths: string[], options?: InvokeOptions) => __TAURI_INVOKE<(string | null)[]>("plugin:server|server_chat_file_stamps", { paths }, options),
 	serverOwnershipTake: (hostId: string, chatId: string, requestId: string, options?: InvokeOptions) => __TAURI_INVOKE<OwnershipTakeReply>("plugin:server|server_ownership_take", { hostId, chatId, requestId }, options),
 	/**
 	 * Cancel an in-flight `server_ownership_take` by the same request id: the host cancels before
@@ -579,10 +611,40 @@ export type ChatCardReply = {
 	view?: CardView | null,
 };
 
+/**  The message as the pane gives it. */
+export type ChatMessage = {
+	chatId: string,
+	/**  A UUID. The same one again never sends twice. */
+	messageId: string,
+	text: string,
+	prompt?: string | null,
+	/**  What it names in the vault, its pictures and PDFs aside. */
+	context: ContextRef[],
+	/**  The vault paths of its pictures and PDFs. */
+	files: string[],
+	/**  The answer to this same message was lost before: the server is asked what it came to first. */
+	again: boolean,
+};
+
 export type ChatReadReply = {
 	markdown: string,
 	summary: ChatSummary,
 };
+
+export type ChatSendProgress = {
+	messageId: string,
+	sent: number,
+	total: number,
+};
+
+/**  What became of a message. */
+export type ChatSent = { state: "taken" } | 
+/**  The user took it back before it was sent. */
+{ state: "cancelled" } | 
+/**  The server did not take it. Another try is another message, with an id of its own. */
+{ state: "refused"; message: string } | 
+/**  No answer came: the server may have taken it. The same id asks again. */
+{ state: "unknown"; message: string };
 
 export type ChatSummary = {
 	chatId: string,
@@ -614,6 +676,17 @@ export type ChatSummary = {
 	 */
 	owner?: string | null,
 	ownerEpoch?: number | null,
+};
+
+/**
+ *  What cannot be sent to the chat, each as the sentence the user gets: nothing at all now, or what its
+ *  model says it does not read. Absent: it can, or nobody knows (it is then offered, and a refusal
+ *  shown).
+ */
+export type ChatTakes = {
+	noImages?: string | null,
+	noPdfs?: string | null,
+	noMessages?: string | null,
 };
 
 /**  The one typed `gateway.config.set` argument shape (camelCase fields; unknown fields refused). */
@@ -662,6 +735,29 @@ export type ConnectionStatusPayload = {
 	 */
 	reason?: string | null,
 };
+
+/**
+ *  Data types (`ContextRef`, `ProjectSource`) use `kind` as their discriminant; events and
+ *  commands use `type`.
+ */
+export type ContextRef = { kind: "active-note"; path: string; inline: boolean } | { kind: "selection"; path: string; text: string; fromLine: number; toLine: number } | { kind: "note"; path: string } | { kind: "folder"; path: string } | { kind: "tag"; tag: string } | { kind: "property"; name: string; value?: string | null } | { kind: "project-instructions"; path: string } | { kind: "project-source"; source: ProjectSource } | 
+/**
+ *  An image attached to the message (vault-relative path): sent to the model as a native
+ *  image block and listed in the references footer. Pasted images live in the chat's hidden
+ *  `assets/` folder (`files.rs`), an image from the sidebar is referenced where it is.
+ */
+{ kind: "image"; path: string } | 
+/**
+ *  A PDF attached to the message (vault-relative path): sent to the model as a native
+ *  `document` block and listed in the references footer, stored like an image.
+ */
+{ kind: "document"; path: string } | 
+/**
+ *  The summary a branched chat starts from (ADR 2026-12-01): the parent's agent's summary,
+ *  or the capped replay of its note (`replay`) when the agent could not write one. Sent in
+ *  the references footer as quoted text; `chat_id` and `title` name the parent.
+ */
+{ kind: "branch-summary"; chatId: string; title: string; text: string; replay: boolean };
 
 /**
  *  The `credentials.delete` reply: the stored login is gone. `note` is what is left for the user
@@ -808,6 +904,8 @@ export type FollowSnapshot = {
 	 *  field, and when it does not fit in a frame.
 	 */
 	openCards?: AgentEvent[] | null,
+	/**  What a desktop can send to this chat. Absent from a host older than `chat.send` only. */
+	takes?: ChatTakes | null,
 };
 
 /**  The `server_follow_subscribe` reply: the local subscription id and the host snapshot. */
@@ -932,6 +1030,7 @@ export type HostCheck = {
 	gateway?: GatewayStatusData,
 	/**  As [`HostInfo`] has them. */
 	confinement?: string | null,
+	python?: string | null,
 	safeMode: boolean,
 	crashDisabled: string[],
 };
@@ -1045,6 +1144,11 @@ export type HostInfo = {
 	 *  (`agent_confinement::Confinement::label`). `None`: a host of before there was such a thing.
 	 */
 	confinement?: string | null,
+	/**
+	 *  What the agents' Python scripts can do here, and why not more, in words to show
+	 *  (`pysandbox::Mode::label`). `None`: a host of before there was such a thing.
+	 */
+	python?: string | null,
 	/**  Something the user should know about this host, in words to show. */
 	warning?: string | null,
 	/**
@@ -1160,6 +1264,23 @@ export type LoginOutput = {
 	text: string,
 };
 
+/**  A value the agent's program does not say, which the person types. */
+export type McpAsk = {
+	name: SecretRef,
+	label: string,
+	/**  It was typed here, or the server has it from before. */
+	known: boolean,
+	/**  Its program says it in a way that can be read wrong: the person looks at what was read. */
+	check: boolean,
+};
+
+/**  How a server does. A state this side does not know reads as [`McpServerState::Unknown`]. */
+export type McpServerState = "connected" | "needs-auth" | "failed" | "off" | 
+/**  It cannot run here: `reason` says why. */
+"unavailable" | 
+/**  No chat started it yet. */
+string;
+
 /**  One entry of `init.mcp_servers` (or of a backend's own list): the server name and its state. */
 export type McpServerStatus = {
 	name: string,
@@ -1172,6 +1293,33 @@ export type McpServerStatus = {
 	in_process?: boolean,
 };
 
+export type McpSetup = {
+	servers: McpSetupServer[],
+	/**  Can the server be asked how each does? */
+	canCheck: boolean,
+	/**  The list the server has cannot be read. */
+	damaged: boolean,
+	/**  Why this computer's own servers could not be read: only those of the server are in the list. */
+	unread?: string | null,
+	/**  Why the server could not say how each does. */
+	unchecked?: string | null,
+};
+
+export type McpSetupServer = {
+	name: string,
+	/**  Its host, or its command. */
+	target: string,
+	/**  Is it on this computer? One that is not goes with the next send. */
+	here: boolean,
+	/**  Is it on, on this computer? */
+	enabled: boolean,
+	/**  Why it cannot be sent. */
+	reason?: string | null,
+	asks: McpAsk[],
+	/**  `None`: the server does not have it. */
+	there?: McpThere | null,
+};
+
 /**
  *  The connection state of an MCP server, one vocabulary for every backend (the status words of
  *  Claude's `init.mcp_servers` and `claude mcp list`, and of OpenCode's `GET /api/mcp`, both
@@ -1181,6 +1329,12 @@ export type McpServerStatus = {
 export type McpState = "connected" | "pending" | "failed" | "needs-auth" | "disconnected" | 
 /**  Switched off by the harness's own config (OpenCode's `disabled`). */
 "disabled" | string;
+
+/**  How a server of the list does on the paired server. */
+export type McpThere = {
+	state: McpServerState,
+	reason?: string | null,
+};
 
 /**  What a granted folder may be used for. On the wire (`read`, `readWrite`) the cards render it. */
 export type Mode = "read" | "readWrite";
@@ -1200,6 +1354,8 @@ export type OwnershipTakeReply = {
 };
 
 export type PermissionResolution = "allowed" | "denied" | "cancelled";
+
+export type ProjectSource = { kind: "folder"; path: string; raw: string } | { kind: "note"; path: string; raw: string } | { kind: "tag"; tag: string; raw: string } | { kind: "property"; name: string; value?: string | null; raw: string } | { kind: "url"; url: string; raw: string };
 
 /**
  *  A question the agent asks the user (backend-neutral: the Claude `AskUserQuestion` tool is one
@@ -1349,6 +1505,13 @@ export type SecretOutcome =
 "approved" | 
 /**  The user denied the run's secrets. */
 "denied";
+
+/**
+ *  The name of one value of a server that can be a secret: `header.<name>`, `env.<name>`, `args`,
+ *  `path`, `client-secret` or `client-id` (only where the program does not say it). The same text on the wire, in the list and at the end of the name it is
+ *  stored under. `args` is the JSON array of the arguments.
+ */
+export type SecretRef = string;
 
 /**  One secret a request card asks for: a name, the agent's own reason and hint, never a value. */
 export type SecretRow = {

@@ -19,6 +19,12 @@ const ipc = vi.hoisted(() => ({
   secretsSendOpen: vi.fn(),
   secretsImportOpen: vi.fn(),
   secretsDelete: vi.fn(),
+  mcpRead: vi.fn(),
+  mcpView: vi.fn(),
+  mcpCheck: vi.fn(),
+  mcpEnter: vi.fn(),
+  mcpSend: vi.fn(),
+  mcpClose: vi.fn(),
   testConnection: vi.fn(),
   hostInfo: vi.fn(),
   pair: vi.fn(),
@@ -143,6 +149,14 @@ beforeEach(() => {
   for (const f of Object.values(ipc)) if (vi.isMockFunction(f)) f.mockReset();
   confirmAction.mockReset().mockResolvedValue(true);
   gatewayQueue.clear();
+  ipc.mcpRead.mockResolvedValue({
+    servers: [],
+    canCheck: false,
+    damaged: false,
+    unread: null,
+    unchecked: null,
+  });
+  ipc.mcpClose.mockResolvedValue(null);
   ipc.hostsList.mockResolvedValue([]);
   ipc.setups.mockResolvedValue([]);
   ipc.dockerInfo.mockResolvedValue({ found: false, contexts: [] });
@@ -215,6 +229,14 @@ afterEach(async () => {
 });
 const render = (node: React.ReactNode) => act(() => root.render(node));
 const flush = () => act(async () => {});
+/** From the logins to the Matrix gateway, past the MCP servers. */
+const nextToGateway = async () => {
+  for (const step of ["logins", "mcp"]) {
+    const next = `[data-test=server-${step}-next]`;
+    act(() => container.querySelector<HTMLButtonElement>(next)!.click());
+    await flush();
+  }
+};
 /** A server that was just started is asked about its Git first. */
 const pastGit = () =>
   act(() => container.querySelector<HTMLButtonElement>("[data-test=server-git-next]")!.click());
@@ -432,10 +454,7 @@ describe("server feature", () => {
     act(() => emitLoginFinished({ loginId: "login-1", backend: "claude", ok: true, error: null }));
     await flush();
     expect(container.textContent).toContain("Configured");
-    act(() =>
-      container.querySelector<HTMLButtonElement>("[data-test=server-logins-next]")!.click(),
-    );
-    await flush();
+    await nextToGateway();
     act(() =>
       container.querySelector<HTMLButtonElement>("[data-test=server-gateway-next]")!.click(),
     );
@@ -1020,10 +1039,7 @@ describe("server feature", () => {
     act(() =>
       container.querySelector<HTMLButtonElement>("[data-test=server-agents-next]")!.click(),
     );
-    act(() =>
-      container.querySelector<HTMLButtonElement>("[data-test=server-logins-next]")!.click(),
-    );
-    await flush();
+    await nextToGateway();
     act(() =>
       container.querySelector<HTMLButtonElement>("[data-test=server-gateway-next]")!.click(),
     );
@@ -1209,10 +1225,7 @@ describe("server feature", () => {
 
   const openGatewayStep = async () => {
     await openLoginsStep();
-    act(() =>
-      container.querySelector<HTMLButtonElement>("[data-test=server-logins-next]")!.click(),
-    );
-    await flush();
+    await nextToGateway();
   };
 
   it("gateway step enables the gateway feature before logging in or pairing on a fresh host", async () => {
@@ -2149,6 +2162,19 @@ describe("server feature", () => {
     expect(at("[data-server-status=h1]")!.textContent).toBe("Connected");
   });
 
+  it("the row says what the agents' Python can do on the server, and why not more", async () => {
+    const less = "offline only: Docker hides /proc";
+    for (const [python, text] of [
+      ["online and offline", "Python: online and offline"],
+      [less, `Python: ${less}`],
+      [undefined, undefined], // a server of before
+    ]) {
+      await showHost({ python });
+      expect(at("[data-server-python=h1]")?.textContent).toBe(text);
+      act(() => root.render(<></>));
+    }
+  });
+
   it("the row says how the server keeps its agents from its secrets", async () => {
     const reachable = "confined (Landlock, secret store reachable: kernel older than 6.12)";
     for (const [confinement, text] of [
@@ -2519,6 +2545,41 @@ describe("server feature", () => {
         "Another action is running. Try again when it ends.",
       );
     });
+  });
+
+  it("opens the MCP servers of a server from its row, for the agents it runs", async () => {
+    await showHost();
+    ipc.hostInfo.mockResolvedValue({
+      agents: [],
+      features: ["opencode"],
+      vault: "v",
+      version: "1",
+    });
+    await click("[data-server-mcp=h1]");
+    expect(at("[data-test=server-setup-step]")!.textContent).toBe("MCP servers");
+    expect(ipc.mcpRead.mock.calls).toEqual([
+      ["h1", "claude"],
+      ["h1", "opencode"],
+    ]);
+    expect(at("[data-test=server-mcp-claude]")!.textContent).toContain("No MCP servers.");
+  });
+
+  it("says in the MCP servers of a server that it did not answer, and asks again", async () => {
+    await showHost();
+    ipc.hostInfo.mockRejectedValue("The server did not answer.");
+    await click("[data-server-mcp=h1]");
+    const said = at("[data-test=server-mcp-info-error]")!;
+    expect(said.textContent).toContain("The server did not answer.");
+    expect(at("[data-test=server-mcp-opencode]")).toBeNull();
+    ipc.hostInfo.mockResolvedValue({
+      agents: [],
+      features: ["opencode"],
+      vault: "v",
+      version: "1",
+    });
+    await click("[data-test=server-mcp-info-error] button");
+    expect(at("[data-test=server-mcp-info-error]")).toBeNull();
+    expect(at("[data-test=server-mcp-opencode]")).not.toBeNull();
   });
 
   describe("Secrets of a server", () => {

@@ -2,6 +2,7 @@
  * The transcript model the agent pane renders (spec section 3.3). Plain data only: the reducer
  * (`reduce.ts`) folds `AgentEvent`s into it, components read it, nothing here has behaviour.
  */
+import type { RemoteChatTakes } from "@/lib/features/remote-chats";
 import type { FolderRow } from "@/lib/secret-copy";
 import type { SessionChangesState } from "./session-changes";
 import type {
@@ -380,6 +381,8 @@ export type Chat = {
   remoteError?: string | null;
   /** Live follow is connected (the live dot). */
   remoteFollowing?: boolean;
+  /** What the owner of a followed chat takes from here; absent: no message. */
+  remoteTakes?: RemoteChatTakes;
 };
 
 /** The ownership chip facts of a chat owned by another device. */

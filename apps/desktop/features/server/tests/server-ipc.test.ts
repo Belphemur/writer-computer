@@ -19,8 +19,16 @@ const input = {
   image: "img:1",
 };
 
+const message = {
+  chatId: "chat-1",
+  messageId: "m1",
+  text: "look",
+  prompt: null,
+  context: [],
+  files: ["a.png"],
+  again: false,
+};
 const gitSetup = { auth: "deploy-key" as const, hostKeys: ["SHA256:x"] };
-
 const machine = { host: "homeserver", user: "me", port: 22, name: "homeserver" };
 
 describeFeatureIpc({
@@ -76,6 +84,22 @@ describeFeatureIpc({
       call: () => ipc.chatCardAnswer("h1", "chat-1", "card-1", { chose: "yes" }),
       args: { hostId: "h1", chatId: "chat-1", cardId: "card-1", reply: { chose: "yes" } },
     },
+    server_chat_send: {
+      call: () => ipc.chatSend("h1", message),
+      args: { hostId: "h1", message },
+    },
+    server_chat_send_cancel: {
+      call: () => ipc.chatSendCancel("m1"),
+      args: { messageId: "m1" },
+    },
+    server_chat_file_stamps: {
+      call: () => ipc.chatFileStamps(["a.png"]),
+      args: { paths: ["a.png"] },
+    },
+    server_chat_picture: {
+      call: () => ipc.chatPicture("h1", "chat-1", "assets/a.png"),
+      args: { hostId: "h1", chatId: "chat-1", path: "assets/a.png" },
+    },
     server_secrets_list: { call: () => ipc.secretsList("h1"), args: { id: "h1" } },
     server_secret_enter: {
       call: () => ipc.secretEnter("h1", "JIRA_TOKEN"),
@@ -87,6 +111,27 @@ describeFeatureIpc({
       call: () => ipc.secretsDelete("h1", "JIRA_TOKEN"),
       args: { id: "h1", name: "JIRA_TOKEN" },
     },
+    ...Object.fromEntries(
+      (
+        [
+          ["server_mcp_read", ipc.mcpRead],
+          ["server_mcp_view", ipc.mcpView],
+          ["server_mcp_check", ipc.mcpCheck],
+        ] as const
+      ).map(([command, call]) => [
+        command,
+        { call: () => call("h1", "claude"), args: { id: "h1", backend: "claude" } },
+      ]),
+    ),
+    server_mcp_enter: {
+      call: () => ipc.mcpEnter("h1", "claude", "notes", "path"),
+      args: { id: "h1", backend: "claude", server: "notes", name: "path" },
+    },
+    server_mcp_send: {
+      call: () => ipc.mcpSend("h1", "claude", ["notes"]),
+      args: { id: "h1", backend: "claude", servers: ["notes"] },
+    },
+    server_mcp_close: { call: () => ipc.mcpClose("h1"), args: { id: "h1" } },
     server_credentials_put: {
       call: () => ipc.credentialsPut("h1", "claude", "oauth-token", "secret1"),
       args: { id: "h1", backend: "claude", kind: "oauth-token", value: "secret1" },

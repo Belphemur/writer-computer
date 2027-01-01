@@ -79,6 +79,14 @@ pub(super) fn app() -> tauri::App<MockRuntime> {
 
 /// `app()` plus the managed app state the desktop adopt paths use (`AppState`).
 pub(super) fn server_app() -> tauri::App<MockRuntime> {
+    server_app_with(&[])
+}
+
+/// The same with other features beside it.
+pub(super) fn server_app_with(
+    others: &[&'static dyn crate::features::Feature],
+) -> tauri::App<MockRuntime> {
+    let features = [others, &[&Server]].concat();
     let dir = tempfile::tempdir().unwrap();
     let settings = crate::features::tests::settings_with(dir.path(), &[]);
     let appdata = dir.path().join("appdata");
@@ -90,7 +98,7 @@ pub(super) fn server_app() -> tauri::App<MockRuntime> {
         .setup(move |app| {
             app.manage(PluginSecrets::new(Box::new(MemoryBackend::default())));
             app.manage(crate::state::AppState::new());
-            install_features(app.handle(), vec![&Server], &settings);
+            install_features(app.handle(), features, &settings);
             Ok(())
         })
         .build(context)
@@ -816,6 +824,9 @@ fn docker_argv_builders_keep_the_host_user_volumes_port_and_hostname() {
         "writer-data:/data",
         "--mount",
         "type=bind,source=/srv/vault,target=/data/vault",
+        "seccomp=/dev/stdin",
+        "systempaths=unconfined",
+        "apparmor=unconfined",
         "img:1",
     ] {
         assert!(
@@ -920,9 +931,7 @@ fn compose_run(text: &str) -> (Vec<String>, Vec<String>) {
                     }
                 }
             }
-            "security_opt" => {
-                more.extend(list(value).iter().map(|o| format!("--security-opt {o}")))
-            }
+            "security_opt" => run.extend(list(value).iter().map(|o| format!("--security-opt {o}"))),
             "secrets" => more.extend(list(value).iter().map(|s| format!("secret {s}"))),
             other => panic!("{other} is in compose.yaml and not in ContainerRun"),
         }
@@ -972,6 +981,10 @@ fn the_compose_file_starts_the_container_the_desktop_makes() {
         }
         // the desktop's mark on a container it made, which it takes away and updates by
         run.retain(|a| !a.starts_with("--label "));
+        // the same file: a compose file names it, the app hands it over
+        for option in &mut run {
+            *option = option.replace("seccomp=/dev/stdin", "seccomp=./seccomp.json");
+        }
         run.sort();
         run
     };
@@ -1004,9 +1017,6 @@ fn the_compose_file_starts_the_container_the_desktop_makes() {
     assert_eq!(
         more,
         [
-            "--security-opt apparmor=unconfined",
-            "--security-opt seccomp=./seccomp.json",
-            "--security-opt systempaths=unconfined",
             "-e PGID=1000",
             "-e PUID=1000",
             "-e WRITER_PASS_PASSPHRASE_FILE=/run/secrets/writer-passphrase",
@@ -1272,6 +1282,8 @@ fn desktop_control_budgets_match_the_host_command_descriptors() {
         ("secrets.put", control::SHORT),
         ("secrets.delete", control::SHORT),
         ("secrets.import", control::SECRETS_IMPORT),
+        ("mcp.list", control::MCP_LIST),
+        ("mcp.set", control::MCP_SET),
     ];
     for (cmd, budget) in budgets {
         let host = crate::control::commands::find(cmd)
@@ -3272,6 +3284,7 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
         },
         paired_devices: 2,
         confinement: Some("confined (bubblewrap)".into()),
+        python: Some("online and offline".into()),
         warning: Some("Time zone A/B is unknown here: times are in UTC.".into()),
         turn_running: Some(true),
     };
@@ -3288,6 +3301,7 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
     );
     assert_eq!(json["safeMode"], false);
     assert_eq!(json["confinement"], "confined (bubblewrap)");
+    assert_eq!(json["python"], "online and offline");
     assert_eq!(json["crashDisabled"][0], "gateway");
     assert_eq!(json["agents"][0]["backend"], "claude");
     assert_eq!(json["agents"][0]["ok"], true);
@@ -7278,6 +7292,94 @@ fn a_followed_chats_card_is_answered_and_a_lasting_answer_is_confirmed_first() {
     assert_eq!(answer(json!({"chose": "yes"}))["state"], "unknown");
 }
 
+/// A message of the pane to a followed chat: what the server gets, and what each answer comes to.
+#[test]
+fn a_message_to_a_followed_chat_says_what_became_of_it() {
+    use crate::control::protocol::{ControlError, ControlErrorCode};
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(false);
+    std::fs::write(m.root.join("a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let set = |cmd: &'static str, reply| m.stub.replies.lock().unwrap().insert(cmd, reply);
+    let send = |files: &[&str]| {
+        let message = json!({
+            "chatId": "c1", "messageId": uuid::Uuid::new_v4().to_string(), "text": "look",
+            "prompt": "look closely", "context": [], "files": files, "again": false,
+        });
+        let args = json!({"hostId": "host-1", "message": message});
+        call(&m.app, "server_chat_send", args).unwrap()
+    };
+    let sent = || received(&m.stub, "chat.send");
+
+    set("chat.send", Some(Ok(json!({"state": "taken"}))));
+    assert_eq!(send(&[]), json!({"state": "taken"}));
+    {
+        let calls = m.stub.call_args.lock().unwrap();
+        let (_, args) = calls.iter().rfind(|(cmd, _)| cmd == "chat.send").unwrap();
+        assert_eq!(args["text"], "look");
+        assert_eq!(args["prompt"], "look closely");
+    }
+    // a file that is not in the vault stops the message here
+    let missing = send(&["gone.png"]);
+    assert_eq!(missing["state"], "refused");
+    assert!(missing["message"].as_str().unwrap().contains("gone.png"));
+    assert_eq!(sent(), 1);
+    // the server says no to a file: its sentence, and the message does not go
+    let no = json!({"state": "refused", "message": "words cannot read images"});
+    set("chat.file.put", Some(Ok(no.clone())));
+    set("chat.file.drop", Some(Ok(json!({}))));
+    assert_eq!(send(&["a.png"]), no);
+    assert_eq!(sent(), 1);
+    assert_eq!(received(&m.stub, "chat.file.drop"), 1);
+    set(
+        "chat.file.put",
+        Some(Ok(json!({"state": "whole", "fileId": "x"}))),
+    );
+    assert_eq!(send(&["a.png"]), json!({"state": "taken"}));
+    set("chat.send", Some(Ok(no.clone())));
+    assert_eq!(send(&[]), no);
+    set("chat.send", Some(Err(ControlError::unknown_command())));
+    let old = json!({"state": "refused", "message": "Update the server to reply from here."});
+    assert_eq!(send(&[]), old);
+    let busy = ControlError::new(ControlErrorCode::BadRequest, "the chat is archived");
+    set("chat.send", Some(Err(busy)));
+    assert_eq!(
+        send(&[]),
+        json!({"state": "refused", "message": "the chat is archived"})
+    );
+    // the connection goes away under every try: nobody knows
+    set("chat.send", None);
+    assert_eq!(send(&[])["state"], "unknown");
+    let id = json!({"messageId": "not-on-its-way"});
+    assert_eq!(
+        call(&m.app, "server_chat_send_cancel", id).unwrap(),
+        json!(false)
+    );
+
+    let picture = json!({"size": 4, "bytes": [1, 2, 3, 4]});
+    set("chat.file.get", Some(Ok(picture)));
+    let get = |path: &str| {
+        let args = json!({"hostId": "host-1", "chatId": "c1", "path": path});
+        call(&m.app, "server_chat_picture", args)
+    };
+    assert_eq!(get("x/a.png").unwrap(), "data:image/png;base64,AQIDBA==");
+    assert!(get("x/a.pdf").is_err(), "a picture only");
+    // the same picture is here: this vault's own is shown
+    let here = json!({"size": 8, "bytes": b"\x89PNG\r\n\x1a\n"});
+    set("chat.file.get", Some(Ok(here)));
+    assert_eq!(get("a.png").unwrap(), json!(null));
+
+    let stamps = || {
+        let args = json!({"paths": ["a.png", "gone.png"]});
+        call(&m.app, "server_chat_file_stamps", args).unwrap()
+    };
+    let before = stamps();
+    assert!(before[0].is_string() && before[1].is_null(), "{before}");
+    assert_eq!(stamps(), before);
+    std::fs::write(m.root.join("a.png"), b"\x89PNG\r\n\x1a\nmore").unwrap();
+    assert_ne!(stamps()[0], before[0]);
+}
+
 fn received(stub: &ControlStub, cmd: &str) -> usize {
     let calls = stub.calls.lock().unwrap();
     calls.iter().filter(|c| *c == cmd).count()
@@ -7367,9 +7469,9 @@ fn a_login_never_follows_a_rewritten_server() {
 }
 
 /// The native dialog of a test: what it was asked, and what happens while it is open.
-struct Asked {
+pub(super) struct Asked {
     yes: std::sync::atomic::AtomicBool,
-    messages: std::sync::Mutex<Vec<String>>,
+    pub(super) messages: std::sync::Mutex<Vec<String>>,
     meanwhile: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -7381,7 +7483,7 @@ impl crate::secret_confirm::Confirm for Asked {
     }
 }
 
-fn ask_in(
+pub(super) fn ask_in(
     app: &tauri::App<MockRuntime>,
     yes: bool,
     meanwhile: impl Fn() + Send + Sync + 'static,

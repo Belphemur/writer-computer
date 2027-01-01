@@ -79,10 +79,8 @@ fn the_one_tool_is_a_read_that_asks_by_its_network_arguments() {
         .map(|p| p.name)
         .collect();
     assert_eq!(verbatim, ["code"]);
-    // always listed where scripts run, and its description says what the network is
-    let data = tempfile::tempdir().unwrap();
-    let env = crate::cli::Env::for_tests(Some(data.path().to_path_buf()));
-    assert_eq!(spec.gate.unwrap()(&env), None);
+    // always listed, and its description says what the network is
+    assert!(spec.gate.is_none());
     assert!(spec.note.is_some());
 }
 
@@ -190,7 +188,7 @@ fn the_tool_is_always_listed_and_its_description_says_whether_the_network_is_ava
 
 /// The exact line of a call that asks for the network while the setting is off.
 const NETWORK_OFF: &str =
-    "Network is off for Python: turn it on in Settings > Agent > Python, or run without online=true.";
+    "Python runs offline only here (the network is off for Python; turn it on in Writer's Settings > Agent > Python): run without online=true.";
 
 mod guidance_tests {
     use super::super::guidance::{
@@ -1133,6 +1131,39 @@ mod secrets {
             "{text}"
         );
         assert!(text.contains("a.csv"), "{text}");
+    }
+
+    /// Where the sandbox runs offline only an online run is refused with the reason, by the app and
+    /// not only by the command, and opens no card: no answer could run it.
+    #[test]
+    fn where_scripts_run_offline_only_an_online_run_is_refused_with_no_card() {
+        let (mut h, _home) = host_with_home();
+        let engine = Arc::get_mut(&mut h).map(|h| &mut h.engine);
+        let engine = engine.and_then(Arc::get_mut).unwrap();
+        engine.sandbox = Box::new(crate::pysandbox::testkit::Stated {
+            real: Box::new(crate::pysandbox::testkit::Passthrough),
+            online: false,
+        });
+        for more in [json!({}), json!({"secrets": "JIRA_TOKEN"})] {
+            let mut args = json!({"code": "echo hi", "online": true, "chat": "chat-1"});
+            let map = args.as_object_mut().unwrap();
+            map.extend(more.as_object().unwrap().clone());
+            let e = call(&h, ipc::RUN_ONLINE, args).unwrap_err();
+            let said = e.message;
+            assert!(
+                said.contains("Python runs offline only here ("),
+                "{more}: {said}"
+            );
+        }
+        assert!(h.chat.runs.lock().unwrap().is_empty(), "no card");
+        // what stays offline is still the user's to allow
+        let e = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "echo hi", "files": "~/.kube", "online": false, "chat": "chat-1"}),
+        )
+        .unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
     }
 
     #[test]
@@ -3930,7 +3961,7 @@ mod secrets {
                 seccomp: None,
             })
         }
-        fn layer(&self) -> crate::pysandbox::Layer {
+        fn layer(&self, _: &Path) -> crate::pysandbox::Layer {
             crate::pysandbox::Layer::Overlay
         }
         fn overlay_usable(&self, _: &crate::pysandbox::Overlay) -> bool {

@@ -243,6 +243,7 @@ fn refused(e: String) -> IpcError {
 fn with_env<T>(
     app: &App,
     layer: crate::pysandbox::Layer,
+    mode: crate::pysandbox::Mode,
     chat: &str,
     project: &Path,
     handle: &dyn ChatHandle,
@@ -267,6 +268,7 @@ fn with_env<T>(
         owner,
         auto,
         layered: layer != crate::pysandbox::Layer::Mounts,
+        mode,
         data_writes: layer.writes_skill_data(),
         chat_temp: handle.temp_root().is_some(),
         now: Instant::now(),
@@ -701,6 +703,7 @@ fn write(
     with_env(
         &app,
         layer,
+        crate::pysandbox::app_run::mode_of(call.host.as_ref()),
         &chat,
         &project,
         handle.as_ref(),
@@ -923,6 +926,7 @@ async fn decide_run(
         with_env(
             &app,
             layer,
+            crate::pysandbox::app_run::mode_of(host.as_ref()),
             &handle.id(),
             &project,
             handle.as_ref(),

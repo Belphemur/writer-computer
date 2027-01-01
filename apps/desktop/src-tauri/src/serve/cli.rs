@@ -579,9 +579,11 @@ fn refuse(options: &ServeOptions, host: Option<&ServeHost>, why: &str) -> ExitCo
     ExitCode::from(EXIT_FAIL)
 }
 
-/// The host is stopping on purpose: a kill from here on blames no feature.
-fn begin_shutdown(host: &dyn crate::features::host::Host) {
-    if let Some(features) = host.features() {
+/// The host is stopping on purpose: its agents' socket is closed, and a kill from here on blames no
+/// feature.
+fn begin_shutdown(host: &ServeHost) {
+    host.close_socket();
+    if let Some(features) = crate::features::Host::features(host) {
         features.containment.begin_shutdown();
     }
 }

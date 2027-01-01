@@ -1,5 +1,5 @@
 // The setup dialog (SPECs/server-mode-spec.md §5.2): Docker target → start and pair → Git → agents →
-// logins → Matrix gateway → done, and for a server that already exists the same steps from Agents
+// logins → MCP servers → Matrix gateway → done, and for a server that already exists the same steps from Agents
 // (or the one its row names) on. One pending state at a time (a repeated click does nothing),
 // failures show a reason and "Show logs", and closing never waits on an unreachable host.
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -26,6 +26,7 @@ import { ANOTHER_ACTION, BUTTON, INPUT, MUTED } from "../lib/ui";
 import { useUnusedContexts } from "../hooks/use-server-work";
 import { contextMade, contextSettled } from "../stores/server-work-store";
 import { GatewayStep } from "./gateway-step";
+import { McpStep } from "./mcp-step";
 import { GitStep } from "./git-step";
 import { RemoteTarget } from "./remote-target";
 import { StartFailure } from "./start-failure";
@@ -37,6 +38,7 @@ const STEPS = [
   "Git",
   "Agents",
   "Logins",
+  "MCP servers",
   "Matrix gateway",
   "Done",
 ] as const;
@@ -45,6 +47,7 @@ const at = (name: (typeof STEPS)[number]) => STEPS.indexOf(name);
 export const GIT_STEP = at("Git");
 export const AGENTS_STEP = at("Agents");
 const LOGINS_STEP = at("Logins");
+export const MCP_STEP = at("MCP servers");
 export const GATEWAY_STEP = at("Matrix gateway");
 const DONE_STEP = at("Done");
 
@@ -986,7 +989,7 @@ export function ServerSetupDialog({
               type="button"
               className={BUTTON}
               data-test="server-logins-next"
-              onClick={() => setStep(GATEWAY_STEP)}
+              onClick={() => setStep(MCP_STEP)}
             >
               Next
             </button>
@@ -994,11 +997,31 @@ export function ServerSetupDialog({
         </div>
       )}
 
+      {step === MCP_STEP && host && infoError && (
+        // without it only the agent every server has is offered
+        <div className="flex items-center justify-between gap-3" data-test="server-mcp-info-error">
+          <p role="alert" className="text-[13px]">
+            {infoError}
+          </p>
+          <button type="button" className={BUTTON} onClick={() => void refreshInfo(host.id)}>
+            Try again
+          </button>
+        </div>
+      )}
+      {step === MCP_STEP && host && (
+        <McpStep
+          host={host}
+          backends={backends.filter((id) => !skipped[id])}
+          onBack={() => setStep(LOGINS_STEP)}
+          onNext={() => setStep(GATEWAY_STEP)}
+        />
+      )}
+
       {step === GATEWAY_STEP && host && (
         <GatewayStep
           host={host}
           info={info}
-          onBack={() => setStep(LOGINS_STEP)}
+          onBack={() => setStep(MCP_STEP)}
           onNext={() => {
             // what was read before this step does not know what it changed
             setInfo(null);

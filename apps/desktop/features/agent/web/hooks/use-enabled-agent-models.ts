@@ -1,7 +1,7 @@
 import { useMemo, useRef } from "react";
 import { DEFAULT_MODEL_ID, type ModelChoice } from "@features/agent/web/lib/model-ids";
 import type { ChatId, ContextRef } from "@features/agent/web/lib/events";
-import { useChatModel } from "@features/agent/web/hooks/use-agent";
+import { useChatModel, useRemoteTakes } from "@features/agent/web/hooks/use-agent";
 import { useSettingsStore } from "@/stores/settings-store";
 import {
   resolveModel,
@@ -54,7 +54,8 @@ export function useChatModelChoices(
 }
 
 /** Why the chat's model cannot take a message with `refs` (`modelRefusal`), or null: the model the
- *  chat asks for, else the one its session runs, else the one a blank choice starts. */
+ *  chat asks for, else the one its session runs, else the one a blank choice starts. The owner of a
+ *  followed chat says it of its own model. */
 export function useModelRefusal(chatId: ChatId, refs: readonly ContextRef[]): string | null {
   const { choice, sessionModel, backendId } = useChatModel(chatId);
   const backend = backendOrDefault(backendId);
@@ -62,9 +63,14 @@ export function useModelRefusal(chatId: ChatId, refs: readonly ContextRef[]): st
   const models = state.status === "ready" ? state.models : EMPTY;
   const disabled = useSettingList(backend.keys.disabledModels);
   const offProviders = useSettingList(backend.keys.disabledProviders);
+  const takes = useRemoteTakes(chatId);
   const blank =
     backend.blankModel === "backend-default"
       ? DEFAULT_MODEL_ID
       : (resolveModel(models, disabled, null, offProviders)?.id ?? null);
+  if (takes) {
+    const has = (kind: ContextRef["kind"]) => refs.some((r) => r.kind === kind);
+    return (has("image") && takes.noImages) || (has("document") && takes.noPdfs) || null;
+  }
   return modelRefusal(models, choice.model ?? sessionModel ?? blank, refs);
 }

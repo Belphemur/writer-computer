@@ -178,6 +178,8 @@ struct State {
     /// The chat's gate, for the user's saved "Always allow" rules only: kept whether or not the
     /// CLI can run the hook (a rule answers the CLI's ask either way).
     saved: Option<super::shell_gate::ShellGate>,
+    /// Is the chat in auto mode now (`ShellGate::in_auto`)?
+    auto: bool,
     /// The request id of this process's `initialize` (the hook registration and the in-process
     /// server), until it is answered.
     init_request: Option<String>,
@@ -300,6 +302,7 @@ pub(super) fn connect_concrete(init: TransportInit) -> Result<Arc<StdioTransport
             mode_request: None,
             gate: None,
             saved: None,
+            auto: false,
             init_request: None,
             authors: super::sub_tracker::SubTracker::new(ClaudeAdapter.tool_table()),
             server_initialized: None,
@@ -785,7 +788,8 @@ impl StdioTransport {
     ) -> (Vec<AgentEvent>, Vec<(String, Value)>) {
         let gate = {
             let st = self.state.lock();
-            (st.gen == gen).then(|| st.saved.clone()).flatten()
+            let saved = (st.gen == gen).then(|| st.saved.clone()).flatten();
+            saved.map(|g| g.in_auto(st.auto))
         };
         let Some(gate) = gate else {
             return (events, Vec::new());
@@ -832,7 +836,10 @@ impl StdioTransport {
         let (gate, read_only) = {
             let st = self.state.lock();
             (
-                (st.gen == gen).then(|| st.gate.clone()).flatten(),
+                (st.gen == gen)
+                    .then(|| st.gate.clone())
+                    .flatten()
+                    .map(|g| g.in_auto(st.auto)),
                 Self::read_only_caller(&st, &call),
             )
         };
@@ -1079,11 +1086,13 @@ impl StdioTransport {
         // unknown option and the chat could not start, so it only gets the default.
         let mut settings = launch.settings.clone();
         settings.show_thinking &= !is_older_than_verified(launch.cli_version.as_deref());
-        // the user skills first, Writer's bundle last, each a plugin directory
+        // the user skills first, Writer's bundle last, each a plugin directory; then a server's MCP
+        // servers, arguments too
         let skills: Vec<_> = launch
             .user_skills
             .iter()
             .chain(&launch.skills)
+            .chain(&launch.mcp_servers)
             .cloned()
             .collect();
         // Writer's server, served in-process to this chat (ADR 2026-12-15): its tools read the app's
@@ -1182,6 +1191,7 @@ impl StdioTransport {
             st.mode_request = None;
             st.gate = gate.clone();
             st.saved = launch.shell_gate.clone();
+            st.auto = settings.permission_mode == AgentPermissionMode::Auto;
             st.init_request = None;
             st.init_wait = None;
             if !(hook_failed || server_failed) {
@@ -1362,7 +1372,11 @@ impl StdioTransport {
         restart
     }
 
-    pub(super) fn finish_refusal(&self, r: Restart) {
+    pub(super) fn finish_refusal(&self, mut r: Restart) {
+        // a mode picked since `r` was taken is the new process's
+        if let Some(now) = &self.state.lock().restart {
+            r.launch.settings.permission_mode = now.launch.settings.permission_mode;
+        }
         let req = StartRequest {
             gen: r.gen,
             session_id: &r.session_id,
@@ -1530,6 +1544,11 @@ impl Transport for StdioTransport {
         let mut st = self.state.lock();
         let id = st.next_id("mode");
         st.mode_request = Some(id.clone());
+        st.auto = mode == AgentPermissionMode::Auto;
+        // a process started again in this one's place starts in it
+        if let Some(restart) = &mut st.restart {
+            restart.launch.settings.permission_mode = mode;
+        }
         self.write(encode_set_permission_mode(&id, mode));
     }
 

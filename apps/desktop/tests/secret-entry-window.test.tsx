@@ -141,6 +141,8 @@ const INFO: EntryInfo = {
   server: null,
   serverAddress: null,
   replaces: false,
+  held: false,
+  note: null,
 };
 const VALUE = "sentinel-Zq93-VALUE";
 
@@ -254,6 +256,23 @@ describe("the window", () => {
     const where = $("[data-entry-where]")?.textContent;
     expect(where).toContain("Stored on Studio (studio:8443), for its agent");
     expect(where).not.toContain("keychain");
+  });
+
+  it("says that a value of a list is only kept until the list is sent", async () => {
+    const to = { server: "Studio", serverAddress: "studio:8443" };
+    await mount({ ...INFO, ...to, agent: false, folder: null, held: true });
+    expect($("[data-entry-where]")?.textContent).toBe(
+      "Kept until you press Send, then stored on Studio (studio:8443), for its agent.",
+    );
+  });
+
+  it("says how a value that is held was read, and how another is typed", async () => {
+    const note = "Read as 3 arguments, one at each space.";
+    await mount({ ...INFO, agent: false, folder: null, held: true, hasPrefill: true, note });
+    expect($("[data-entry-note]")?.textContent).toBe(note);
+    expect($("[data-entry-held]")?.textContent).toContain("As Writer read it (hidden)");
+    await act(async () => button("Change").click());
+    expect($("[data-entry-note]")?.textContent).toBe(note);
   });
 
   it("says that a value sent to a server may have been saved, and only then", async () => {

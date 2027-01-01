@@ -42,6 +42,10 @@ export type GatewayPairingReply = wire.GatewayPairingReply;
 export type GatewayOkReply = wire.GatewayOkReply;
 export type AgentEvent = wire.AgentEvent;
 export type ListedSecret = wire.ListedSecret;
+export type McpSetup = wire.McpSetup;
+export type McpSetupServer = wire.McpSetupServer;
+export type McpAsk = wire.McpAsk;
+export type McpThere = wire.McpThere;
 
 export const hostsList = () => commands.serverHostsList();
 /** The Docker contexts a new server is being set up in, which has no row in `hostsList` yet. */
@@ -81,6 +85,19 @@ export const secretsSendOpen = (id: string) => commands.serverSecretsSendOpen(id
 /** Opens it to import an exported file on the host. */
 export const secretsImportOpen = (id: string) => commands.serverSecretsImportOpen(id);
 export const secretsDelete = (id: string, name: string) => commands.serverSecretsDelete(id, name);
+/** Reads this computer's MCP servers of an agent, and the host's. What was read, and what is typed
+ *  for it, is kept in Rust until `mcpClose`; the answers of these have names and states only. */
+export const mcpRead = (id: string, backend: string) => commands.serverMcpRead(id, backend);
+export const mcpView = (id: string, backend: string) => commands.serverMcpView(id, backend);
+/** Asks the host how each does now. */
+export const mcpCheck = (id: string, backend: string) => commands.serverMcpCheck(id, backend);
+/** Opens the secret-entry window for a value the agent hides. */
+export const mcpEnter = (id: string, backend: string, server: string, name: string) =>
+  commands.serverMcpEnter(id, backend, server, name);
+/** Replaces the host's list. The app asks first; null: the user said no. */
+export const mcpSend = (id: string, backend: string, servers: string[]) =>
+  commands.serverMcpSend(id, backend, servers);
+export const mcpClose = (id: string) => commands.serverMcpClose(id);
 export const forwardLogin = (id: string, backend: string) =>
   commands.serverForwardLogin(id, backend);
 export const loginStart = (id: string, backend: string) => commands.serverLoginStart(id, backend);
@@ -153,6 +170,15 @@ export const chatCardAnswer = (
   cardId: string,
   reply: wire.CardReply,
 ) => commands.serverChatCardAnswer(hostId, chatId, cardId, reply);
+export type ChatMessage = wire.ChatMessage;
+export const chatSend = (hostId: string, message: wire.ChatMessage) =>
+  commands.serverChatSend(hostId, message);
+/** True: the message will not go. False: the server has been asked to send it. */
+export const chatSendCancel = (messageId: string) => commands.serverChatSendCancel(messageId);
+export const chatFileStamps = (paths: string[]) => commands.serverChatFileStamps(paths);
+/** Null: the open vault has the same picture. */
+export const chatPicture = (hostId: string, chatId: string, path: string) =>
+  commands.serverChatPicture(hostId, chatId, path);
 export const ownershipTake = (hostId: string, chatId: string, requestId: string) =>
   commands.serverOwnershipTake(hostId, chatId, requestId);
 export const ownershipTakeCancel = (hostId: string, chatId: string, requestId: string) =>
@@ -217,8 +243,11 @@ export type FollowResyncPayload = wire.FollowResyncPayload;
 const followEvents = featureEvents<{
   "follow-event": FollowEventPayload;
   "follow-resync": FollowResyncPayload;
+  "chat-send-progress": wire.ChatSendProgress;
 }>(manifest.id);
 export const listenFollowEvent = (fn: (p: FollowEventPayload) => void) =>
   followEvents.listen("follow-event", fn);
 export const listenFollowResync = (fn: (p: FollowResyncPayload) => void) =>
   followEvents.listen("follow-resync", fn);
+export const listenChatSendProgress = (fn: (p: wire.ChatSendProgress) => void) =>
+  followEvents.listen("chat-send-progress", fn);

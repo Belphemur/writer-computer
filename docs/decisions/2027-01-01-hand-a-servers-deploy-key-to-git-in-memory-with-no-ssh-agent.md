@@ -92,16 +92,16 @@ Chosen option: 1. It is the only one that both confinements close, and it needs 
 
 ### Verification
 
-- [ ] No agent child reads what was handed to a child outside, under each confinement of the machine: `git::ssh::tests::an_agent_child_does_not_read_what_was_handed_over` (Linux only; CI sets `WRITER_REQUIRE_SANDBOX`). Written on a Mac and not run yet; the container probe above shows the same.
-- [ ] A call is given the key and leaves none, in a file (seen on a Mac) or in an open file of the server (Linux, not run yet): `a_call_is_handed_the_key_and_leaves_none`, `the_key_goes_with_a_call_that_fails_or_is_cut`, `the_key_goes_when_the_feature_stops`.
-- [ ] The files are sealed: `nobody_changes_what_was_handed_over` (Linux only, not run yet).
+- [x] No agent child reads what was handed to a child outside, under each confinement of the machine: `git::ssh::tests::an_agent_child_does_not_read_what_was_handed_over` (Linux only; CI sets `WRITER_REQUIRE_SANDBOX`). The container probe above shows the same.
+- [x] A call is given the key and leaves none, in a file (on a Mac) or in an open file of the server (Linux, in CI): `a_call_is_handed_the_key_and_leaves_none`, `the_key_goes_with_a_call_that_fails_or_is_cut`, `the_key_goes_when_the_feature_stops`.
+- [x] The files are sealed: `nobody_changes_what_was_handed_over` (Linux only, in CI).
 - [x] A program of a call has no core file and a shell that stays: `a_program_that_is_handed_something_leaves_no_core_file_and_its_shell_stays`.
 - [x] OpenSSH reads a made key and accepts its signature: `a_made_key_leaves_no_file_and_has_the_fingerprint_openssh_prints`.
 - [x] A mounted key is refused without a confinement, also by a server that was started again, and a made one works there: `serve::git_tests::a_mounted_key_is_refused_where_nothing_confines_the_agents`.
 - [x] Another key file than the checked one is not used: `a_mounted_key_is_used_only_as_it_was_checked_and_beside_confined_agents`.
 - [x] What a killed server on a Mac left is removed: `a_key_that_was_left_is_removed_once_no_call_can_have_it`.
-- [ ] `verify-container.sh` passes with Docker's defaults (Landlock) and with the two options for bubblewrap, on the image of this change. It passed in both before the review of #147.
-- [ ] The same with a mounted key (`TODOS.md`, "Server Git over SSH").
+- [x] `verify-container.sh` passes on the image of this change. Its block "Git over SSH" runs twice: with the options of `compose.yaml` (bubblewrap) and with Docker's defaults (Landlock).
+- [x] The same with a mounted key, under both: tried by hand with the same probe on 2027-01-01, not part of the script.
 
 ## Pros and Cons of the Options
 

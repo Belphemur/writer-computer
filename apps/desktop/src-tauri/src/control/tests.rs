@@ -324,6 +324,69 @@ fn the_card_vectors_are_read_as_cards() {
     );
 }
 
+/// The frames of a desktop's message and its files are read by the types of both sides.
+#[test]
+fn the_send_vectors_are_read_as_messages() {
+    use crate::ipc::protocol::from_wire;
+    use protocol::{
+        ChatFileGetArgs, ChatFileGetReply, ChatFilePutArgs, ChatFilePutReply, ChatSendArgs,
+        ChatSendReply,
+    };
+    let doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../../shared/control-vectors.json")).unwrap();
+    let wire = |name: &str| -> rmpv::Value {
+        let frames = doc["frames"].as_array().unwrap();
+        let case = frames.iter().find(|case| case["name"] == name).unwrap();
+        match serde_json::from_value(case["frame"].clone()).unwrap() {
+            ControlFrame::Call(call) => call.args,
+            ControlFrame::Reply(reply) => reply.outcome.unwrap(),
+            ControlFrame::Subscribed(subscribed) => subscribed.snapshot,
+            _ => panic!("{name}: neither a call nor a reply"),
+        }
+    };
+    let takes = |name: &str| {
+        let snapshot: protocol::FollowSnapshot = from_wire(wire(name)).unwrap();
+        snapshot.takes.unwrap()
+    };
+    let reads = takes("follow snapshot: what the chat takes");
+    assert_eq!(reads.no_images.as_deref(), Some("words cannot read images"));
+    assert_eq!((reads.no_pdfs, reads.no_messages), (None, None));
+    let now = takes("follow snapshot: nothing can be sent now");
+    assert_eq!(now, protocol::ChatTakes::not_known_now());
+    let put: ChatFilePutArgs = from_wire(wire("file put call: a piece")).unwrap();
+    assert_eq!((put.size, put.offset), (8, 4));
+    assert_eq!(put.bytes, b"\r\n\x1a\n");
+    let put = |name: &str| -> ChatFilePutReply { from_wire(wire(name)).unwrap() };
+    assert_eq!(put("file put reply: more"), ChatFilePutReply::More);
+    assert_eq!(
+        put("file put reply: whole"),
+        ChatFilePutReply::Whole {
+            file_id: "up-1".into()
+        }
+    );
+    assert!(matches!(
+        put("file put reply: refused"),
+        ChatFilePutReply::Refused { .. }
+    ));
+    let sent: ChatSendArgs = from_wire(wire("chat send call")).unwrap();
+    assert_eq!(sent.files, ["up-1"]);
+    assert_eq!(sent.context.len(), 1);
+    assert!(sent.prompt.is_some());
+    let sent_id = sent.message_id;
+    let sent = |name: &str| -> ChatSendReply { from_wire(wire(name)).unwrap() };
+    assert_eq!(sent("chat send reply: taken"), ChatSendReply::Taken);
+    assert!(matches!(
+        sent("chat send reply: refused"),
+        ChatSendReply::Refused { .. }
+    ));
+    let back: protocol::ChatFileDropArgs = from_wire(wire("file drop call")).unwrap();
+    assert_eq!(back.message_id, sent_id);
+    let get: ChatFileGetArgs = from_wire(wire("file get call")).unwrap();
+    assert_eq!((&*get.path, get.offset), ("assets/a.png", 0));
+    let got: ChatFileGetReply = from_wire(wire("file get reply")).unwrap();
+    assert_eq!((got.size, &*got.bytes), (4, &b"\x89PNG"[..]));
+}
+
 #[test]
 fn control_frame_vectors_pin_the_shared_contract() {
     let raw = include_str!("../../../shared/control-vectors.json");
@@ -3834,6 +3897,10 @@ fn ownership_and_follow_descriptors_cover_their_handlers() {
         "chat.action",
         "chat.card.view",
         "chat.card.answer",
+        "chat.file.put",
+        "chat.send",
+        "chat.file.drop",
+        "chat.file.get",
         "ownership.take",
         "ownership.take_cancel",
         "ownership.give",

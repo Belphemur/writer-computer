@@ -7,7 +7,7 @@
 //! inside the run: the answer is the scrubbed, capped report ([`answer_text`]).
 
 use super::secrets::{self as engine, Approver, Denied, SecretPairs};
-use super::{Engine, Report, Request};
+use super::{Engine, Mode, Report, Request};
 use crate::ipc::{ErrorCode, Host, IpcError};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -48,36 +48,33 @@ pub fn may_install(code: &str, dependencies: &str) -> bool {
     super::deps::merge(code, dependencies).is_ok_and(|deps| !deps.is_empty())
 }
 
-/// Why a run cannot have the network, or `None` when it can: not while the person has not turned
-/// it on. The refusal of a call that asks for it
-/// (`online=true`, `secrets`; ADR 2026-11-30 addendum 2026-12-03), and what decides the agent's
-/// guidance about HTTP.
-pub fn online_refusal(network_on: bool) -> Option<String> {
-    online_unavailable(network_on).map(|why| match why {
-        OnlineUnavailable::SettingOff => {
-            "Network is off for Python: turn it on in Settings > Agent > Python, or run without online=true."
-        }
-    }
-    .to_string())
-}
-
-/// Why online runs are not available: the one decision, rendered by [`online_refusal`] (a call's
-/// error) and [`online_blocked_note`] (a card's line).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OnlineUnavailable {
-    /// `agent.python.network` is off.
-    SettingOff,
-}
-
-pub fn online_unavailable(network_on: bool) -> Option<OnlineUnavailable> {
-    (!network_on).then_some(OnlineUnavailable::SettingOff)
+/// Why a run cannot have the network, or `None` when it can: not while the person has not turned it on,
+/// nor where the sandbox runs offline only. `mode`: what the sandbox of the run can do, asked only
+/// while the setting is on. The refusal of a call that asks for it (`online=true`, `secrets`; ADR
+/// 2026-11-30 addendum 2026-12-03), and what decides the agent's guidance about HTTP.
+pub fn online_refusal(network_on: bool, mode: impl FnOnce() -> Mode) -> Option<String> {
+    let why = offline_why(network_on, mode)?;
+    Some(format!(
+        "Python runs offline only here ({why}): run without online=true."
+    ))
 }
 
 /// The line a skill's card says when the skill uses the network and online runs are not available.
-pub fn online_blocked_note(network_on: bool) -> Option<String> {
-    online_unavailable(network_on).map(|why| match why {
-        OnlineUnavailable::SettingOff => "Online runs are off in Settings > Agent".to_string(),
-    })
+pub fn online_blocked_note(network_on: bool, mode: impl FnOnce() -> Mode) -> Option<String> {
+    let why = offline_why(network_on, mode)?;
+    Some(format!("Online runs are not available here: {why}"))
+}
+
+/// The one decision both say.
+fn offline_why(network_on: bool, mode: impl FnOnce() -> Mode) -> Option<String> {
+    let mode = if network_on { mode() } else { Mode::Online };
+    mode.with_network(network_on).refuses_online()
+}
+
+/// What a script run by `host` can do: its own engine's answer when it gives one (a test's fake), else
+/// this machine's.
+pub fn mode_of(host: &dyn Host) -> Mode {
+    host.python_engine().map_or_else(super::mode, |e| e.mode())
 }
 
 /// The refusal text of names the agent may not use: they are unknown or not granted to the Agent.
@@ -177,12 +174,6 @@ pub fn values(
 /// The engine this call runs on: the host's own when it gives one (a test's fake), else this
 /// machine's.
 pub fn engine_of(host: &dyn Host) -> Result<Arc<Engine>, IpcError> {
-    if super::on_host::refuses(host.spawn_identity().as_ref()) {
-        return Err(IpcError::new(
-            ErrorCode::Unavailable,
-            super::on_host::REFUSAL,
-        ));
-    }
     if let Some(e) = host.python_engine() {
         return Ok(e);
     }
@@ -310,7 +301,7 @@ pub async fn run_in_app(host: &Arc<dyn Host>, run: AppRun) -> Result<Report, Ipc
         IpcError::new(ErrorCode::Unavailable, "the Python feature is not running")
     })?;
     if run.network {
-        if let Some(why) = online_refusal(engine.settings.network) {
+        if let Some(why) = online_refusal(engine.settings.network, || engine.mode()) {
             return Err(IpcError::new(ErrorCode::Unavailable, why));
         }
     }
@@ -329,6 +320,8 @@ pub async fn run_in_app(host: &Arc<dyn Host>, run: AppRun) -> Result<Report, Ipc
         Some(l) => crate::features::scope::CancelToken::child_of(&[spawner.token(), &l.token]),
         None => spawner.token().child(),
     };
+    // not an agent's child: the Python feature has no agents' identity, and each program of the run is
+    // started in the run's own sandbox (`run::exec`)
     let spawner = spawner.with_token(token.clone());
     let mut stop = StopOnDrop(Some(token.clone()));
     let host = Arc::clone(host);
@@ -442,15 +435,27 @@ mod online_tests {
 
     #[test]
     fn the_card_note_and_the_refusal_are_one_decision() {
-        for (on, why) in [(false, Some(OnlineUnavailable::SettingOff)), (true, None)] {
-            assert_eq!(online_unavailable(on), why);
-            assert_eq!(online_refusal(on).is_some(), why.is_some());
-            assert_eq!(online_blocked_note(on).is_some(), why.is_some());
+        let less = Mode::OfflineOnly("the reason".into());
+        let none = Mode::Nothing("x".into());
+        let setting = Some("Settings > Agent > Python");
+        for (on, mode, why) in [
+            (true, &Mode::Online, None),
+            (true, &less, Some("the reason")),
+            // no sandbox: the run's own refusal says so
+            (true, &none, None),
+            // the setting comes first
+            (false, &Mode::Online, setting),
+            (false, &less, setting),
+            (false, &none, setting),
+        ] {
+            let mode = || mode.clone();
+            for said in [online_refusal(on, mode), online_blocked_note(on, mode)] {
+                assert_eq!(said.is_some(), why.is_some(), "{on} {:?}", mode());
+                assert!(said.unwrap_or_default().contains(why.unwrap_or_default()));
+            }
         }
-        assert!(online_refusal(false).unwrap().contains("Settings > Agent"));
-        assert!(online_blocked_note(false)
-            .unwrap()
-            .contains("Settings > Agent"));
+        // and asks the machine nothing
+        assert!(online_refusal(false, || panic!("asked the machine")).is_some());
     }
 }
 

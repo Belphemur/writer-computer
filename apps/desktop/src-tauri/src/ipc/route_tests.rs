@@ -218,6 +218,8 @@ impl ChatHandle for Chat {
 struct App {
     a: Arc<Chat>,
     b: Arc<Chat>,
+    /// What a server holds its agents with.
+    identity: Option<crate::spawn_identity::SpawnIdentity>,
 }
 
 impl Host for App {
@@ -231,6 +233,9 @@ impl Host for App {
         true
     }
     fn command_panicked(&self, _: Option<&'static str>) {}
+    fn spawn_identity(&self) -> Option<crate::spawn_identity::SpawnIdentity> {
+        self.identity.clone()
+    }
     fn open_vault_window<'a>(
         &'a self,
         _: &'a Path,
@@ -298,6 +303,16 @@ fn call_with(
     shell_open: bool,
     args: impl Fn(&Chat, &Chat) -> Value,
 ) -> Call {
+    call_held(origin, shell_open, None, args)
+}
+
+/// [`call_with`] on a server that holds its agents `by` a confinement.
+fn call_held(
+    origin: impl Into<super::registry::Origin>,
+    shell_open: bool,
+    by: Option<crate::agent_confinement::Confinement>,
+    args: impl Fn(&Chat, &Chat) -> Value,
+) -> Call {
     let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
     let (a, b) = (
         chat("chat-a", &root, shell_open),
@@ -305,7 +320,13 @@ fn call_with(
     );
     let mut args = args(&a, &b);
     let routing = super::registry::take_routing(&mut args);
-    let host: Arc<dyn Host> = Arc::new(App { a, b });
+    let identity = by.map(|by| {
+        let data = root.join("data");
+        let mut identity = crate::spawn_identity::tests_support::host_identity(&data);
+        identity.rule.by = by;
+        identity
+    });
+    let host: Arc<dyn Host> = Arc::new(App { a, b, identity });
     Call {
         host,
         vault: Some(Vault { root, open: true }),
@@ -423,6 +444,39 @@ fn the_route_is_told_from_the_key_the_shells_is_served_only_while_the_mcp_server
             |a, _| json!({"chat": "chat-a", CHAT_KEY_ARG: a.keys.shell, "route": "mcp"}),
         );
         assert_eq!(c.chat().is_ok(), open, "a client cannot claim a route");
+    }
+}
+
+/// On a server bubblewrap stands between the backend and what it starts, so its server's process is two
+/// levels deeper there, and no deeper anywhere else. Who is in no tree of the chat's stays outside.
+#[test]
+fn a_call_may_come_from_as_much_deeper_as_the_confinement_is() {
+    use crate::agent_confinement::Confinement;
+    let held = |by: Option<Confinement>, peer: u32| {
+        let dir = launcher_file();
+        let peer = testkit::peer(Some(peer), &dir);
+        let args = |a: &Chat, _: &Chat| json!({"chat": "chat-a", CHAT_KEY_ARG: a.keys.agent});
+        call_held(peer, true, by, args).chat().is_ok()
+    };
+    let bubblewrap = || {
+        Some(Confinement::Bubblewrap {
+            tool: "/usr/bin/bwrap".into(),
+        })
+    };
+    // the peer two levels below the backend, with the key of the agent's own route
+    let deeper = testkit::SHELL_PEER;
+    for by in [
+        None,
+        Some(Confinement::None),
+        Some(Confinement::Landlock { scoped: true }),
+    ] {
+        assert!(held(by.clone(), testkit::AGENT_PEER), "{by:?}");
+        assert!(!held(by.clone(), deeper), "{by:?}");
+    }
+    assert!(held(bubblewrap(), testkit::AGENT_PEER));
+    assert!(held(bubblewrap(), deeper));
+    for outside in [testkit::OUTSIDER, testkit::OTHER_AGENT_PEER] {
+        assert!(!held(bubblewrap(), outside), "{outside}");
     }
 }
 
@@ -583,7 +637,11 @@ fn a_running_plugin_call_is_served_once_and_the_second_is_refused() {
     let (a, b) = (chat("chat-a", &root, false), chat("chat-b", &root, false));
     b.running("ses_b", "call-7");
     let key = b.keys.agent.clone();
-    let host: Arc<dyn Host> = Arc::new(App { a, b });
+    let host: Arc<dyn Host> = Arc::new(App {
+        a,
+        b,
+        identity: None,
+    });
     let make = || {
         make_call(
             host.clone(),
@@ -639,7 +697,11 @@ fn a_plugin_skill_write_with_files_is_served_once_from_its_json_string_part() {
         }),
     );
     let key = b.keys.agent.clone().unwrap();
-    let host: Arc<dyn Host> = Arc::new(App { a, b });
+    let host: Arc<dyn Host> = Arc::new(App {
+        a,
+        b,
+        identity: None,
+    });
     let make = || {
         let mut args = json!({
             SESSION_ARG: "ses_b", CALL_ARG: "call-7", CHAT_KEY_ARG: key,
@@ -679,7 +741,11 @@ fn a_call_refused_for_another_reason_is_not_spent() {
     let (a, b) = (chat("chat-a", &root, false), chat("chat-b", &root, false));
     b.running("ses_b", "call-7");
     let key = b.keys.agent.clone();
-    let host: Arc<dyn Host> = Arc::new(App { a, b });
+    let host: Arc<dyn Host> = Arc::new(App {
+        a,
+        b,
+        identity: None,
+    });
     let mk = |peer: u32| {
         make_call(
             host.clone(),
@@ -717,7 +783,11 @@ fn the_routing_is_the_envelope_and_reserved_keys_in_arguments_open_nothing() {
     let root = tempfile::tempdir().unwrap().keep().canonicalize().unwrap();
     let (a, b) = (chat("chat-a", &root, true), chat("chat-b", &root, true));
     let key = a.keys.agent.clone().unwrap();
-    let host: Arc<dyn Host> = Arc::new(App { a, b });
+    let host: Arc<dyn Host> = Arc::new(App {
+        a,
+        b,
+        identity: None,
+    });
     let dir = launcher_file();
     let peer = testkit::peer(Some(testkit::AGENT_PEER), &dir);
     let c = Call {
@@ -823,7 +893,11 @@ fn a_shell_call_while_the_tools_are_starting_is_told_to_try_again() {
     a.starting.store(true, Ordering::SeqCst);
     let b = chat("chat-b", &root, false);
     let key = a.keys.shell.clone();
-    let host: Arc<dyn Host> = Arc::new(App { a, b });
+    let host: Arc<dyn Host> = Arc::new(App {
+        a,
+        b,
+        identity: None,
+    });
     let c = make_call(
         host,
         root,

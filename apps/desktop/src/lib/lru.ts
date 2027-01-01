@@ -1,11 +1,15 @@
 /** Small bounded most-recently-used cache. A `get` refreshes recency; once
- *  `limit` is exceeded the least recently used entry is evicted. Shared by the
+ *  `limit` is exceeded the least recently used entry is evicted. The limit counts
+ *  entries, or what `weigh` says of each. Shared by the
  *  mermaid, math, and HTML-block renderers so widgets can paint synchronously
  *  in `toDOM` with repeat renders costing a map lookup (see docs/editor.md). */
 export class LruCache<V> {
   private readonly map = new Map<string, V>();
 
-  constructor(private readonly limit: number) {}
+  constructor(
+    private readonly limit: number,
+    private readonly weigh: (value: V) => number = () => 1,
+  ) {}
 
   get(key: string): V | undefined {
     const value = this.map.get(key);
@@ -18,9 +22,11 @@ export class LruCache<V> {
   set(key: string, value: V): void {
     if (this.map.has(key)) this.map.delete(key);
     this.map.set(key, value);
-    while (this.map.size > this.limit) {
-      const oldest = this.map.keys().next().value;
-      if (oldest === undefined) break;
+    let weight = 0;
+    for (const kept of this.map.values()) weight += this.weigh(kept);
+    for (const [oldest, kept] of this.map) {
+      if (weight <= this.limit) break;
+      weight -= this.weigh(kept);
       this.map.delete(oldest);
     }
   }

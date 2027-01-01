@@ -1087,17 +1087,11 @@ impl AgentSessions {
         };
         // What the features on tell every agent about their tools and the shell commands those
         // tools replace (ADR 2026-12-01), read once per session start.
-        // Nothing is told of tools this backend is not offered here.
-        let cut_off = crate::cli::mcp::cut_off(
-            crate::features::HostKind::running(),
-            backend.mcp().native_chat_bound(),
-        );
         let guidance = if mcp.is_some() {
             self.shared.ports.guidance().guidance()
         } else {
             Guidance::default()
-        }
-        .for_agent(cut_off);
+        };
         let mcp = mcp.map(|w| {
             // the shell is the route when Claude's `init` says Writer's server is not connected:
             // the forms its note names are the tools in force now, read off any lock
@@ -1119,7 +1113,6 @@ impl AgentSessions {
             p.root.clone(),
             cwd.to_path_buf(),
             &guidance,
-            cut_off,
         )
         // the user's saved "Always allow" rules for this chat's project (Writer's own store, both
         // backends); they are asked after the decision, never before
@@ -1224,6 +1217,7 @@ impl AgentSessions {
                 skills,
                 user_skills,
                 denied_skills,
+                mcp_servers: None,
                 shell_gate: Some(shell_gate),
                 origin: p.origin,
                 settings,
@@ -1265,6 +1259,7 @@ impl AgentSessions {
             skills: Vec::new(),
             user_skills: None,
             denied_skills: Vec::new(),
+            mcp_servers: None,
             shell_gate: None,
             origin: SessionOrigin::Desktop,
             settings,
@@ -1480,6 +1475,7 @@ impl AgentSessions {
             skills: Vec::new(),
             user_skills: None,
             denied_skills: Vec::new(),
+            mcp_servers: None,
             shell_gate: None,
             origin: SessionOrigin::Desktop,
             settings: req.settings.clone(),
@@ -2320,23 +2316,30 @@ impl AgentSessions {
     /// Chats in the middle of a turn (starting, running, waiting for a permission, cancelling or
     /// reconnecting): what turning the agent off would cut short. An idle chat is not counted.
     pub fn working_total(&self) -> usize {
-        use AgentSessionState::{AwaitingPermission, Cancelling, Reconnecting, Running, Starting};
-        self.shared
-            .all()
-            .iter()
-            .filter(|s| {
-                matches!(
-                    s.state(),
-                    Starting | Running | AwaitingPermission | Cancelling | Reconnecting
-                )
-            })
-            .count()
+        let all = self.shared.all();
+        all.iter().filter(|s| in_a_turn(s.state())).count()
+    }
+
+    /// How many chats of `backend` are in the middle of a turn, or about to be: a process that starts
+    /// or a message that waits counts too.
+    pub fn working_on(&self, backend: &str) -> usize {
+        let works = |s: &Arc<Session>| in_a_turn(s.state()) || s.is_working();
+        let of_it = |s: &&Arc<Session>| s.backend().id == backend && works(s);
+        self.shared.all().iter().filter(of_it).count()
     }
 
     /// Processes the agent's own manager holds (the census of a stopped feature must read zero).
     pub fn process_count(&self) -> usize {
         self.shared.procs.active()
     }
+}
+
+fn in_a_turn(state: AgentSessionState) -> bool {
+    use AgentSessionState::{AwaitingPermission, Cancelling, Reconnecting, Running, Starting};
+    matches!(
+        state,
+        Starting | Running | AwaitingPermission | Cancelling | Reconnecting
+    )
 }
 
 // ------------------------------------------------------------------------ context refs
@@ -2557,6 +2560,10 @@ mod tests {
     }
 
     impl crate::agent::backend::BackendOps for RecordingOps {
+        fn label(&self) -> &'static str {
+            "A test"
+        }
+
         fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
             crate::agent::backend::SettingKeys::of_a_test()
         }

@@ -2,6 +2,7 @@
 // (`shared/agent-mcp/vectors.json`, src-tauri/src/agent/mcp_menu.rs).
 import { describe, expect, it } from "vite-plus/test";
 import vectors from "@shared/agent-mcp/vectors.json";
+import { MCP_STATE_WORDS } from "@/lib/mcp-state";
 import { mcpNeedsAttention } from "@features/agent/web/lib/mcp-status";
 import type { McpState } from "@features/agent/web/ipc";
 import { isModelEnabled } from "@/lib/features/agent-backends";
@@ -48,6 +49,7 @@ describe("the switch rule", () => {
   it("settles the states Rust settles", () => {
     for (const c of vectors.settled) {
       expect(!mcpNeedsAttention(c.state as McpState), c.state).toBe(c.settled);
+      expect(MCP_STATE_WORDS.has(c.state), c.state).toBe(true);
     }
   });
 

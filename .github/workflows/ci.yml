@@ -226,6 +226,12 @@ jobs:
         run: |
           sh packaging/docker/verify-container.sh --self-check
           sh packaging/docker/verify-container.sh --programs writer-server:runtime
+      - name: A Python script runs in its sandbox
+        if: steps.paths.outputs.image == 'true'
+        run: |
+          # Ubuntu keeps an ordinary user from a namespace of its own; a server there runs scripts offline
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sh packaging/docker/verify-container.sh --sandbox writer-server:runtime
 
   # The e2e smoke runs against the real WebKitGTK under a virtual display, on its own debug
   # build with the WebDriver server (not the bundles' release build), so it needs none of them.

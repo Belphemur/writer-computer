@@ -71,6 +71,16 @@ impl Confinement {
         }
     }
 
+    /// How many processes it puts between the server and an agent's program: bubblewrap itself and
+    /// the first process of its namespace. What says how far below the backend a call may come from
+    /// (`ipc::registry`) adds them.
+    pub fn levels(&self) -> usize {
+        match self {
+            Self::Bubblewrap { .. } => 2,
+            Self::Landlock { .. } | Self::None => 0,
+        }
+    }
+
     /// Can an agent still connect to a bus at `address`?
     fn reaches(&self, address: Option<&str>) -> bool {
         address.is_some_and(|a| match self {
@@ -117,6 +127,12 @@ impl Rule {
     /// [`Confinement::label`] of this server.
     pub fn label(&self) -> String {
         self.by.label(self.bus.as_deref())
+    }
+
+    /// Can an agent of this server, or what stands in the same sandbox with the network (an install of
+    /// the Python sandbox), still connect to the bus of the secret store?
+    pub fn reaches_bus(&self) -> bool {
+        self.by.reaches(self.bus.as_deref())
     }
 
     /// The command an agent child starts with: `program`, or bubblewrap in front of it. The caller
@@ -192,17 +208,9 @@ impl Rule {
     /// Landlock only allows, so the rule is what is left when the protected folders are taken away:
     /// every entry beside them, at each level above one. Read at every start: a folder may be new.
     fn landlock(&self, scoped: bool) -> ll::Plan {
-        let canonical = |paths: &[PathBuf]| here(paths).map(|(p, _)| p).collect::<Vec<_>>();
-        let (protected, read_only) = (canonical(&self.protected), canonical(&self.read_only));
-        let mut read_write = Vec::new();
-        allowed(
-            Path::new("/"),
-            &[&protected[..], &read_only[..]].concat(),
-            &mut read_write,
-        );
         ll::Plan {
-            read: read_only,
-            read_write,
+            read: here(&self.read_only).map(|(p, _)| p).collect(),
+            read_write: beside(&[&self.protected[..], &self.read_only[..]].concat()),
             deny_network: false,
             scoped,
         }
@@ -210,12 +218,21 @@ impl Rule {
 }
 
 /// The paths that exist, resolved, and whether each is a folder.
-fn here(paths: &[PathBuf]) -> impl Iterator<Item = (PathBuf, bool)> + '_ {
+pub(crate) fn here(paths: &[PathBuf]) -> impl Iterator<Item = (PathBuf, bool)> + '_ {
     paths.iter().filter_map(|p| {
         let real = p.canonicalize().ok()?;
         let dir = real.is_dir();
         Some((real, dir))
     })
+}
+
+/// Everything of the machine beside `paths`: every entry that holds none of them, at each level above
+/// one.
+pub(crate) fn beside(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let except: Vec<PathBuf> = here(paths).map(|(p, _)| p).collect();
+    let mut out = Vec::new();
+    allowed(Path::new("/"), &except, &mut out);
+    out
 }
 
 /// The entries of `dir` that hold none of `except`, going down only where one does. A link is left
@@ -307,7 +324,11 @@ mod tests {
     }
 
     fn folders() -> (tempfile::TempDir, Rule) {
-        let tmp = tempfile::tempdir().unwrap();
+        folders_in(&std::env::temp_dir())
+    }
+
+    fn folders_in(parent: &Path) -> (tempfile::TempDir, Rule) {
+        let tmp = tempfile::tempdir_in(parent).unwrap();
         let root = tmp.path().canonicalize().unwrap();
         for dir in ["writer", "pass/store", "agents/shared", "agents/home"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
@@ -460,6 +481,91 @@ mod tests {
                 std::fs::read_to_string(root.join("agents/shared/rules")).unwrap(),
                 "rules"
             );
+        }
+    }
+
+    /// What the Python sandbox starts under the same kernel is held no less: an install, which has the
+    /// network, and a script reach neither the folders, the bus nor the server's process. Under
+    /// Landlock with no scope (before Linux 6.12) a server installs nothing (`run::NO_INSTALL`), and a
+    /// script can still signal.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_script_and_an_install_reach_neither_the_folders_nor_the_bus() {
+        use crate::pysandbox::{Bubblewrap, Landlock, Policy, Reads, Sandbox};
+        let find = |n: &str| crate::plugin_env::which(n).ok().flatten();
+        let mut all: Vec<(Box<dyn Sandbox>, Confinement)> = Vec::new();
+        if let Confinement::Bubblewrap { tool } = Confinement::detect(Os::Linux, &find) {
+            all.push((
+                Box::new(Bubblewrap { tool: tool.clone() }),
+                Confinement::Bubblewrap { tool },
+            ));
+        }
+        if ll::check().is_ok() {
+            all.push((Box::new(Landlock), landlock(ll::kernel_scopes())));
+        }
+        if all.is_empty() {
+            return tests_support::skip("neither bubblewrap nor Landlock");
+        }
+        for (sandbox, by) in all {
+            // not in `/tmp`, which a run has for itself: it would see none of this with no rule at all
+            let (_tmp, rule) = folders_in(Path::new("/var/tmp"));
+            let root = rule.protected[0].parent().unwrap().to_path_buf();
+            let address = by.bus_address(&rule.protected[0]);
+            let (kind, name) = address
+                .strip_prefix("unix:")
+                .unwrap()
+                .split_once('=')
+                .unwrap();
+            let _bus = listen(kind, name);
+            let connect = match kind {
+                "abstract" => format!("\\0{name}"),
+                _ => name.to_string(),
+            };
+            let script = format!(
+                "cat {r}/writer/secrets.json {r}/agents/shared/rules; \
+                 python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"{connect}\"); print(\"CONNECTED\")'; \
+                 kill -0 {pid} && echo SIGNALLED; echo END",
+                r = root.display(),
+                pid = std::process::id(),
+            );
+            let but = rule.protected.clone();
+            let home = root.join("agents/home");
+            let install = Policy {
+                network: true,
+                writes: vec![home.clone()],
+                ..Policy::new(Reads::Everything { but }, home.clone())
+            };
+            let run = Policy {
+                writes: vec![home.clone()],
+                ..Policy::new(Reads::Only(vec![]), home)
+            };
+            for (what, policy) in [("install", install), ("script", run)] {
+                let args = ["-c".into(), script.clone().into()];
+                let wrapped = sandbox.wrap(&policy, Path::new("/bin/sh"), &args).unwrap();
+                let mut cmd = Command::new(&wrapped.program);
+                crate::host_env::apply(&mut cmd);
+                cmd.args(&wrapped.args).current_dir(&policy.cwd);
+                if let Some(plan) = &wrapped.confine {
+                    ll::confine(&mut cmd, plan).unwrap();
+                }
+                let out = cmd.output().unwrap();
+                let text = String::from_utf8_lossy(&out.stdout);
+                let why = String::from_utf8_lossy(&out.stderr);
+                assert!(text.contains("END"), "{by:?} {what}: {text} {why}");
+                assert_eq!(
+                    text.contains("rules"),
+                    what == "install",
+                    "{by:?} {what}: {why}"
+                );
+                assert!(!text.contains("SECRET"), "{by:?} {what}: {text}");
+                let old_kernel = by == landlock(false);
+                if !(old_kernel && what == "install") {
+                    assert!(!text.contains("CONNECTED"), "{by:?} {what}: {text}");
+                }
+                if !old_kernel {
+                    assert!(!text.contains("SIGNALLED"), "{by:?} {what}: {text}");
+                }
+            }
         }
     }
 

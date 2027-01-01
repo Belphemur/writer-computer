@@ -31,6 +31,12 @@
       "server_secrets_delete",
       "server_secrets_send_open",
       "server_secrets_import_open",
+      "server_mcp_read",
+      "server_mcp_view",
+      "server_mcp_check",
+      "server_mcp_enter",
+      "server_mcp_send",
+      "server_mcp_close",
       "server_forward_login",
       "server_login_stop",
       "server_login_input",
@@ -51,6 +57,10 @@
       "server_chat_action",
       "server_chat_card_view",
       "server_chat_card_answer",
+      "server_chat_send",
+      "server_chat_send_cancel",
+      "server_chat_file_stamps",
+      "server_chat_picture",
       "server_ownership_take",
       "server_ownership_take_cancel",
       "server_move_chat_to_host",
@@ -79,6 +89,7 @@
       "server:login-finished",
       "server:follow-event",
       "server:follow-resync",
+      "server:chat-send-progress",
       "server:connection-status",
       "server:start-progress",
       "server:remote-progress",
@@ -86,7 +97,7 @@
       "server:chat-returned",
       "server:hosts-changed"
     ],
-    "hooks": ["start"]
+    "hooks": ["start", "onWorkspaceClose"]
   },
   "contributes": {
     "agentRemoteChats": ["server.remote-chats"],

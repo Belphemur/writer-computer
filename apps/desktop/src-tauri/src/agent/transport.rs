@@ -194,6 +194,9 @@ pub struct LaunchConfig {
     /// Global skills the backend would load by itself and Writer does not hand over (switched off
     /// or invalid): names, for a backend that can refuse them (OpenCode's `skill` deny rules).
     pub denied_skills: Vec<String>,
+    /// How the chat is handed the MCP servers a desktop gave this server (`McpServersPort`); `None` on
+    /// the desktop. Set at each start, with their values in `injected_env` of that start alone.
+    pub mcp_servers: Option<super::mcp_wiring::Launch>,
     /// The decision about every shell call (`shell_gate`), asked by the backend's own pre-run seam
     /// (Claude's `PreToolUse` hook, OpenCode's plugin). `None` in tests with no gate.
     pub shell_gate: Option<super::shell_gate::ShellGate>,

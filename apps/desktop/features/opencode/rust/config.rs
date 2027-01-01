@@ -42,7 +42,7 @@ use crate::cli::mcp::SERVER_NAME;
 use crate::fs_entry::{self, LinkTarget};
 use crate::vault_ops;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -314,6 +314,9 @@ pub struct Overrides {
     /// Every server name seen in the user's config or listed by the server. Each one that is not
     /// on gets a placeholder (a global `allow` policy of the user cannot start it).
     pub mcp_known: Vec<String>,
+    /// The servers a desktop gave this server that are on, each with its entry
+    /// (`mcp_servers::entry`): references only, no value. Empty on the desktop.
+    pub mcp_given: BTreeMap<String, Value>,
     /// Agents of the user's config (found by the server): disabled by name, as the built-in ones
     /// are ([`BUILT_IN_AGENTS`] is the seed of the set).
     pub foreign_agents: Vec<String>,
@@ -433,6 +436,9 @@ pub fn overrides(mut doc: Value, o: &Overrides) -> Value {
         .map(|m| m.entry("servers").or_insert_with(|| json!({})))
         .and_then(Value::as_object_mut)
     {
+        for (name, entry) in &o.mcp_given {
+            servers.insert(name.clone(), entry.clone());
+        }
         for name in &o.mcp_known {
             if name != SERVER_NAME && !on.contains(&server_key(name)) {
                 servers.entry(name.clone()).or_insert_with(placeholder);
@@ -488,14 +494,18 @@ pub struct ConfigNames {
     pub foreign_mcp_policy: bool,
 }
 
+/// Is `doc` of the list the file at `own`?
+pub(super) fn is_own_document(doc: &Value, own: &Path) -> bool {
+    doc["path"].as_str().is_some_and(|p| {
+        let (a, b) = (Path::new(p), own);
+        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
+    })
+}
+
 /// Reads [`ConfigNames`] from the reply (a bare array of documents, or `{data: [...]}`). Writer's
 /// own document is the one whose `path` is `own` (`settings.config_file`); an `mcp.use` policy in
 /// any other document is the user's, whatever it says.
 pub fn config_names(reply: &Value, own: &Path) -> ConfigNames {
-    let same = |p: &str| {
-        let (a, b) = (Path::new(p), own);
-        a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(x), Ok(y)) if x == y)
-    };
     let docs = reply.get("data").unwrap_or(reply).as_array();
     let mut names = BTreeSet::new();
     let mut foreign = false;
@@ -504,8 +514,7 @@ pub fn config_names(reply: &Value, own: &Path) -> ConfigNames {
         if let Some(servers) = info["mcp"]["servers"].as_object() {
             names.extend(servers.keys().cloned());
         }
-        let writers = doc["path"].as_str().is_some_and(same);
-        foreign |= !writers
+        foreign |= !is_own_document(doc, own)
             && info["policies"]
                 .as_array()
                 .into_iter()
@@ -540,7 +549,7 @@ pub struct ConfigInput<'a> {
 }
 
 /// Merges `from` into `into`: objects key by key, anything else replaced.
-fn merge(into: &mut Value, from: Value) {
+pub(super) fn merge(into: &mut Value, from: Value) {
     match (into, from) {
         (Value::Object(a), Value::Object(b)) => {
             for (k, v) in b {

@@ -255,6 +255,7 @@ pub struct HostCheck {
     pub gateway: GatewayStatus,
     /// As [`HostInfo`] has them.
     pub confinement: Option<String>,
+    pub python: Option<String>,
     pub safe_mode: bool,
     pub crash_disabled: Vec<String>,
 }
@@ -270,6 +271,7 @@ impl HostCheck {
             agents: Vec::new(),
             gateway: GatewayStatus::default(),
             confinement: None,
+            python: None,
             safe_mode: false,
             crash_disabled: Vec::new(),
         }
@@ -636,7 +638,7 @@ impl Target {
         )
     }
 
-    fn call_typed<T: serde::de::DeserializeOwned, A: Serialize>(
+    pub(super) fn call_typed<T: serde::de::DeserializeOwned, A: Serialize>(
         &self,
         limit: Duration,
         cmd: &str,
@@ -742,6 +744,7 @@ pub async fn server_test_connection<R: Runtime>(
                     agents: info.agents,
                     gateway: info.gateway,
                     confinement: info.confinement,
+                    python: info.python,
                     safe_mode: info.safe_mode,
                     crash_disabled: info.crash_disabled,
                 })
@@ -1575,6 +1578,20 @@ pub(crate) const RUN_TMPFS: &str = "/run:exec";
 /// as root and hands `writer serve` the descriptor (`--git-key-fd`).
 pub(crate) const GIT_KEY_TARGET: &str = "/run/writer-mounts/git-key";
 
+/// What lets an agent's sandbox start in the container (bubblewrap, for its Python and around the
+/// agent itself): Docker's own rules forbid an unprivileged user to make one. The seven system calls it
+/// needs; all of `/proc`, which the sandbox then hides from what runs in it; and no AppArmor profile,
+/// since Docker's refuses every mount (Debian, Ubuntu; elsewhere the option changes nothing).
+pub(crate) const SANDBOX_OPTIONS: [&str; 3] = [
+    "seccomp=/dev/stdin",
+    "systempaths=unconfined",
+    "apparmor=unconfined",
+];
+/// The first of [`SANDBOX_OPTIONS`]: Docker's own profile with those calls. The `docker` program reads
+/// it where it runs, so it is given on its input ([`Docker::run_server`]): a file would have to be
+/// where a `docker` in a sandbox of its own (snap) can read it.
+const SECCOMP_PROFILE: &str = include_str!("../../../../../packaging/docker/seccomp.json");
+
 impl ContainerRun<'_> {
     pub fn args(&self) -> Vec<String> {
         let store::RunShape {
@@ -1616,6 +1633,9 @@ impl ContainerRun<'_> {
         .into_iter()
         .map(str::to_string)
         .collect();
+        for option in SANDBOX_OPTIONS {
+            args.extend(["--security-opt".into(), option.into()]);
+        }
         args.extend(mount(vault_source, "/data/vault"));
         if let Some(source) = secrets_source {
             args.extend(mount(source, SECRETS_TARGET));
@@ -2139,6 +2159,16 @@ impl Docker {
         ];
         pinned.extend_from_slice(args);
         docker_run_until(&pinned, limit, &self.stop)
+    }
+
+    /// The one `docker run` of a server.
+    pub(super) fn run_server(
+        &self,
+        server: &ContainerRun<'_>,
+        limit: Duration,
+    ) -> Result<crate::process_run::Output, AppError> {
+        let limit = crate::process_run::RunOptions::new(limit).stdin(SECCOMP_PROFILE);
+        self.run(&server.args(), limit)
     }
 }
 
@@ -3103,17 +3133,17 @@ pub async fn server_start_and_pair<R: Runtime>(
             port,
             image,
         };
-        let run_args = ContainerRun {
+        let zone = this_zone();
+        let server = ContainerRun {
             container: &container,
             setup: &setup,
             data_volume: &data_volume,
             shape: &shape,
             image: &shape.image,
-            zone: this_zone().as_deref(),
-        }
-        .args();
+            zone: zone.as_deref(),
+        };
         start.progress.at(StartPhase::Start);
-        let started = match start.docker.run(&run_args, Duration::from_secs(60)) {
+        let started = match start.docker.run_server(&server, Duration::from_secs(60)) {
             Ok(out) => out,
             Err(e) => {
                 start.clean_up(&data, &setup, &e, Made::Cut, store_failed_reason);

@@ -564,6 +564,24 @@ pub trait ApprovalsPort: Send + Sync {
 struct NoApprovals;
 impl ApprovalsPort for NoApprovals {}
 
+/// The MCP servers a paired desktop gave this server (`mcp_servers`), as the process of one chat is
+/// started with them: read at each start, so a list sent since counts. Blocking.
+pub trait McpServersPort: Send + Sync {
+    /// The launch for `backend`'s servers that are `on`; `None`: there are none, or the backend takes
+    /// none at the start of a process. The values are in the variables, for that process only.
+    fn launch(
+        &self,
+        _backend: &super::backend::Backend,
+        _on: &dyn Fn(&str) -> bool,
+    ) -> Option<(super::mcp_wiring::Launch, Vec<(String, String)>)> {
+        None
+    }
+}
+
+/// Default [`McpServersPort`]: the desktop's, whose programs have the user's own servers.
+struct OwnServers;
+impl McpServersPort for OwnServers {}
+
 /// The installed ports. Managed by `AgentSessions`; cheap to clone the `Arc`s out of.
 pub struct AgentPorts {
     approvals: RwLock<Arc<dyn ApprovalsPort>>,
@@ -574,6 +592,7 @@ pub struct AgentPorts {
     shell_gate: RwLock<Arc<dyn GateSource>>,
     app_link: RwLock<Arc<dyn AppLinkPort>>,
     credentials: RwLock<Arc<dyn CredentialsPort>>,
+    mcp_servers: RwLock<Arc<dyn McpServersPort>>,
 }
 
 impl Default for AgentPorts {
@@ -587,6 +606,7 @@ impl Default for AgentPorts {
             shell_gate: RwLock::new(Arc::new(NoGateData)),
             app_link: RwLock::new(Arc::new(NoApp)),
             credentials: RwLock::new(Arc::new(NoCredentials)),
+            mcp_servers: RwLock::new(Arc::new(OwnServers)),
         }
     }
 }
@@ -657,6 +677,14 @@ impl AgentPorts {
 
     pub fn set_credentials(&self, port: Arc<dyn CredentialsPort>) {
         *self.credentials.write() = port;
+    }
+
+    pub fn mcp_servers(&self) -> Arc<dyn McpServersPort> {
+        Arc::clone(&self.mcp_servers.read())
+    }
+
+    pub fn set_mcp_servers(&self, port: Arc<dyn McpServersPort>) {
+        *self.mcp_servers.write() = port;
     }
 }
 

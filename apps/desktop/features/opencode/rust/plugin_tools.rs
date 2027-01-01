@@ -16,8 +16,7 @@
 //! the arguments as JSON on standard input, and hands the output back. The schema of each tool is
 //! the one the MCP server lists (`cli::mcp::input_schema`). Pure except [`ensure`].
 //!
-//! On a Writer server the chat-bound tools have no way to the host (`cli::mcp::cut_off`): the plugin
-//! declares none there, has no key, and keeps its hooks (the shell gate's and the permission one).
+//! It is the same on a Writer server, whose host opens the app's socket for it (`serve::host`).
 //!
 //! The plugin is a folder, `<app data>/opencode/<vault id>.tools/` (on a server below the folder the
 //! agents only read, `ChildFiles`), of one file, `server.js` (the
@@ -81,12 +80,15 @@ pub struct ToolNames<'a> {
 }
 
 /// The text of `server.js`. `command` is the `writer` launcher and its leading `vault=<root>`
-/// argument (what Writer's own MCP server entry starts with), `tools` are [`entries`].
+/// argument (what Writer's own MCP server entry starts with), `tools` are [`entries`]. `asks_shell`:
+/// no saved rule allows a shell command, each is asked (a Writer server, whose chats decide it by
+/// their mode).
 pub fn render(
     command: &[String],
     tools: &[Value],
     key_file: &Path,
     names: &ToolNames<'_>,
+    asks_shell: bool,
 ) -> String {
     let json = |v: &Value| serde_json::to_string_pretty(v).expect("a JSON value is text");
     format!(
@@ -104,6 +106,7 @@ const SHELL_TOOL = {shell_tool};
 const CODEMODE_TOOL = {codemode_tool};
 const EDIT_ACTION = {edit_action};
 const API_ACTION = {api_action};
+const ASKS_SHELL = {asks_shell};
 
 // `writer tool`: the registry's own validation, feature gate and handler. The arguments go in as
 // JSON on standard input; the output is the tool's text, a failure its error line.
@@ -189,14 +192,16 @@ async function sessionDirectory(ctx, sessionID) {{
   return typeof dir === "string" && dir.startsWith("/") ? dir : undefined;
 }}
 
-// Two rules no permission rule may lift, a saved one or a session's own included (this hook has the
+// Rules no permission rule may lift, a saved one or a session's own included (this hook has the
 // last word on what the rules say; probed: `fixtures/global-c15-api-and-shell-gate.json`):
 //
 // - a project's start command is a shell command no hook sees when a new worktree runs it, so the one
 //   route that sets it is refused: it would run anything past the shell gate;
 // - creating a worktree runs that command. OpenCode files it under `edit` with the project's folder
 //   as the file, so a saved "always edit" would allow it: it is asked, and Writer answers or shows
-//   what it is.
+//   what it is;
+// - on a Writer server (ASKS_SHELL) every shell command is asked: whether one may run is the mode of
+//   its chat, which Writer knows and a rule saved in another chat does not.
 const SETS_START_COMMAND = /^PATCH \/api\/project(\/|$)/;
 const CREATES_WORKTREE = {worktree_route};
 const START_COMMAND_REFUSED = "Writer keeps a project's settings to the user: its start command would run unchecked";
@@ -215,6 +220,7 @@ async function judge(ctx, event) {{
     return;
   }}
   if (event.effect !== "allow") return;
+  if (ASKS_SHELL && event.action === SHELL_TOOL) event.effect = "ask";
   if (event.action === API_ACTION && resources.includes(CREATES_WORKTREE)) event.effect = "ask";
   if (event.action !== EDIT_ACTION) return;
   const dir = await sessionDirectory(ctx, event.sessionID);
@@ -289,6 +295,7 @@ export default {{
         edit_action = json(&json!(names.edit)),
         api_action = json(&json!(API_ACTION)),
         worktree_route = json(&json!(WORKTREE_ROUTE)),
+        asks_shell = asks_shell,
     )
 }
 
@@ -542,7 +549,7 @@ mod tests {
         crate::agent::golden_tests::check_file(
             &crate::features::opencode::events_tests::feature_dir().join("goldens/plugin"),
             "server.js",
-            &render(&command(), &tools, &key_file(), &NAMES),
+            &render(&command(), &tools, &key_file(), &NAMES, false),
         );
     }
 
@@ -571,6 +578,7 @@ mod tests {
             &[],
             &dir.path().join("tool-key"),
             &NAMES,
+            false,
         );
         std::fs::write(dir.path().join("plugin.mjs"), text).unwrap();
         std::fs::write(
@@ -725,8 +733,6 @@ console.log(JSON.stringify([
         let project = dir.path().join("project");
         std::fs::create_dir_all(project.join("sub")).unwrap();
         std::fs::write(project.join("note.md"), "x").unwrap();
-        let text = render(&command(), &[], &dir.path().join("tool-key"), &NAMES);
-        std::fs::write(dir.path().join("plugin.mjs"), text).unwrap();
         std::fs::write(
             dir.path().join("run.mjs"),
             r#"
@@ -762,25 +768,44 @@ console.log(JSON.stringify(out));
             ("edit", "note.md", "allow", "allow"),
             ("edit", "new.md", "allow", "allow"),
             ("edit", ".", "deny", "deny"),
-            ("shell", ".", "allow", "allow"),
         ];
-        let given: Vec<_> = cases.iter().map(|(a, r, e, _)| json!([a, r, e])).collect();
-        let out = std::process::Command::new(&node)
-            .arg("run.mjs")
-            .arg(&project)
-            .arg(Value::Array(given).to_string())
-            .current_dir(dir.path())
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let got: Vec<(String, Option<String>)> = serde_json::from_slice(&out.stdout).unwrap();
-        for ((action, resource, effect, want), (is, message)) in cases.iter().zip(&got) {
-            assert_eq!(is, want, "{action} {resource} {effect}");
-            assert_eq!(message.is_some(), *want == "deny" && *effect != "deny");
+        // a saved rule for the shell is the user's on a desktop; on a server the chat's mode decides
+        for (server, shell) in [(false, "allow"), (true, "ask")] {
+            let text = render(
+                &command(),
+                &[],
+                &dir.path().join("tool-key"),
+                &NAMES,
+                server,
+            );
+            std::fs::write(dir.path().join("plugin.mjs"), text).unwrap();
+            let cases: Vec<_> = cases
+                .into_iter()
+                .chain([
+                    ("shell", "make all", "allow", shell),
+                    ("shell", "make all", "ask", "ask"),
+                    ("shell", "make all", "deny", "deny"),
+                ])
+                .collect();
+            let given: Vec<_> = cases.iter().map(|(a, r, e, _)| json!([a, r, e])).collect();
+            let out = std::process::Command::new(&node)
+                .arg("run.mjs")
+                .arg(&project)
+                .arg(Value::Array(given).to_string())
+                .current_dir(dir.path())
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let got: Vec<(String, Option<String>)> = serde_json::from_slice(&out.stdout).unwrap();
+            assert_eq!(got.len(), cases.len());
+            for ((action, resource, effect, want), (is, message)) in cases.iter().zip(&got) {
+                assert_eq!(is, want, "server {server}: {action} {resource} {effect}");
+                assert_eq!(message.is_some(), *want == "deny" && *effect != "deny");
+            }
         }
     }
 
@@ -804,6 +829,7 @@ console.log(JSON.stringify(out));
             &tools,
             Path::new("/a b/tool-key\"; process.exit();//"),
             &NAMES,
+            false,
         );
         // they are inside JSON strings, which JavaScript reads as data
         assert!(text.contains(r#""vault=/v\"; process.exit();//""#));
@@ -982,6 +1008,7 @@ console.log(JSON.stringify(out));
             &[tool_entry(spec, &crate::cli::Env::system())],
             &key_file(),
             &NAMES,
+            false,
         );
         for needle in [
             "`name=${name}`",
