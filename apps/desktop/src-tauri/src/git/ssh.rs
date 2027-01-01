@@ -1,24 +1,29 @@
 //! A headless host's own way over SSH (ADR 2026-12-30 "sync a server's vault over SSH with a deploy
-//! key", with its note of 2026-12-31): the deploy key it makes or is given, the host keys the user
-//! accepted, and the `ssh` that one `git` call runs with. A desktop has none of this: there SSH is the
-//! user's own setup, untouched. Tauri-free.
+//! key", and for the key itself ADR 2027-01-01 "hand a server's deploy key to Git in memory, with no
+//! ssh-agent"): the deploy key it makes or is given, the host keys the user accepted, and the `ssh` that
+//! one `git` call runs with. A desktop has none of this: there SSH is the user's own setup, untouched.
+//! Tauri-free.
 //!
 //! **Where the private half is.** A made key is in the host's secret store ([`Slot::secret`]), a mounted
 //! one in this process's memory ([`mount`]). A new one is made in this process ([`make_key`]). None is
 //! ever a file with a name, and no agent holds one: for one call it is in a piece of memory that only
 //! the `git` of that call is given, as an open file ([`Handed`]), and `ssh` opens it through the
-//! `/proc/<pid>/fd` of the shell `git` starts it with ([`command`]). It is gone with the last of them,
-//! also when the call fails, is cut short, or this process is killed. The accepted host keys go the
-//! same way, so nobody can add one.
+//! `/proc/<pid>/fd` of the shell `git` starts it with ([`Handed::line`]). It is gone with the last of
+//! them, also when the call fails, is cut short, or this process is killed. The accepted host keys go
+//! the same way. Both are sealed: nobody changes them during a call.
 //!
 //! **Who can still reach it.** Not another user of the machine, and not an agent of the server, which
 //! runs as the server's own user: the kernel lets no confined process look into the open files of one
 //! outside, under bubblewrap (it does not see that process) and under every Landlock (it may not trace
 //! it), which is all `agent_confinement.rs` has. (A socket, such as an `ssh-agent`'s, would be safe under
 //! the first only: Landlock lets a process connect to a socket file it may not read, wherever that is.)
-//! Where nothing confines the agents, one could read the key while a call runs, as it could read the
-//! secret store. Off Linux there is no such memory, and the key is a file for the time of a call: that is
-//! a server somebody tries out on a Mac.
+//! Where nothing confines the agents, one can read the key while a call runs. So a mounted key, which
+//! may be the user's own, is not used there ([`check_mounted`]); a made one is, since it opens one
+//! repository and such an agent can read the secret store anyway.
+//!
+//! Off Linux there is no such memory, and the key is a file for the time of a call ([`Place::Folder`]):
+//! that is a server somebody tries out on a Mac. One that was killed in a call leaves the file, which
+//! the next start or call removes ([`remove_left_keys`]).
 //!
 //! **What is kept beside the repository is public** ([`Known`], `ssh.json`): the public halves, the last
 //! scan of the host's keys, the ones the user accepted, and whether the key was seen to read and write.
@@ -26,8 +31,9 @@
 //! **Checking the host is never off** ([`OPTIONS`]): `ssh` knows the accepted keys and no others.
 
 use super::remote_url::RemoteUrl;
-use super::transport::{shell_quote, Exec, Kind, TransportError, QUICK_TIMEOUT};
+use super::transport::{shell_quote, Exec, Kind, TransportError, LFS_TIMEOUT, QUICK_TIMEOUT};
 use super::{location, read_local, remove_local, write_local};
+use crate::features::secrets::SecretValue;
 use crate::process_run::{answer_limit, RunError};
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};
 use base64::Engine;
@@ -37,7 +43,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 /// Every program this file starts.
@@ -82,6 +88,9 @@ pub const MAX_KEY: u64 = 64 * 1024;
 const FILE: &str = "ssh.json";
 pub const NO_SSH: &str = "This server has no SSH client. Update it.";
 pub const NO_KEY_FILE: &str = "This server has no key file";
+const KEY_FILE_UNREADABLE: &str = "The key file could not be read";
+pub const UNCONFINED: &str = "This server's agents are not confined and could copy your key file. Use a key the server makes, or confine the agents.";
+pub const OTHER_KEY_FILE: &str = "The server has another key file now. Set it up again.";
 const NO_KEY: &str = "Make the deploy key first";
 pub const HOST_CHANGED: &str = "The host key changed. Check again.";
 
@@ -282,12 +291,19 @@ pub(super) fn is_file(name: &std::ffi::OsStr) -> bool {
 
 // ---- a mounted key ------------------------------------------------------------------------------
 
-/// What `writer serve` was given for a key file. No `Debug`: it holds the key.
+/// What `writer serve` was given for a key file.
 #[derive(Clone)]
 pub enum Mounted {
-    Key(String),
+    Key(Arc<Given>),
     /// Empty, too large, or no text.
     Unreadable,
+}
+
+/// A key the user mounted.
+pub struct Given {
+    pub secret: SecretValue,
+    /// Its public half, once `ssh-keygen` has read it.
+    public: OnceLock<String>,
 }
 
 static MOUNTED: RwLock<BTreeMap<PathBuf, Mounted>> = RwLock::new(BTreeMap::new());
@@ -303,6 +319,17 @@ pub fn mounted(root: &Path) -> Option<Mounted> {
     MOUNTED.read().get(&root).cloned()
 }
 
+/// The mounted key of the vault at `root`, when it may be used at all: the one place that says so.
+/// `confined`: the host's agents are. Where they are not, one of them can copy the key out of a call
+/// (ADR 2027-01-01), and a key file may be the user's own.
+pub fn check_mounted(root: &Path, confined: bool) -> Result<Mounted, TransportError> {
+    let key = mounted(root).ok_or_else(|| TransportError::line(NO_KEY_FILE))?;
+    match confined {
+        true => Ok(key),
+        false => Err(key_file(UNCONFINED)),
+    }
+}
+
 /// What is in a key file, as it was read from its descriptor.
 pub fn read_mounted(from: impl std::io::Read) -> Mounted {
     use std::io::Read;
@@ -310,7 +337,10 @@ pub fn read_mounted(from: impl std::io::Read) -> Mounted {
     let read = from.take(MAX_KEY + 1).read_to_end(&mut bytes);
     match String::from_utf8(bytes) {
         Ok(text) if read.is_ok() && !text.trim().is_empty() && text.len() as u64 <= MAX_KEY => {
-            Mounted::Key(text)
+            Mounted::Key(Arc::new(Given {
+                secret: SecretValue::new(text),
+                public: OnceLock::new(),
+            }))
         }
         _ => Mounted::Unreadable,
     }
@@ -360,19 +390,20 @@ fn local(e: std::io::Error) -> TransportError {
     TransportError::new(Kind::Other, "Git failed", e.kind().to_string())
 }
 
-fn bad_key() -> TransportError {
-    TransportError::new(Kind::KeyFile, "The key could not be read", String::new())
+fn key_file(line: &str) -> TransportError {
+    TransportError::new(Kind::KeyFile, line, String::new())
 }
 
 /// A private key with its last line end: without it, it is none to OpenSSH.
-fn ended(key: &str) -> String {
-    format!("{}\n", key.trim_end())
+fn ended(key: &SecretValue) -> SecretValue {
+    SecretValue::new(format!("{}\n", key.expose().trim_end()))
 }
 
 /// A text that only the programs of one call can read: the one place that says where a private key is
 /// while an OpenSSH program needs it.
 struct Handed {
-    /// Its name in the shell that starts the program.
+    /// Its name in the shell of a [`Handed::line`], and nowhere else. That shell reads it, so it is not
+    /// quoted.
     name: String,
     at: Place,
 }
@@ -380,7 +411,7 @@ struct Handed {
 enum Place {
     /// In memory, with no name of its own: an open file of this process, which no child has but the
     /// one it is given to.
-    Memory(Arc<std::fs::File>),
+    Memory(std::fs::File),
     /// In a folder that goes with this.
     Folder { _dir: Closed },
 }
@@ -391,24 +422,29 @@ impl Handed {
             #[cfg(unix)]
             return Ok(Handed {
                 name: format!("/proc/$$/fd/{}", std::os::fd::AsRawFd::as_raw_fd(&file)),
-                at: Place::Memory(Arc::new(file)),
+                at: Place::Memory(file),
             });
         }
         static TOLD: std::sync::Once = std::sync::Once::new();
         TOLD.call_once(|| {
             log::warn!(target: "git", "git: this system cannot hand a key over in memory: it is a file while it is used");
         });
+        remove_left_keys();
         Handed::in_folder(&std::env::temp_dir(), text)
     }
 
     fn in_folder(within: &Path, text: &str) -> Result<Handed, TransportError> {
         let dir = Closed(super::vouch::private_dir(within).map_err(local)?);
-        let name = "text";
-        crate::plugins::write_atomic_private(&dir.0, name, text.as_bytes(), 0o600)
+        crate::plugins::write_atomic_private(&dir.0, HANDED_FILE, text.as_bytes(), 0o600)
             .map_err(|e| local(std::io::Error::other(e)))?;
         // `ssh` splits a value at a space, and reads `%` and `~` in it, whatever the shell was told
         let plain = |c: char| c.is_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ',');
-        match dir.0.join(name).to_str().filter(|s| s.chars().all(plain)) {
+        match dir
+            .0
+            .join(HANDED_FILE)
+            .to_str()
+            .filter(|s| s.chars().all(plain))
+        {
             Some(name) => Ok(Handed {
                 name: name.to_string(),
                 at: Place::Folder { _dir: dir },
@@ -419,50 +455,101 @@ impl Handed {
         }
     }
 
-    /// `cmd`, and what it starts, can read it.
+    /// `cmd`, and what it starts, can read it for as long as this is there, and leaves no core file with
+    /// it.
     fn give(&self, cmd: &mut Command) {
         #[cfg(unix)]
-        if let Place::Memory(file) = &self.at {
-            use std::os::unix::process::CommandExt;
-            let file = file.clone();
-            // SAFETY: one `fcntl(2)` between fork and exec, on a descriptor the closure keeps open. It
-            // changes the child's own table only.
-            unsafe {
-                cmd.pre_exec(move || {
-                    let fd = std::os::fd::AsRawFd::as_raw_fd(&*file);
-                    match libc::fcntl(fd, libc::F_SETFD, 0) {
-                        -1 => Err(std::io::Error::last_os_error()),
-                        _ => Ok(()),
-                    }
-                });
+        {
+            if let Place::Memory(file) = &self.at {
+                crate::process_run::inherit(cmd, std::os::fd::AsRawFd::as_raw_fd(file));
             }
+            crate::process_run::no_core_dump(cmd);
         }
+        #[cfg(not(unix))]
+        let _ = cmd;
+    }
+
+    /// A line for a shell that starts `program` with `args`, which may say a [`Handed::name`], and the
+    /// shell's own arguments after them. It is a function that goes on after the program: a shell with
+    /// nothing left to do *becomes* it, `$$` is then the program itself, and `ssh` closes every file it
+    /// was given before it opens one.
+    fn line(program: &Path, args: &str) -> String {
+        let program = shell_quote(&program.to_string_lossy());
+        format!("writer_run() {{ {program} {args} \"$@\"; return $?; }}; writer_run")
     }
 }
 
-/// `text` in memory that is on no disk and in no folder; `None` where the system has no such thing.
+/// `text` in memory that has no name and is in no folder, and that nobody can change (the system may
+/// swap it out, as it may all memory); `None` where there is no such thing. A failure is never a reason
+/// for a file.
 fn in_memory(text: &str) -> std::io::Result<Option<std::fs::File>> {
     #[cfg(target_os = "linux")]
     {
-        use std::io::Write;
-        use std::os::fd::FromRawFd;
-        // SAFETY: a NUL-terminated name, which is only shown.
-        let fd = unsafe { libc::memfd_create(c"writer-git".as_ptr(), libc::MFD_CLOEXEC) };
-        if fd < 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        // SAFETY: just opened, and nobody else's.
-        let mut file = unsafe { std::fs::File::from_raw_fd(fd) };
+        use std::io::{Error, Write};
+        use std::os::fd::{AsRawFd, FromRawFd};
+        let open = |more| {
+            let flags = libc::MFD_CLOEXEC | libc::MFD_ALLOW_SEALING | more;
+            // SAFETY: a NUL-terminated name, which is only shown.
+            match unsafe { libc::memfd_create(c"writer-git".as_ptr(), flags) } {
+                -1 => Err(Error::last_os_error()),
+                // SAFETY: just opened, and nobody else's.
+                fd => Ok(unsafe { std::fs::File::from_raw_fd(fd) }),
+            }
+        };
+        let mut file = match open(libc::MFD_NOEXEC_SEAL) {
+            // a kernel before 6.3 does not know the flag, and one after it may ask for it
+            Err(e) if e.raw_os_error() == Some(libc::EINVAL) => open(0),
+            file => file,
+        }?;
         // `ssh` takes no key that others may read
         let owner = std::os::unix::fs::PermissionsExt::from_mode(0o600);
         file.set_permissions(owner)?;
         file.write_all(text.as_bytes())?;
-        Ok(Some(file))
+        let seals =
+            libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
+        // SAFETY: `fcntl(2)` with a number, on a descriptor of this function.
+        match unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } {
+            -1 => Err(Error::last_os_error()),
+            _ => Ok(Some(file)),
+        }
     }
     #[cfg(not(target_os = "linux"))]
     {
         let _ = text;
         Ok(None)
+    }
+}
+
+/// The one file of a [`Place::Folder`].
+const HANDED_FILE: &str = "text";
+/// Older than the longest call: what is left then is nobody's any more.
+const LEFT_AFTER: Duration = LFS_TIMEOUT.saturating_add(Duration::from_secs(60));
+
+/// Removes the keys that a server on a Mac left when it was killed in a call. Nothing on Linux, where a
+/// key is no file.
+pub fn remove_left_keys() {
+    if !cfg!(target_os = "linux") {
+        remove_left(&std::env::temp_dir(), LEFT_AFTER);
+    }
+}
+
+/// The folders of [`Handed::in_folder`] in `within` that are older than `age`. (Another user's is closed,
+/// so its file is not seen; a link is no folder; and a vouch's has no such file.)
+fn remove_left(within: &Path, age: Duration) {
+    for entry in std::fs::read_dir(within).into_iter().flatten().flatten() {
+        let ours = entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(super::vouch::PRIVATE_DIR);
+        if !ours || !entry.file_type().is_ok_and(|t| t.is_dir()) {
+            continue;
+        }
+        let written = std::fs::symlink_metadata(entry.path().join(HANDED_FILE))
+            .and_then(|m| m.modified())
+            .ok();
+        if written.is_some_and(|at| at.elapsed().is_ok_and(|since| since > age)) {
+            drop(Closed(entry.path()));
+        }
     }
 }
 
@@ -490,7 +577,7 @@ impl Session {
         exec: &Exec,
         root: &Path,
         url: &RemoteUrl,
-        key: &str,
+        key: &SecretValue,
     ) -> Result<Session, TransportError> {
         let known = Known::read(root)?;
         let accepted = known
@@ -504,7 +591,7 @@ impl Session {
         let ssh = exec
             .host_program(root, "ssh")
             .ok_or_else(|| no_ssh(RunError::Absent))?;
-        let key = Handed::new(&ended(key))?;
+        let key = Handed::new(ended(key).expose())?;
         let hosts = Handed::new(&accepted.lines())?;
         let command = command(&ssh, &key.name, &hosts.name);
         Ok(Session {
@@ -544,18 +631,14 @@ impl Session {
 }
 
 /// `GIT_SSH_COMMAND`: git gives it to a shell, with the arguments after it. `key` and `known_hosts` are
-/// names that shell reads ([`Handed::name`]), so they are not quoted. It is a function that goes on after
-/// `ssh`, since a shell with nothing left to do *becomes* `ssh`, which closes every file it was given
-/// before it opens one.
+/// each a [`Handed::name`].
 fn command(ssh: &Path, key: &str, known_hosts: &str) -> String {
-    let ssh = shell_quote(&ssh.to_string_lossy());
     let options: String = OPTIONS
         .iter()
         .map(|o| format!(" -o {}", shell_quote(o)))
         .collect();
-    format!(
-        "writer_ssh() {{ {ssh} -F /dev/null -i {key} -o UserKnownHostsFile={known_hosts}{options} \"$@\"; return $?; }}; writer_ssh"
-    )
+    let args = format!("-F /dev/null -i {key} -o UserKnownHostsFile={known_hosts}{options}");
+    Handed::line(ssh, &args)
 }
 
 // ---- making and reading keys --------------------------------------------------------------------
@@ -567,7 +650,11 @@ const ED25519: &[u8] = b"ssh-ed25519";
 
 /// A new key: its private half, for the store, and its public one. It is made here, and not by
 /// `ssh-keygen`, which only writes one to a file.
-pub fn make_key() -> Result<(String, String), TransportError> {
+pub fn make_key() -> Result<(SecretValue, String), TransportError> {
+    new_key("writer-server")
+}
+
+fn new_key(comment: &str) -> Result<(SecretValue, String), TransportError> {
     let failed = || TransportError::line("The server could not make a key");
     let pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ED25519).map_err(|_| failed())?;
     let der = pair.serialized_der();
@@ -578,7 +665,7 @@ pub fn make_key() -> Result<(String, String), TransportError> {
         .ok_or_else(failed)?;
     let public: &[u8; 32] = pair.public_key_raw().try_into().map_err(|_| failed())?;
     let check = uuid::Uuid::new_v4().into_bytes();
-    Ok(openssh_key(seed, public, "writer-server", &check[..4]))
+    Ok(openssh_key(seed, public, comment, &check[..4]))
 }
 
 /// The two halves of an Ed25519 key as OpenSSH writes them (its `PROTOCOL.key`), with no passphrase.
@@ -588,7 +675,7 @@ fn openssh_key(
     public: &[u8; 32],
     comment: &str,
     check: &[u8],
-) -> (String, String) {
+) -> (SecretValue, String) {
     let blob = wire(&[ED25519, public]);
     let pair = [&seed[..], public].concat();
     let fields = wire(&[ED25519, public, &pair, comment.as_bytes()]);
@@ -609,7 +696,7 @@ fn openssh_key(
     }
     private.push_str("-----END OPENSSH PRIVATE KEY-----\n");
     let public = format!("ssh-ed25519 {} {comment}", STANDARD.encode(blob));
-    (private, public)
+    (SecretValue::new(private), public)
 }
 
 /// Values in SSH's own format, each its length and its bytes ([`wire_string`] reads one).
@@ -632,36 +719,60 @@ fn real_key(kind: &str, blob: &str) -> bool {
     wire_string(&bytes) == Some(kind.as_bytes())
 }
 
-/// The public half of the mounted key of the vault at `root`, as `ssh-keygen` reads it.
-pub fn inspect_mounted(exec: &Exec, root: &Path) -> Result<String, TransportError> {
-    let key = match mounted(root) {
-        Some(Mounted::Key(key)) => key,
-        Some(Mounted::Unreadable) => {
-            let line = "The key file could not be read";
-            return Err(TransportError::new(Kind::KeyFile, line, String::new()));
-        }
-        None => return Err(TransportError::line(NO_KEY_FILE)),
+/// The mounted key of the vault at `root`, and its public half as `ssh-keygen` reads it (once for a
+/// key).
+fn read_given(exec: &Exec, root: &Path) -> Result<(Arc<Given>, String), TransportError> {
+    let Mounted::Key(key) = check_mounted(root, exec.agents_confined())? else {
+        return Err(key_file(KEY_FILE_UNREADABLE));
     };
-    if locked(&key) {
+    if let Some(public) = key.public.get().cloned() {
+        return Ok((key, public));
+    }
+    if locked(key.secret.expose()) {
         let line = "This key has a passphrase. A server cannot type it: use one without.";
         return Err(TransportError::new(Kind::Passphrase, line, String::new()));
     }
     let keygen = exec
         .host_program(root, "ssh-keygen")
         .ok_or_else(|| no_ssh(RunError::Absent))?;
-    let handed = Handed::new(&ended(&key))?;
-    // (`-P`: it asks for nothing; and the shell goes on after it, as in [`command`])
-    let keygen = shell_quote(&keygen.to_string_lossy());
-    let script = format!("{keygen} -y -P '' -f {}; exit $?", handed.name);
-    let mut cmd = exec.host_tool(root, "sh", &["-c", &script]);
+    let handed = Handed::new(ended(&key.secret).expose())?;
+    // (`-P`: it asks for nothing)
+    let line = Handed::line(&keygen, &format!("-y -P '' -f {}", handed.name));
+    let mut cmd = exec.host_tool(root, "sh", &["-c", &line]);
     handed.give(&mut cmd);
     let out = exec
         .run_named("ssh-keygen", cmd, answer_limit(KEYGEN_LIMIT), None)
         .map_err(no_ssh)?;
     // (what it says of a bad one names no part of the key, and is of no use to anybody)
-    public_line(&out.stdout)
+    let public = public_line(&out.stdout)
         .filter(|_| out.ok())
-        .ok_or_else(bad_key)
+        .ok_or_else(|| key_file("The key could not be read"))?;
+    let public = key.public.get_or_init(|| public).clone();
+    Ok((key, public))
+}
+
+/// The public half of the mounted key of the vault at `root`.
+pub fn inspect_mounted(exec: &Exec, root: &Path) -> Result<String, TransportError> {
+    read_given(exec, root).map(|(_, public)| public)
+}
+
+/// The mounted key for a call: the one that was set up, and not another file that the server was started
+/// with since, which nobody has checked.
+pub(super) fn known_mounted(exec: &Exec, root: &Path) -> Result<Arc<Given>, TransportError> {
+    let (key, public) = read_given(exec, root)?;
+    // (a comment says nothing of the key)
+    let same = |k: &Key| {
+        let (known, now) = (k.public.split_whitespace(), public.split_whitespace());
+        known.take(2).eq(now.take(2))
+    };
+    match Known::read(root)?
+        .keys
+        .get(&Slot::Mounted)
+        .is_some_and(same)
+    {
+        true => Ok(key),
+        false => Err(key_file(OTHER_KEY_FILE)),
+    }
 }
 
 /// The keys `url`'s host shows, asked by `ssh-keyscan`. Its answer is data from anybody.

@@ -1285,7 +1285,8 @@ ok "the secrets in a volume of their own: a mounted passphrase comes before the 
 # ----- Git over SSH: an agent reaches the deploy key neither while it is made nor while it is used -----
 # The server makes its key and syncs with an SSH server on its own loopback, in an image of one more
 # layer. Every call there waits until `go` is there, and for that long an agent child looks for the key.
-# `ssh-keygen` refuses to make one, so that a key that is made was never a file.
+# `ssh-keygen` refuses to make one, so that a key that is made was never a file. The server ends a call of
+# its check after 30 seconds (`ACCESS_TIMEOUT`, `git/transport.rs`): both looks must be over by then.
 mkdir -p "$tmp/git-host"
 cat > "$tmp/git-host/Dockerfile" <<DOCKERFILE
 FROM $image
@@ -1442,6 +1443,7 @@ until host_exec test -e /srv/hold/in-call; do
   [ "$tries" -lt 60 ] || fail "the server did not call its Git remote over SSH"
   sleep 0.5
 done
+began=$(date +%s)
 # the server asks a changed program for its version: an agent child, in the confinement of every other
 key_probe | put_file /data/agents/bin/opencode
 deploy look
@@ -1451,6 +1453,8 @@ seen=$(host_exec cat /data/vault/key-probe.log | sort -u)
 # outside a confinement the same probe finds the key, and an ssh-agent that has one
 host_exec sh -c 'rm /data/vault/key-probe.log && ssh-keygen.real -q -t ed25519 -N "" -f /srv/hold/throwaway &&
   ssh-agent sh -c "ssh-add -q /srv/hold/throwaway && /data/agents/bin/opencode"' >/dev/null
+took=$(($(date +%s) - began))
+[ "$took" -lt 29 ] || fail "the two looks for the key took $took s, and the server ends its call after 30 s: this machine is too slow for this check, which says nothing of the key"
 seen=$(host_exec cat /data/vault/key-probe.log)
 [ "$seen" = "agent=open key=open" ] || fail "outside a confinement the key probe says '$seen', expected agent=open key=open"
 host_exec touch /srv/hold/go

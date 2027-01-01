@@ -92,7 +92,7 @@ fn setup(host: &dyn Host, args: &GitSetupArgs) -> Result<(), IpcError> {
     };
     let lock = v.write_lock(&root);
     let next = match lock.try_lock_for(LOCK_WAIT) {
-        Some(_write) => host_ssh::way(&root, args).and_then(|way| {
+        Some(_write) => host_ssh::way(host, &root, args).and_then(|way| {
             let way = way.map(|w| w.with_new_token(host, &root));
             let before = Before::of(&root, way.as_ref());
             // the token there is is for its own host until the new one takes over

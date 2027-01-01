@@ -662,6 +662,7 @@ Only a real forge shows (the maintainer's checks):
   - A mounted key stays behind a root-only folder and is no longer copied to a file of the user's. The root script of the `writer` service opens it on a descriptor; `writer serve` reads it into memory. The user still sees neither the file nor the memory.
   - One secret is at most 2,048 bytes. A made Ed25519 key fits; a mounted RSA-4096 key is in memory only and does not need to.
   - `ssh-keygen` writes a file: the key is made in a 0700 folder on a tmpfs, stored, and the file removed.
+- **2027-01-01:** the bullets "No `ssh-agent` runs" and "`ssh-keygen` writes a file" of that note are superseded by [hand a server's deploy key to Git in memory, with no ssh-agent](2027-01-01-hand-a-servers-deploy-key-to-git-in-memory-with-no-ssh-agent.md).
 - Code that said otherwise, for the reader of the phase ADR: `HOST_NEEDS_HTTPS`, `ONLY_SHOWN`, `Decided::Clone` as `Kind::ReadOnly`, and "Not on a host: … `ssh`" in spec §5.5 are all changed by this decision.
 - Revisit when: GitHub's or Forgejo's API for deploy keys changes; gix has an SSH transport that needs no program; the first request for more than one vault per server.
 - Forge pages were read on 2026-12-30.

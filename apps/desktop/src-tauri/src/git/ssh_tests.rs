@@ -24,8 +24,8 @@ impl vouch::Secrets for Store {
     fn cli(&self, _: &super::super::forge::Forge, _: &str) -> Option<String> {
         None
     }
-    fn deploy_key(&self, slot: Slot) -> Option<String> {
-        self.0.get(&slot).cloned()
+    fn deploy_key(&self, slot: Slot) -> Option<SecretValue> {
+        self.0.get(&slot).cloned().map(SecretValue::new)
     }
 }
 
@@ -61,6 +61,7 @@ fn world() -> World {
     let url = RemoteUrl::for_server(&text).unwrap();
     config_write::set_remote(&rig.root, REMOTE, &text).unwrap();
     let (private, public) = make_key().unwrap();
+    let private = private.expose().to_string();
     Known::update(&rig.root, |k| {
         let key = Key {
             public,
@@ -113,6 +114,7 @@ for a in "$@"; do
 done
 cat "$hosts" > '{out}/hosts'
 printf '%s\n' "$key" "$hosts" > '{out}/files'
+stat -L -c %i "$key" "$hosts" > '{out}/inodes' 2>/dev/null
 ssh-keygen -y -P '' -f "$key" > '{out}/held'
 {first}
 case "$last" in git-upload-pack*|git-receive-pack*) eval "exec '{}' ${{last#git-}}";; esac
@@ -146,6 +148,21 @@ echo 'no such command' >&2; exit 1
                 // in the shell before it, which a real `ssh` needs: that one closes its own files
                 let own = format!("/proc/{}/", self.seen("pid").trim());
                 assert!(file.starts_with("/proc") && !file.starts_with(own));
+            }
+        }
+        // nor does this process, which is the server's in a server, keep one open
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let inodes = self.seen("inodes");
+            assert_eq!(inodes.lines().count(), 2, "{inodes}");
+            for open in std::fs::read_dir("/proc/self/fd").unwrap().flatten() {
+                let name = std::fs::read_link(open.path()).unwrap_or_default();
+                if name.to_string_lossy().starts_with("/memfd:writer-git") {
+                    // (another test's may be open now)
+                    let inode = std::fs::metadata(open.path()).map_or(0, |m| m.ino());
+                    assert!(!inodes.lines().any(|i| i == inode.to_string()), "{name:?}");
+                }
             }
         }
     }
@@ -363,7 +380,7 @@ impl vouch::Secrets for Slow {
     fn cli(&self, _: &super::super::forge::Forge, _: &str) -> Option<String> {
         None
     }
-    fn deploy_key(&self, slot: Slot) -> Option<String> {
+    fn deploy_key(&self, slot: Slot) -> Option<SecretValue> {
         let text = std::fs::read_to_string(&self.1).unwrap();
         std::fs::write(&self.1, text + "[core]\n\tpager = x\n").unwrap();
         self.0.deploy_key(slot)
@@ -425,12 +442,95 @@ fn what_is_handed_over_is_read_by_the_child_it_is_given_to() {
     assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
 }
 
+/// What a program of a call starts with: no core file, and a shell that is still there, whose open files
+/// are what [`Handed::name`] names.
+#[cfg(unix)]
+#[test]
+fn a_program_that_is_handed_something_leaves_no_core_file_and_its_shell_stays() {
+    let handed = Handed::new("a text").unwrap();
+    let line = Handed::line(
+        Path::new("/bin/sh"),
+        "-c 'ulimit -c; echo $PPID $$; exit 3'",
+    );
+    let mut cmd = shell(&line);
+    handed.give(&mut cmd);
+    let child = cmd.stdout(std::process::Stdio::piped()).spawn().unwrap();
+    let shell = child.id().to_string();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(out.status.code(), Some(3), "the program's own answer");
+    let said = String::from_utf8(out.stdout).unwrap();
+    let said: Vec<&str> = said.split_whitespace().collect();
+    assert_eq!(said[..2], ["0", &shell], "{said:?}");
+    assert_ne!(said[2], shell, "the shell is not the program");
+}
+
+/// Also a process that may open it, such as an agent that nothing confines.
+#[cfg(target_os = "linux")]
+#[test]
+fn nobody_changes_what_was_handed_over() {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let handed = Handed::new("a text").unwrap();
+    let Place::Memory(file) = &handed.at else {
+        panic!("no file on a server");
+    };
+    let at = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
+    let open = |o: &mut std::fs::OpenOptions| o.open(&at);
+    let mut options = std::fs::OpenOptions::new();
+    if let Ok(mut more) = open(options.append(true)) {
+        assert!(more.write_all(b" more").is_err());
+        assert!(more.set_len(0).is_err());
+    }
+    assert_eq!(std::fs::read_to_string(&at).unwrap(), "a text");
+    // SAFETY: asks a descriptor of this test for its seals, and the system for a file it gives back.
+    let (seals, known) = unsafe {
+        let seals = libc::fcntl(file.as_raw_fd(), libc::F_GET_SEALS);
+        let flags = libc::MFD_CLOEXEC | libc::MFD_NOEXEC_SEAL;
+        let asked = libc::memfd_create(c"writer-test".as_ptr(), flags);
+        if asked >= 0 {
+            libc::close(asked);
+        }
+        (seals, asked >= 0)
+    };
+    assert_ne!(seals & libc::F_SEAL_SEAL, 0);
+    assert_eq!(
+        seals & libc::F_SEAL_EXEC != 0,
+        known,
+        "where the kernel has it"
+    );
+}
+
+/// What a server on a Mac leaves when it is killed in a call, and what is not that.
+#[test]
+fn a_key_that_was_left_is_removed_once_no_call_can_have_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let hour = Duration::from_secs(3600);
+    let folder = |name: &str, file: &str, age: Duration| {
+        let dir = tmp.path().join(name);
+        std::fs::create_dir(&dir).unwrap();
+        let file = std::fs::File::create(dir.join(file)).unwrap();
+        file.set_modified(std::time::SystemTime::now() - age)
+            .unwrap();
+        dir
+    };
+    let left = folder("wgc-1", HANDED_FILE, hour);
+    let others = [
+        folder("wgc-2", HANDED_FILE, Duration::ZERO),
+        folder("wgc-3", "c.sock", hour),
+        folder("mine", HANDED_FILE, hour),
+    ];
+    remove_left(tmp.path(), LEFT_AFTER);
+    assert!(!left.exists() && others.iter().all(|d| d.exists()));
+    assert!(LEFT_AFTER > LFS_TIMEOUT, "the longest call");
+}
+
 /// The kernel's own answer, under each confinement this machine has: an agent child does not read what
 /// a child outside was handed.
 #[cfg(target_os = "linux")]
 #[test]
 fn an_agent_child_does_not_read_what_was_handed_over() {
     use crate::agent_confinement::{tests_support::skip, Confinement};
+    use crate::pysandbox::landlock_sandbox;
     use crate::spawn_identity::tests_support::{confined_identity, run_script};
     use std::io::{BufRead, BufReader};
     let tmp = tempfile::tempdir().unwrap();
@@ -452,9 +552,13 @@ fn an_agent_child_does_not_read_what_was_handed_over() {
         .unwrap();
     let at = at.trim();
     let mut all = vec![identity.rule.by.clone()];
-    match crate::pysandbox::landlock_sandbox::check() {
-        // also as a kernel before 6.12 has it
-        Ok(()) => all.extend([true, false].map(|scoped| Confinement::Landlock { scoped })),
+    match landlock_sandbox::check() {
+        Ok(()) => {
+            // as a kernel before 6.12 has it, and as this one does where it is newer
+            let scoped = landlock_sandbox::kernel_scopes().then_some(true);
+            let all_of_it = std::iter::once(false).chain(scoped);
+            all.extend(all_of_it.map(|scoped| Confinement::Landlock { scoped }));
+        }
         Err(e) => skip(&e),
     }
     for by in all {
@@ -500,6 +604,12 @@ fn a_made_key_leaves_no_file_and_has_the_fingerprint_openssh_prints() {
     let good = keygen(&checks, "a text");
     assert!(good.contains(&public_fingerprint(public)), "{good}");
     assert_ne!(make_key().unwrap().1, *public, "each is a new one");
+    // of every length, which decides how the secret part is filled up
+    for comment in ["", "a", "writer", "a longer comment"] {
+        let (private, public) = new_key(comment).unwrap();
+        std::fs::write(&file, private.expose()).unwrap();
+        assert_eq!(keygen(&["-y", "-P", "", "-f"], "").trim(), public.trim());
+    }
     for (path, bytes, _) in super::super::host_rig::snapshot(&w.rig.data) {
         let text = String::from_utf8_lossy(&bytes).into_owned();
         assert!(!text.contains("PRIVATE KEY"), "{path:?}");
@@ -521,7 +631,8 @@ fn a_mounted_key_is_read_and_a_passphrase_refused() {
     }
     let w = world();
     let root = &w.rig.root;
-    let inspect = || inspect_mounted(&w.exec, root);
+    let confined = w.exec.clone().with_agents_confined(true);
+    let inspect = || inspect_mounted(&confined, root);
     assert_eq!(inspect().unwrap_err().line, "This server has no key file");
     mount(root, read_mounted(w.private.trim_end().as_bytes()));
     let public = Known::read(root).unwrap().keys[&Slot::Made].public.clone();
@@ -548,6 +659,45 @@ fn a_mounted_key_is_read_and_a_passphrase_refused() {
         "-----BEGIN RSA PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\n"
     ));
     assert!(!locked("-----BEGIN RSA PRIVATE KEY-----\nMII\n"));
+}
+
+/// The server was started again, with another file, or with agents that nothing confines.
+#[test]
+fn a_mounted_key_is_used_only_as_it_was_checked_and_beside_confined_agents() {
+    if !openssh() {
+        return;
+    }
+    let mut w = world();
+    let open = w.exec.clone();
+    w.exec = open.clone().with_agents_confined(true);
+    let root = w.rig.root.clone();
+    let given = |key: &str| mount(&root, read_mounted(key.as_bytes()));
+    given(&w.private);
+    Known::update(&root, |k| {
+        let mut key = k.keys.remove(&Slot::Made).unwrap();
+        // (the comment is no part of the key)
+        key.public = key.public.replace("writer-server", "mine");
+        k.keys.insert(Slot::Mounted, key);
+        k.in_use = Some(Slot::Mounted);
+    })
+    .unwrap();
+    w.over().push("main").unwrap();
+    assert!(w.seen("held").starts_with("ssh-ed25519 "));
+    w.handed_is_gone();
+    let refused = |w: &World, line: &str| {
+        let _ = std::fs::remove_file(w.rig.outside.join("args"));
+        let err = w.over().fetch("main").unwrap_err();
+        assert_eq!((err.kind, err.line.as_str()), (Kind::KeyFile, line));
+        assert_eq!(w.seen("args"), "", "no ssh was started");
+    };
+    given(make_key().unwrap().0.expose());
+    refused(&w, OTHER_KEY_FILE);
+    given(&w.private);
+    w.over().fetch("main").unwrap();
+    w.exec = open;
+    refused(&w, UNCONFINED);
+    let none = inspect_mounted(&w.exec, &root).unwrap_err();
+    assert_eq!(none.line, UNCONFINED);
 }
 
 #[test]

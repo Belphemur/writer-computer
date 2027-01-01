@@ -103,6 +103,7 @@ Then:
 | The Matrix session                                       | `<data>/gateway/matrix/session.json`, plain                               | In the document                                                                                                                                                                                         |
 | The Matrix store's passphrase                            | `STORE_PASSPHRASE`, a constant in `matrix_transport.rs`: no secret at all | Random, in the document, for every new login. A store that exists keeps the constant until the next login: whether `matrix-sdk` can change the passphrase of a store was not checked                    |
 
+- **2027-01-01:** the "private `ssh-agent`" in the row "The SSH deploy key" is superseded by [hand a server's deploy key to Git in memory, with no ssh-agent](2027-01-01-hand-a-servers-deploy-key-to-git-in-memory-with-no-ssh-agent.md).
 - **Limits.** One secret is at most 2,048 bytes and the document 64 KiB. An Ed25519 key fits. A mounted RSA-4096 key would not (about 3.3 KB), but a mounted key is never stored: it stays in the memory of `writer serve`.
 - An agent's own provider login is still in the agent's environment. That does not change.
 
