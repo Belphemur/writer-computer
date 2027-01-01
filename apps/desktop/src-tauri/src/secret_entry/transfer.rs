@@ -4,10 +4,13 @@
 //! write after their yes. A path stays in Rust, and the page gets a file's name only.
 //!
 //! An import goes to a [`Destination`], which gets the file as it is and its password: a server
-//! opens it itself. The system's file dialogs are the [`FileDialogs`] seam.
+//! opens it itself. A send is an import with no file on any disk: the chosen secrets are sealed in
+//! memory with a password made for it ([`Password::one_time`]). What an import would do is asked with
+//! [`stand_ins`]: no value, no file and no password of the person's leaves this module before their
+//! yes. The system's file dialogs are the [`FileDialogs`] seam.
 
 use super::{contained, Ctx, Entries, Failed, Open, Purpose, Task, GONE};
-use crate::plugin_secrets::{Import, ImportPlan, PluginSecrets, SecretValues};
+use crate::plugin_secrets::{Import, ImportFor, ImportPlan, PluginSecrets, SecretValues};
 use crate::secret_confirm::{self, Confirm};
 use crate::secret_export::{self, Password};
 use std::path::{Path, PathBuf};
@@ -31,6 +34,32 @@ pub struct Sealed {
 }
 
 impl Sealed {
+    fn new(file: Arc<[u8]>, password: Password) -> Self {
+        Self {
+            file,
+            password,
+            opened: Arc::default(),
+        }
+    }
+
+    /// `secrets` in memory, with a password made for this one time.
+    pub fn once(secrets: SecretValues) -> Result<Self, String> {
+        let password = Password::one_time()?;
+        let file = secret_export::seal(&secrets, &password)?;
+        let sealed = Self::new(file.into_bytes().into(), password);
+        let _ = sealed.opened.set(secrets);
+        Ok(sealed)
+    }
+
+    /// The export as text: `check` or `seal` made sure that it is.
+    pub fn text(&self) -> std::borrow::Cow<'_, str> {
+        String::from_utf8_lossy(&self.file)
+    }
+
+    pub fn password(&self) -> &Password {
+        &self.password
+    }
+
     fn open(&self) -> Result<&SecretValues, secret_export::Error> {
         if let Some(secrets) = self.opened.get() {
             return Ok(secrets);
@@ -40,18 +69,63 @@ impl Sealed {
     }
 }
 
-/// A file that opened, and what the page was shown that importing it does: what the person's yes
-/// covers.
+/// Where the secrets of an import come from.
+#[derive(Clone)]
+enum Source {
+    File(Sealed),
+    /// This computer's own, as they are when they are read.
+    Here(Vec<String>),
+}
+
+impl Source {
+    /// The secrets themselves, for the write.
+    fn sealed(&self, store: &PluginSecrets) -> Result<Sealed, String> {
+        match self {
+            Source::File(sealed) => Ok(sealed.clone()),
+            Source::Here(names) => Sealed::once(store.values_to_export(names)?),
+        }
+    }
+
+    fn stand_ins(&self, store: &PluginSecrets) -> Result<SecretValues, String> {
+        match self {
+            Source::File(sealed) => stand_ins(sealed.open()?),
+            Source::Here(names) => stand_ins(&store.values_to_export(names)?),
+        }
+    }
+}
+
+/// What the plan of an import depends on: the names of `secrets`, each with a made-up value that the
+/// agent could use when it could use the real one. They tell a server nothing else.
+fn stand_ins(secrets: &SecretValues) -> Result<SecretValues, String> {
+    let usable = |name: &str, value: &str| {
+        let consumer = &crate::pysandbox::secrets::CONSUMER;
+        (consumer.check)(name, value).is_ok()
+    };
+    let long_enough = "*".repeat(crate::secret_consumers::rules().agent_min_value_bytes);
+    let mut out = SecretValues::default();
+    for (name, value) in &secrets.0 {
+        let fits = usable(name, value);
+        let stand_in = if fits { long_enough.as_str() } else { "" };
+        if usable(name, stand_in) != fits {
+            return Err(NOT_IMPORTED.into());
+        }
+        out.0.insert(name.clone(), stand_in.into());
+    }
+    Ok(out)
+}
+
+/// What the page was shown that importing `source` does: what the person's yes covers.
 #[derive(Clone)]
 pub struct Previewed {
-    sealed: Sealed,
+    source: Source,
     shown: ImportPlan,
 }
 
 /// Where the secrets of an import go.
-trait Destination {
-    /// What [`Destination::apply`] would do now. Writes nothing.
-    fn preview(&self, sealed: &Sealed) -> Result<ImportPlan, String>;
+pub trait Destination {
+    /// What [`Destination::apply`] would do now with secrets that `stand_ins` stand for
+    /// ([`stand_ins`]). Writes nothing.
+    fn preview(&self, stand_ins: SecretValues) -> Result<ImportPlan, String>;
     /// Asks the person before `plan` is applied, when it needs their yes.
     fn confirm(&self, plan: &ImportPlan, confirm: &dyn Confirm) -> Result<(), String>;
     /// Stores every secret, or none: nothing when `agreed`, the plan of [`Destination::confirm`],
@@ -68,8 +142,8 @@ trait Destination {
 struct ThisComputer<'a>(&'a PluginSecrets);
 
 impl Destination for ThisComputer<'_> {
-    fn preview(&self, sealed: &Sealed) -> Result<ImportPlan, String> {
-        self.0.import_plan(sealed.open()?)
+    fn preview(&self, stand_ins: SecretValues) -> Result<ImportPlan, String> {
+        self.0.import_plan(&stand_ins, &ImportFor::User)
     }
 
     fn confirm(&self, plan: &ImportPlan, confirm: &dyn Confirm) -> Result<(), String> {
@@ -82,15 +156,16 @@ impl Destination for ThisComputer<'_> {
         agreed: &ImportPlan,
         wanted: &dyn Fn() -> bool,
     ) -> Result<Import, String> {
-        self.0.import_secrets(sealed.open()?, agreed, wanted)
+        self.0
+            .import_secrets(sealed.open()?, &ImportFor::User, agreed, wanted)
     }
 }
 
-/// Where the import of `purpose` goes.
-fn destination<'a>(purpose: &Purpose, ctx: &Ctx<'a>) -> Result<Box<dyn Destination + 'a>, String> {
-    match purpose {
-        Purpose::Import => Ok(Box::new(ThisComputer(ctx.store))),
-        _ => Err(GONE.into()),
+/// Where the import of `purpose` goes: a paired server, else `here`.
+fn destination<'a>(purpose: &'a Purpose, here: &'a ThisComputer<'_>) -> &'a dyn Destination {
+    match purpose.receiver() {
+        Some(to) => &*to.destination,
+        None => here,
     }
 }
 
@@ -180,66 +255,101 @@ impl Entries {
         password: &str,
         ctx: &Ctx<'_>,
     ) -> Result<ImportPlan, String> {
-        let (purpose, sealed) = self.begin(label, |open| {
+        self.show(label, ctx, |open| {
             let purpose = open.asked_to(Task::Import)?;
             let file = open.file.clone().ok_or(NO_FILE)?;
-            let sealed = Sealed {
-                file,
-                password: Password::typed(password),
-                opened: Arc::default(),
-            };
-            Ok((purpose, sealed))
-        })?;
+            let sealed = Sealed::new(file, Password::typed(password));
+            Ok((purpose, Source::File(sealed)))
+        })
+    }
+
+    /// Says what sending `names` to the window's server would do there. Writes nothing.
+    pub fn preview_send(
+        &self,
+        label: &str,
+        names: Vec<String>,
+        ctx: &Ctx<'_>,
+    ) -> Result<ImportPlan, String> {
+        self.show(label, ctx, |open| {
+            Ok((open.asked_to(Task::Send)?, Source::Here(names)))
+        })
+    }
+
+    /// Works out what importing the source of `accept` does, and keeps it as what the page shows.
+    fn show(
+        &self,
+        label: &str,
+        ctx: &Ctx<'_>,
+        accept: impl FnOnce(&Open) -> Result<(Purpose, Source), String>,
+    ) -> Result<ImportPlan, String> {
+        let (purpose, source) = self.begin(label, accept)?;
         let plan = contained(NOT_IMPORTED, || {
-            destination(&purpose, ctx)?.preview(&sealed)
+            let here = ThisComputer(ctx.store);
+            destination(&purpose, &here).preview(source.stand_ins(ctx.store)?)
         });
         self.end(label, false, |open| {
             let shown = plan.as_ref().ok().cloned();
-            open.previewed = shown.map(|shown| Previewed { sealed, shown });
+            open.previewed = shown.map(|shown| Previewed { source, shown });
         })?;
         plan
     }
 
-    /// Imports the file a preview opened, after the person's yes when it replaces something, and says
-    /// how it ended and who asked. What it does is worked out again now: when the page was shown less,
-    /// nothing is asked or written, and the page gets the new plan to show.
-    pub fn import(&self, label: &str, ctx: &Ctx<'_>) -> Result<(Import, String), String> {
-        let (purpose, opener, previewed) = self.begin(label, |open| {
+    /// Imports what a preview showed, after the person's yes when it needs one, and says how it ended
+    /// and, when it is done, which windows asked. What it does is worked out again now: when the page
+    /// was shown less, nothing is asked or written, and the page gets the new plan to show. So it is
+    /// when other secrets can be used by the time of the yes, which is for their values of then.
+    pub fn import(&self, label: &str, ctx: &Ctx<'_>) -> Result<(Import, Vec<String>), String> {
+        let (purpose, previewed) = self.begin(label, |open| {
             let previewed = open.previewed.clone().ok_or(NO_FILE)?;
-            let opener = open.request.opener.clone();
-            Ok((open.asked_to(Task::Import)?, opener, previewed))
+            Ok((open.request.purpose.clone(), previewed))
         })?;
-        let Previewed { sealed, shown } = previewed;
+        let task = purpose.task();
+        let Previewed { source, shown } = previewed;
         let import = contained(NOT_IMPORTED, || {
-            let to = destination(&purpose, ctx)?;
-            let plan = to.preview(&sealed)?;
+            let here = ThisComputer(ctx.store);
+            let to = destination(&purpose, &here);
+            let asked = source.stand_ins(ctx.store)?;
+            let plan = to.preview(SecretValues(asked.0.clone()))?;
             if self.was_closed(label) {
                 return Ok(Import::Cancelled);
             }
             if !plan.covered_by(&shown) {
                 return Ok(Import::Changed(plan));
             }
+            if plan.stored().next().is_none() {
+                return Err(NONE_FIT.into());
+            }
             let answer = to.confirm(&plan, ctx.confirm);
             if self.was_closed(label) {
                 return Ok(Import::Cancelled);
             }
             answer?;
+            // read once: what is judged here is what is sent
+            let sealed = source.sealed(ctx.store)?;
+            let now = stand_ins(sealed.open()?)?;
+            if now.0 != asked.0 {
+                return to.preview(now).map(Import::Changed);
+            }
             to.apply(&sealed, &plan, &|| !self.was_closed(label))
         });
         if let Ok(Import::Changed(plan)) = import {
             let shown = plan.clone();
             self.end(label, false, |open| {
-                open.previewed = Some(Previewed { sealed, shown });
+                open.previewed = Some(Previewed { source, shown });
             })?;
-            return Ok((Import::Changed(plan), opener));
+            return Ok((Import::Changed(plan), Vec::new()));
         }
         let done = import.map(|import| matches!(import, Import::Done(_)).then_some(import));
-        let settled = self.settle(label, done, ctx, |message| failed(Task::Import, message))?;
-        Ok((settled.map_or(Import::Cancelled, |(done, _)| done), opener))
+        let settled = self.settle(label, done, ctx, |message| failed(task, message))?;
+        Ok(match settled {
+            Some((done, open)) => (done, open.openers()),
+            None => (Import::Cancelled, Vec::new()),
+        })
     }
 }
 
 const NO_FILE: &str = "Choose a file.";
+const NONE_FIT: &str = "The server's agent can use none of these secrets";
 const NOT_IMPORTED: &str = "Writer could not import the secrets";
 
 fn failed(task: Task, message: String) -> Failed {

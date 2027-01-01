@@ -1271,6 +1271,7 @@ fn desktop_control_budgets_match_the_host_command_descriptors() {
         ("secrets.list", control::SHORT),
         ("secrets.put", control::SHORT),
         ("secrets.delete", control::SHORT),
+        ("secrets.import", control::SECRETS_IMPORT),
     ];
     for (cmd, budget) in budgets {
         let host = crate::control::commands::find(cmd)
@@ -4630,15 +4631,15 @@ pub(super) struct ControlStub {
     unanswered: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
     /// When set, `host.info` answers `unavailable` with this message.
     pub(super) info_error: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
-    replies: std::sync::Arc<std::sync::Mutex<StubReplies>>,
+    pub(super) replies: std::sync::Arc<std::sync::Mutex<StubReplies>>,
     subscribes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     pub(super) calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    call_args: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+    pub(super) call_args: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
     hellos: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// The commands it took, each with the token of the connection that brought it. (The last of
     /// `hellos` can be another connection's: the persistent one connects when it likes.)
     tokens: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -4884,6 +4885,15 @@ impl ControlStub {
                                     } else if cmd == "credentials.delete" {
                                         Ok(crate::ipc::protocol::to_wire(&serde_json::json!({
                                             "note": "Take the setting out by hand."
+                                        }))
+                                        .unwrap())
+                                    } else if cmd == "secrets.import" {
+                                        // a server that has nothing, and takes all
+                                        let args = crate::ipc::protocol::value_to_json(&args);
+                                        Ok(crate::ipc::protocol::to_wire(&serde_json::json!({
+                                            "added": ["JIRA_TOKEN"], "replaced": [], "skipped": [],
+                                            "readers": {"JIRA_TOKEN": "nobody"},
+                                            "applied": args.unwrap()["apply"],
                                         }))
                                         .unwrap())
                                     } else if cmd == "secrets.list" {
@@ -7373,7 +7383,7 @@ fn ask_in(
 }
 
 /// `host-1` on `address`, with `host_id`, `token` and `pin`.
-fn put_host(
+pub(super) fn put_host(
     app: &tauri::App<MockRuntime>,
     address: &str,
     host_id: &str,
@@ -8365,6 +8375,12 @@ fn a_value_that_was_sent_and_not_answered_for_is_a_timeout() {
     assert_eq!(received(&m.stub, "secrets.put"), 1, "the server has it");
     assert!(err.contains("ETIMEDOUT: "), "{err}");
     assert!(!err.contains("sentinel"), "{err}");
+    // the same when the connection goes before the answer
+    *m.stub.unanswered.lock().unwrap() = None;
+    m.stub.replies.lock().unwrap().insert("secrets.put", None);
+    let err = put("JIRA_TOKEN", "sentinel-Zq93-VALUE").unwrap_err();
+    assert_eq!(received(&m.stub, "secrets.put"), 2, "the server has it");
+    assert!(err.contains("ETIMEDOUT: "), "{err}");
     // a server that cannot be reached has nothing
     m.stub.stop.store(true, std::sync::atomic::Ordering::SeqCst);
     std::thread::sleep(std::time::Duration::from_millis(200));
