@@ -79,5 +79,6 @@ pub mod tool_table;
 pub mod transport;
 #[cfg(test)]
 pub(crate) mod transport_tests;
+pub mod vault_config;
 pub mod vault_identity;
 pub mod writer_prompt;

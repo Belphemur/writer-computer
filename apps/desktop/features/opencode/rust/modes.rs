@@ -353,8 +353,8 @@ impl ModePolicy {
     }
 
     /// In a chat of the gateway nobody is at the app, and one request is asked whatever the mode: an
-    /// edit of the vault's own configuration (`.obsidian`, `.git`), which Claude's gate refuses
-    /// (`ShellGate::decide_edit`). Everything else is answered in auto as it is on the desktop.
+    /// edit of the vault's own configuration (`vault_ops::writes_protected`), which Claude's gate
+    /// refuses (`ShellGate::decide_edit`). Everything else is answered in auto as it is on the desktop.
     fn left_to_the_gateway(&self, ask: &Ask<'_>) -> bool {
         ask.unattended
             && self.edit_action.as_deref() == Some(ask.action)
@@ -411,8 +411,8 @@ impl Policy for ModePolicy {
         .collect()
     }
 
-    /// The one place the rule lives. In `auto` every request is answered (but for the gateway's own,
-    /// [`Self::left_to_the_gateway`]). In the other modes, in this order:
+    /// The one place the rule lives. The gateway's own ([`Self::left_to_the_gateway`]) is answered in
+    /// no mode. In `auto` every other request is. In the other modes, in this order:
     ///
     /// 1. a **read-only shell command** (every mode but Plan, the chat and its sub-agents);
     /// 2. a call of **Writer's own reading or editing MCP tools**, direct or inside a codemode
@@ -427,14 +427,19 @@ impl Policy for ModePolicy {
     /// A shell request still passes the shell gate first (the transport): what it refuses is
     /// refused, whatever this answer says.
     fn auto_allow(&self, ask: &Ask<'_>) -> bool {
-        if ask.mode == AgentPermissionMode::Auto {
-            return !self.left_to_the_gateway(ask);
-        }
-        self.reads_only(ask) || self.writer_tool_call(ask) || self.edit_allowed(ask)
+        !self.left_to_the_gateway(ask)
+            && (ask.mode == AgentPermissionMode::Auto
+                || self.reads_only(ask)
+                || self.writer_tool_call(ask)
+                || self.edit_allowed(ask))
     }
 
-    fn asks_every_time(&self, ask: &Ask<'_>) -> Option<&'static str> {
-        creates_worktree(self.edit_action.as_deref(), ask).then_some(WORKTREE_CREATE)
+    fn asks_every_time<'a>(&self, ask: &Ask<'a>) -> Option<&'a str> {
+        if creates_worktree(self.edit_action.as_deref(), ask) {
+            return Some(WORKTREE_CREATE);
+        }
+        // no rule kept for edits is asked about one the gateway refuses
+        self.left_to_the_gateway(ask).then_some(ask.action)
     }
 
     fn shell_call(&self, ask: &Ask<'_>) -> ShellCall {
@@ -1100,7 +1105,12 @@ mod tests {
     #[test]
     fn only_auto_answers_an_edit_of_the_vault_configuration_and_not_for_the_gateway() {
         let p = ModePolicy::new(table());
-        for path in [".obsidian/app.json", ".git/config", "/vault/.obsidian./x"] {
+        for path in [
+            ".obsidian/app.json",
+            ".git/config",
+            "/vault/.obsidian./x",
+            "P/.claude/settings.local.json",
+        ] {
             assert!(
                 allows(&p, AgentPermissionMode::Auto, "edit", path),
                 "{path}"
@@ -1109,8 +1119,11 @@ mod tests {
             let root = Path::new("/vault");
             for mode in MODES {
                 let mut a = ask(root, Asker::Own, mode, "edit", &r, root, None);
+                assert_eq!(p.asks_every_time(&a), None, "{mode:?} {path}");
                 a.unattended = true;
                 assert!(!p.auto_allow(&a), "{mode:?} {path}");
+                // nor does a rule kept for edits, which would cover it
+                assert_eq!(p.asks_every_time(&a), Some("edit"), "{mode:?} {path}");
             }
         }
         for mode in MODES

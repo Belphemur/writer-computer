@@ -5849,6 +5849,9 @@ fn a_chat_starts_on_the_backend_it_asked_for_and_is_judged_by_its_session_id_rul
 // Calls that use stored secrets (ADR 2026-12-02): the card, "Always allow" per secret and per
 // project, and the agent's request for a secret.
 
+/// Saved rules, by project.
+type KeptRules = Vec<(PathBuf, Vec<String>)>;
+
 /// An [`ApprovalsPort`](super::ports::ApprovalsPort) over a list, recording what was approved.
 #[derive(Default)]
 struct FakeApprovals {
@@ -5862,6 +5865,8 @@ struct FakeApprovals {
     decline_chat: std::sync::atomic::AtomicBool,
     /// The saved shell rules of each project.
     shell: parking_lot::Mutex<Vec<(PathBuf, Vec<String>)>>,
+    /// The saved rules of the other tools, on a server; `None`: a desktop, the backend keeps them.
+    tools: parking_lot::Mutex<Option<KeptRules>>,
     /// The native dialog of the shell rules refuses (project and chat alike).
     decline_shell: std::sync::atomic::AtomicBool,
     /// The user's folder choices, as the store would answer when a card is answered.
@@ -5929,6 +5934,22 @@ impl super::ports::ApprovalsPort for FakeApprovals {
         self.shell
             .lock()
             .push((project.to_path_buf(), rules.to_vec()));
+        Ok(())
+    }
+
+    fn tool_rules(&self, project: &Path) -> Option<Vec<String>> {
+        let kept = self.tools.lock().clone()?;
+        let of = kept.into_iter().filter(|(p, _)| p == project);
+        Some(of.flat_map(|(_, rules)| rules).collect())
+    }
+
+    fn allow_tools(&self, project: &Path, rules: &[String]) -> Result<(), String> {
+        if self.fail_write.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("keychain locked".into());
+        }
+        let mut kept = self.tools.lock();
+        let kept = kept.as_mut().expect("asked on a server only");
+        kept.push((project.to_path_buf(), rules.to_vec()));
         Ok(())
     }
 
@@ -10769,6 +10790,12 @@ fn a_host_chat_cannot_edit_the_vault_configuration_in_any_permission_mode() {
             init.contains("\"matcher\":\"Edit|MultiEdit|Write|NotebookEdit\""),
             "{init}"
         );
+    }
+    // who writes Claude's own settings allows itself tools, here and in a project
+    for path in [".claude/settings.local.json", "P/.Claude/settings.json"] {
+        let (_h, reply) = ask("auto", "Write", serde_json::json!({"file_path": path}));
+        let out = hook_output(&reply);
+        assert_eq!(out["permissionDecision"], "deny", "{path}: {reply}");
     }
     // a note is left to the mode
     let note = serde_json::json!({"file_path": "notes/How .git works.md"});

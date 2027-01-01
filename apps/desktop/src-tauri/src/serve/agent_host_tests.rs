@@ -958,3 +958,21 @@ fn a_first_message_the_stopping_agent_overtakes_is_refused() {
     h.send(&chat, "in time");
     h.written(&chat, "FAKE-CLAUDE-REPLY: in time");
 }
+
+/// What a server keeps of a tool's "Always" is in its own store: there after the agent was stopped and
+/// started, for that project alone, and in no file of the vault.
+#[test]
+fn a_tools_lasting_yes_is_in_the_servers_store_and_not_in_the_vault() {
+    let Some(h) = agent_host() else { return };
+    let root = h.served.root.clone();
+    let rules = ["WebFetch(domain:garden.test)".to_string()];
+    let port = || h.chats().sessions().ports().approvals();
+    assert_eq!(port().tool_rules(&root), Some(Vec::new()));
+    port().allow_tools(&root, &rules).unwrap();
+    h.served.switch("agent", false);
+    h.served.switch("agent", true);
+    assert_eq!(port().tool_rules(&root).unwrap(), rules);
+    assert_eq!(port().tool_rules(&root.join("P")), Some(Vec::new()));
+    assert!(port().shell_rules(&root).is_empty());
+    assert!(!root.join(".claude/settings.local.json").exists());
+}

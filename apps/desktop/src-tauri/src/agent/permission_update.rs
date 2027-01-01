@@ -139,6 +139,18 @@ impl AllowRule {
 /// reading of a chosen suggestion for a backend that keeps rules itself (OpenCode); a `setMode`
 /// entry carries no rule. Pure, from the request's own suggestions, never from UI input.
 pub fn allow_rules(updated: &[Value]) -> Vec<AllowRule> {
+    allowed(updated)
+        .filter_map(|r| {
+            Some(AllowRule {
+                action: r.get("toolName")?.as_str()?.to_string(),
+                resource: r.get("ruleContent")?.as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The rules the `addRules` entries of `updated` allow.
+fn allowed(updated: &[Value]) -> impl Iterator<Item = &Value> {
     updated
         .iter()
         .filter(|u| {
@@ -151,13 +163,62 @@ pub fn allow_rules(updated: &[Value]) -> Vec<AllowRule> {
                 .into_iter()
                 .flatten()
         })
-        .filter_map(|r| {
-            Some(AllowRule {
-                action: r.get("toolName")?.as_str()?.to_string(),
-                resource: r.get("ruleContent")?.as_str()?.to_string(),
+}
+
+/// The rules of [`updated_permissions`]' entries as the card shows them, a rule of a whole tool
+/// included: what Writer keeps of an "Always allow" where it keeps one itself
+/// (`ApprovalsPort::tool_rules`). None of the shell's, which has its own list and matcher.
+pub fn tool_rules(updated: &[Value], is_shell: &dyn Fn(&str) -> bool) -> Vec<String> {
+    allowed(updated)
+        .filter(|r| !r["toolName"].as_str().is_some_and(is_shell))
+        .filter_map(rule_text)
+        .collect()
+}
+
+/// Do the `kept` rules cover a request with these suggestions? A suggestion is what the backend says
+/// would allow the request, so the request is covered when every rule of one of them is. `linked`:
+/// the file it is about is reached through a link, so it may be outside the folder of a rule.
+pub fn covered_by_tools(suggestions: &[Value], kept: &[String], linked: bool) -> bool {
+    updated_permissions(suggestions, Some(PermissionPersist::Project), None)
+        .iter()
+        .any(|s| {
+            let wanted: Option<Vec<String>> =
+                allowed(std::slice::from_ref(s)).map(rule_text).collect();
+            wanted.is_some_and(|wanted| {
+                let covered = |w: &String| kept.iter().any(|k| covers(k, w, linked));
+                !wanted.is_empty() && wanted.iter().all(covered)
             })
         })
-        .collect()
+}
+
+/// Does the rule `kept` allow all that `wanted` would, by their words alone: the whole tool, the same
+/// rule, or the tool's folder (`Read(//a/**)`) with `wanted` below it? Anything else does not, also
+/// where a backend would say it does: then the user is asked.
+fn covers(kept: &str, wanted: &str, linked: bool) -> bool {
+    fn parts(rule: &str) -> (&str, Option<&str>) {
+        match rule.split_once('(') {
+            Some((tool, of)) => (tool, Some(of.strip_suffix(')').unwrap_or(of))),
+            None => (rule, None),
+        }
+    }
+    let ((tool, kept), (asked, wanted)) = (parts(kept), parts(wanted));
+    if tool != asked {
+        return false;
+    }
+    let (kept, wanted) = match (kept, wanted) {
+        (None, _) | (Some("*"), Some("*")) => return true,
+        (Some(kept), Some(wanted)) => (kept, wanted),
+        (Some(_), None) => return false,
+    };
+    // what is below a folder starts from it, not from the root or a home folder
+    let below = |folder: &str| {
+        (folder.is_empty() || folder.ends_with('/'))
+            && wanted.strip_prefix(folder).is_some_and(|rest| {
+                !rest.starts_with(['/', '~']) && !rest.split('/').any(|part| part == "..")
+            })
+    };
+    let folder = kept.strip_suffix("**").or_else(|| kept.strip_suffix('*'));
+    !linked && (kept == wanted || folder.is_some_and(below))
 }
 
 /// The suggestion narrowed to the ticked rules (`None` when none of them is in it), without
@@ -288,5 +349,79 @@ mod tests {
         let deny = [json!({"type": "addRules", "behavior": "deny",
             "rules": [{"toolName": "shell", "ruleContent": "*"}]})];
         assert!(allow_rules(&deny).is_empty());
+    }
+
+    /// What a kept rule answers is what its card said, by its words: never more.
+    #[test]
+    fn a_kept_rule_covers_what_its_card_said_and_no_more() {
+        for (kept, wanted, covered) in [
+            ("WebFetch(domain:a.test)", "WebFetch(domain:a.test)", true),
+            ("WebFetch(domain:a.test)", "WebFetch(domain:b.test)", false),
+            (
+                "WebFetch(domain:a.test)",
+                "WebFetch(domain:a.test.evil)",
+                false,
+            ),
+            ("WebFetch(domain:a.test)", "WebFetch", false),
+            ("WebFetch", "WebFetch(domain:b.test)", true),
+            ("WebFetch", "WebFetchAll", false),
+            ("mcp__notes__find", "mcp__notes__find", true),
+            ("mcp__notes__find", "mcp__notes__find_all", false),
+            ("mcp__notes", "mcp__notes__find", false),
+            ("Read(docs/**)", "Read(docs/**)", true),
+            ("Read(docs/**)", "Read(docs/sub/**)", true),
+            ("Read(docs/sub/**)", "Read(docs/**)", false),
+            ("Read(docs/**)", "Read(docs2/**)", false),
+            ("Read(docs/**)", "Edit(docs/**)", false),
+            ("Read(docs/**)", "Read(docs/../private/**)", false),
+            ("Read(/**)", "Read(//etc/**)", false),
+            ("Read(**)", "Read(//etc/**)", false),
+            ("Read(**)", "Read(~/.ssh/**)", false),
+            ("Read(//a/**)", "Read(//a/b/**)", true),
+            (
+                "external_directory(/a/*)",
+                "external_directory(/a/b/*)",
+                true,
+            ),
+            (
+                "external_directory(/a*)",
+                "external_directory(/ab/*)",
+                false,
+            ),
+            ("edit(*)", "edit(*)", true),
+            ("Skill(tidy)", "Skill(tidy:*)", false),
+            ("Skill(tidy:*)", "Skill(tidy:all)", false),
+        ] {
+            assert_eq!(covers(kept, wanted, false), covered, "{kept} {wanted}");
+        }
+        // behind a link only the whole tool is sure
+        assert!(!covers("Read(docs/**)", "Read(docs/**)", true));
+        assert!(covers("Read", "Read(docs/**)", true) && covers("edit(*)", "edit(*)", true));
+    }
+
+    #[test]
+    fn every_rule_of_one_suggestion_covers_a_request() {
+        let add = |behavior: &str, tools: &[&str]| {
+            let rules: Vec<Value> = tools.iter().map(|t| json!({"toolName": t})).collect();
+            json!({"type": "addRules", "behavior": behavior, "rules": rules})
+        };
+        let kept = ["WebSearch".to_string()];
+        let covered = |s: &[Value]| covered_by_tools(s, &kept, false);
+        assert!(covered(&[add("allow", &["WebSearch"])]));
+        // two suggestions are two ways to allow it, two rules of one are both needed
+        assert!(covered(&[
+            add("allow", &["WebFetch"]),
+            add("allow", &["WebSearch"])
+        ]));
+        assert!(!covered(&[add("allow", &["WebSearch", "WebFetch"])]));
+        assert!(!covered(&[add("deny", &["WebSearch"])]));
+        assert!(!covered(&[
+            json!({"type": "setMode", "mode": "acceptEdits"})
+        ]));
+        assert!(!covered(&[add("allow", &[])]));
+        assert!(!covered(&[]));
+        // what is kept is what is shown, a whole tool included, and nothing of the shell
+        let chosen = [add("allow", &["WebSearch", "Bash"]), add("deny", &["Read"])];
+        assert_eq!(tool_rules(&chosen, &|t| t == "Bash"), ["WebSearch"]);
     }
 }

@@ -141,6 +141,9 @@ every old limit; Stop; a lost connection.
 it in a desktop that follows it**; a chat a desktop started: in the desktop. A real phone and a real
 window are the maintainer's.
 
+**Found in review.** ♾️ for a tool that is not the shell went to the backend, which keeps it in a file the
+agents can write. Every lasting answer on a server is in the secret store (ADR note of 2027-01-01).
+
 **Open.** How long each backend lets a call wait; how clients write ♾️.
 
 ## Lane 4: Git from the desktop, over SSH

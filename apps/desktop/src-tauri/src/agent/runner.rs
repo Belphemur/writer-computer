@@ -20,7 +20,7 @@ use super::chat_store::{self, id8};
 use super::config_sync::{self, Decision, McpWatch, Msg, Reason, StaleView};
 use super::events::*;
 use super::files::Outgoing;
-use super::permission_update::{allow_rules, updated_permissions};
+use super::permission_update::{allow_rules, covered_by_tools, tool_rules, updated_permissions};
 use super::ports::{AgentPorts, ChatSessionInfo, FreshStart};
 use super::route_memory;
 use super::session::{EventLog, Shared, Sink, Timing};
@@ -39,7 +39,7 @@ use crate::pysandbox::grants::{self, Folder};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Weak};
@@ -1711,6 +1711,9 @@ impl Session {
         let mut edit_ended = false;
         // an answer to a card came while the turn ran: the agent hears it now that the turn ended
         let mut resume = false;
+        // requests a kept rule answers, with no card (after the snapshots: the tool runs then)
+        let covered = self.covered_by_kept_rules(&out.events);
+        let mut answers: Vec<(String, Value)> = Vec::new();
         {
             let mut g = self.inner.lock();
             if g.live_gen != Some(gen) {
@@ -1919,7 +1922,12 @@ impl Session {
                 for r in resumes {
                     self.apply(&mut g, r, &mut started);
                 }
-                self.apply(&mut g, ev, &mut started);
+                match ev {
+                    AgentEvent::PermissionRequest {
+                        request_id, input, ..
+                    } if covered.contains(&request_id) => answers.push((request_id, input)),
+                    ev => self.apply(&mut g, ev, &mut started),
+                }
                 for ev in extra {
                     self.apply(&mut g, ev, &mut started);
                 }
@@ -1935,6 +1943,19 @@ impl Session {
                 &input,
                 by.as_ref(),
             );
+        }
+        if !answers.is_empty() {
+            let g = self.inner.lock();
+            for (request_id, input) in answers.iter().filter(|_| g.live_gen == Some(gen)) {
+                log::info!(target: "agent", "agent: a saved rule allowed a tool call");
+                let reply = PermissionReply::Allow {
+                    input,
+                    persist: None,
+                    rules: None,
+                    suggestions: &[],
+                };
+                self.transport.answer_permission(request_id, reply);
+            }
         }
         let ended_turn = closed.is_some();
         let mut finished_summary = None;
@@ -4082,6 +4103,51 @@ impl Session {
         answer(true)
     }
 
+    /// The requests of `events` that the rules Writer keeps for this project cover
+    /// (`ApprovalsPort::tool_rules`; the shell's are the gate's). Two things come before a rule: a
+    /// call that names the vault's configuration stays a card, for the gateway to refuse, and a file
+    /// reached through a link is not the one a folder's rule is about (`covered_by_tools`). Reads
+    /// the store and the disk, so not under the session's lock.
+    fn covered_by_kept_rules(&self, events: &[AgentEvent]) -> HashSet<String> {
+        let tools = self.backend.tools();
+        let asks: Vec<_> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                AgentEvent::PermissionRequest {
+                    request_id,
+                    tool,
+                    input,
+                    suggestions,
+                    ..
+                } if !tools.is_shell(tool) => Some((request_id, tool, input, suggestions)),
+                _ => None,
+            })
+            .collect();
+        if asks.is_empty() {
+            return HashSet::new();
+        }
+        let kept = self.ports.approvals().tool_rules(&self.cwd);
+        let Some(kept) = kept.filter(|k| !k.is_empty()) else {
+            return HashSet::new();
+        };
+        // whichever argument of a file tool is the path: text that is none leads through no link
+        let linked = |tool: &str, input: &Value| {
+            let args = input.as_object().into_iter().flat_map(|o| o.values());
+            tools.opens_files(tool)
+                && args.filter_map(Value::as_str).any(|p| {
+                    crate::fs_entry::symlink_in_path(Path::new(""), &self.cwd.join(p)).is_some()
+                })
+        };
+        let files = Some((self.root.as_path(), self.cwd.as_path()));
+        asks.into_iter()
+            .filter(|(_, tool, input, suggestions)| {
+                covered_by_tools(suggestions, &kept, linked(tool, input))
+                    && !super::vault_config::touches_vault_config(input, files)
+            })
+            .map(|(id, ..)| id.clone())
+            .collect()
+    }
+
     pub(crate) fn permission(
         &self,
         request_id: &str,
@@ -4090,6 +4156,9 @@ impl Session {
         rules: Option<Vec<String>>,
         message: Option<String>,
     ) -> Result<(), String> {
+        // on a server every tool's "Always allow" is Writer's own, not the shell's alone
+        let keeps_all = persist == Some(PermissionPersist::Project)
+            && self.ports.approvals().tool_rules(&self.cwd).is_some();
         let mut g = self.inner.lock();
         if g.live_gen.is_none() {
             return Err("this chat has no running process".into());
@@ -4113,14 +4182,26 @@ impl Session {
         // memory, matched by Writer's one matcher, the command answered once. Neither Claude's
         // settings file, nor its session rules, nor OpenCode's saved rules hold them, and a later
         // call still meets the gate first. The store is written outside the lock; one that cannot
-        // be written leaves the card open.
+        // be written leaves the card open. On a server the same holds for the "Always allow" of every
+        // other tool: what the backend would keep it in is a file its agents can write.
+        let shell = pending.shell;
         let own_rule = decision == PermissionDecision::Allow
-            && pending.shell
-            && matches!(
-                persist,
-                Some(PermissionPersist::Project | PermissionPersist::Session)
-            );
-        if own_rule {
+            && match persist {
+                Some(PermissionPersist::Project) => shell || keeps_all,
+                Some(PermissionPersist::Session) => shell,
+                _ => false,
+            };
+        if own_rule && !shell {
+            let tools = self.backend.tools();
+            let saved = tool_rules(&perms, &|t| tools.is_shell(t));
+            drop(g);
+            self.ports
+                .approvals()
+                .allow_tools(&self.cwd, &saved)
+                .map_err(approval_error("always", &saved))?;
+            log::info!(target: "agent", "agent: saved {} tool rule(s) for a project", saved.len());
+            g = self.live_request(request_id)?;
+        } else if own_rule {
             let tools = self.backend.tools();
             // only rules of the shell tool (a suggestion may carry another's)
             let saved: Vec<String> = allow_rules(&perms)
@@ -4145,13 +4226,7 @@ impl Session {
                     log::info!(target: "agent", "agent: saved {} shell rule(s) for a project", saved.len());
                 }
             }
-            g = self.inner.lock();
-            if g.live_gen.is_none() {
-                return Err("this chat has no running process".into());
-            }
-            if !g.pending.contains_key(request_id) {
-                return Err("unknown or already resolved permission request".into());
-            }
+            g = self.live_request(request_id)?;
             if persist == Some(PermissionPersist::Session) {
                 let mut added = false;
                 for rule in saved {
@@ -4215,6 +4290,18 @@ impl Session {
             self.set_state(&mut g, AgentSessionState::Running, "permission");
         }
         Ok(())
+    }
+
+    /// The session with the request `request_id` still open, after its rule was saved off the lock.
+    fn live_request(&self, request_id: &str) -> Result<StateGuard<'_>, String> {
+        let g = self.inner.lock();
+        if g.live_gen.is_none() {
+            return Err("this chat has no running process".into());
+        }
+        if !g.pending.contains_key(request_id) {
+            return Err("unknown or already resolved permission request".into());
+        }
+        Ok(g)
     }
 
     /// Answers an open question card: `answers` `None` declines it. The reply is the transport's
