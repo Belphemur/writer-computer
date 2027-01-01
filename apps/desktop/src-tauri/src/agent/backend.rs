@@ -437,7 +437,7 @@ fn mcp_target(ctx: &HelperCtx<'_>) -> ProbeTarget {
 
 impl BackendOps for ClaudeOps {
     fn label(&self) -> &'static str {
-        "Claude Code"
+        &super::chat_fold::agent_backends().claude_name
     }
 
     fn setting_keys(&self) -> &'static SettingKeys {

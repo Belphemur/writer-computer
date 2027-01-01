@@ -1,8 +1,9 @@
 {
-  "$comment": "Backend facts shared by Rust (src-tauri/src/agent/chat_fold.rs, backend.rs) and the web picker (features/agent/web/lib/backends.ts): the default backend id a new chat uses, the backend ids whose chat id doubles as the CLI session id (the chat id is passed as --session-id on first start), the backend ids whose blank model is the program's own default (any other backend takes its first enabled model), and the settings of the built-in backend's program, model and effort.",
+  "$comment": "Backend facts shared by Rust (src-tauri/src/agent/chat_fold.rs, backend.rs) and the web picker (features/agent/web/lib/backends.ts): the default backend id a new chat uses, the backend ids whose chat id doubles as the CLI session id (the chat id is passed as --session-id on first start), the backend ids whose blank model is the program's own default (any other backend takes its first enabled model), the built-in backend's name for a person (a feature's is its manifest's), and the settings of its program, model and effort.",
   "defaultBackendId": "claude",
   "sessionBackendIds": ["claude"],
   "ownDefaultModelIds": ["claude"],
+  "claudeName": "Claude Code",
   "claudeKeys": {
     "binaryPath": "agent.binary-path",
     "model": "agent.model",

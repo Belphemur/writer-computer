@@ -32,17 +32,18 @@ list is the state of the phase branch at its merge.
 - **Launcher:** `ST/agent/cli_launcher.rs` (`folder`, `dir_for`, `given`); on the image it is
   `/data/agents/shared/bin/writer`, host-owned, made when the agent feature starts, checked by
   `packaging/docker/verify-container.sh` `assert_launcher`.
-- **Python:** `ST/pysandbox/on_host.rs` is the one fact; every run on the image is refused until the
-  copy-back is safe for two users. bubblewrap cannot create a namespace as the agent under Docker's
-  default settings (seen in a container run), Landlock ABI 7 is there.
+- **Python:** `ST/pysandbox/mode.rs` is the one answer to what a script's sandbox can do on a machine and
+  why. bubblewrap needs the Docker options Writer passes (online and offline); with Docker's default
+  settings Landlock is there and runs offline only (phase 15).
 - **OpenCode:** one `opencode serve` for the vault, on Writer's own empty config home
-  (`GlobalConfig::SkippedOnServer`); chat-bound tools are cut by `cli::mcp::cut_off` until lane H;
-  setting names in `F/opencode/setting-keys.json`.
+  (`GlobalConfig::SkippedOnServer`); every Writer tool over the desktop's own
+  socket, `ServeHost::open_socket` (phase 15); setting names in `F/opencode/setting-keys.json`.
 - **Git:** `ST/git/location.rs` spells the git dir (`<data dir>/git/<vault id>/.git` on a server),
   `ST/git/host.rs` setup/clone/rollback/empty-vault guard, `ST/git/served.rs` reads a served vault
   with no link followed, `Exec::host_git` the hardened child; control commands `git.status`,
   `git.setup`, `git.sync`, `git.remote.remove` and the agent's `git_sync` / `git_resolve` in
-  `F/git/rust/host.rs`. `https://` remotes with a token only; no desktop page yet (lane E).
+  `F/git/rust/host.rs`. `https://` with a token or SSH with a deploy key, set up from the
+  desktop (`F/server/web/components/git-step.tsx`, phase 15).
   Shutdown order: git's last commit comes before the agent finishes its chat notes (TODOS).
 - **Image:** uv, a uv-managed Python and the OpenSSH client; CI job "Server image programs".
 - **Tests:** fakes go through `ST/test_script.rs` (`write_program`, `Gate`, `HANG`), waits use

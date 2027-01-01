@@ -3,7 +3,7 @@
 import { describe, expect, it } from "vite-plus/test";
 import { FEATURE_MANIFESTS } from "@/lib/features/manifests";
 import type { HostInfo } from "../web/ipc";
-import { gatewaySummary, runnableBackends } from "../web/lib/host-summary";
+import { backendLabel, gatewaySummary, runnableBackends } from "../web/lib/host-summary";
 
 describe("gatewaySummary", () => {
   it("maps absent and unconfigured to not configured and keeps every other state", () => {
@@ -16,6 +16,16 @@ describe("gatewaySummary", () => {
     expect(gatewaySummary({ state: "connecting" })).toBe("Gateway: connecting");
     expect(gatewaySummary({ state: "connected" })).toBe("Gateway: connected");
     expect(gatewaySummary({ state: "failed" })).toBe("Gateway: failed");
+  });
+});
+
+describe("backendLabel", () => {
+  it("names a backend as its own half does, and one it does not know by its id", () => {
+    expect(["claude", "opencode", "other"].map(backendLabel)).toEqual([
+      "Claude Code",
+      "OpenCode",
+      "other",
+    ]);
   });
 });
 

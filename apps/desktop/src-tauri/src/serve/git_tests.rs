@@ -102,6 +102,13 @@ impl Rig {
         }
     }
 
+    /// No sync begins by itself from here on. The one the cadence owes 10 seconds after a version goes over
+    /// the remote that works, and takes the error of a check that was just refused with it.
+    fn only_when_asked(&self) {
+        let (key, manual) = ("git.sync-interval", ConfigValue::String("manual".into()));
+        self.s.host.write_global_setting(key, manual).unwrap();
+    }
+
     /// The host stopped and started again.
     fn restarted(self) -> Rig {
         let dir = self.s.dir.clone();
@@ -955,6 +962,7 @@ fn a_new_key_takes_over_only_once_it_works() {
         return;
     }
     let r = Rig::new(&[("Plan.md", "one\n")]);
+    r.only_when_asked();
     let (_, url) = r.ssh_remote();
     r.prepare(json!({"url":url,"key":"made"}));
     let first = r.setup(json!({"url":url,"hostKeys":r.fingerprints()}));
@@ -1080,6 +1088,7 @@ fn a_setup_that_fails_leaves_the_remote_that_works() {
         return;
     }
     let r = Rig::new(&[("Plan.md", "one\n")]);
+    r.only_when_asked();
     let (_, url) = r.ssh_remote();
     r.prepare(json!({"url":url,"key":"made"}));
     let first = r.setup(json!({"url":url,"hostKeys":r.fingerprints()}));

@@ -405,12 +405,6 @@ mod tests {
             why: "`helper_command`: env_clear + its callers' env, from `agent::env` over `host_env::vars`",
         },
         Exempt {
-            file: "agent/config_sync.rs",
-            call: "spawner.command(&t.program)",
-            cfg: None,
-            why: "env_clear + the probe target's env, from `agent::env::current`",
-        },
-        Exempt {
             file: "features/opencode/rust/server.rs",
             call: "spawner.command(&spec.program)",
             cfg: None,

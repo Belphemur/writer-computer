@@ -27,9 +27,10 @@ use crate::agent::title::{sanitize_title, TitleAsker, TitleFailure};
 use crate::agent::transport::{Transport, TransportInit};
 use crate::features::host_list;
 use crate::features::scope::Spawner;
+use crate::features::Feature as _;
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 /// The id of the backend: the chat note's `writer-chat-backend`, the settings' namespace.
@@ -138,7 +139,11 @@ pub fn models_kept(
 
 impl BackendOps for Driver {
     fn label(&self) -> &'static str {
-        "OpenCode"
+        static NAME: LazyLock<String> = LazyLock::new(|| {
+            let manifest = super::Opencode.manifest();
+            manifest.expect("the manifest is valid").name
+        });
+        &NAME
     }
 
     fn setting_keys(&self) -> &'static SettingKeys {

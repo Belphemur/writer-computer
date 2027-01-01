@@ -112,7 +112,7 @@ async function knownClaudeModels(): Promise<BackendModel[]> {
 const CLAUDE: AgentBackendDescriptor = {
   id: CLAUDE_BACKEND_ID,
   label: "Claude",
-  product: "Claude Code",
+  product: backendsSpec.claudeName,
   glyph: "claude",
   status: "available",
   program: "claude",

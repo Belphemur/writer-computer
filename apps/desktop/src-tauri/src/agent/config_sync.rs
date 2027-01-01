@@ -19,11 +19,11 @@
 //! What the runner does with a stale chat is in `runner.rs` (`Session::config_changed`, `settle`).
 
 use super::backend::HelperCtx;
+use super::binary::helper_command;
 use super::events::{McpServerStatus, McpState};
 use super::session::{Shared, Timing};
 use crate::features::scope::Spawner;
 use std::collections::{BTreeSet, HashMap};
-use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -379,18 +379,7 @@ impl CliMcpProbe {
         spawner: &Spawner,
     ) -> Result<(bool, String), String> {
         let what = args[..2].join(" ");
-        let mut cmd = spawner.command(&t.program);
-        cmd.args(args)
-            .current_dir(&t.cwd)
-            .env_clear()
-            .envs(
-                t.env
-                    .iter()
-                    .map(|(k, v)| (OsString::from(k), OsString::from(v))),
-            )
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
+        let mut cmd = helper_command(spawner, &t.program, args, &t.cwd, t.env.clone());
         let mut child = spawner
             .process(&mut cmd)
             .map_err(|e| format!("could not run {what}: {e}"))?;

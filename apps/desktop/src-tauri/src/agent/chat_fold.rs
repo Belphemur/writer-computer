@@ -882,6 +882,8 @@ pub struct AgentBackends {
     pub session_backend_ids: Vec<String>,
     /// The backends whose blank model is the program's own default.
     pub own_default_model_ids: Vec<String>,
+    /// What a person calls the built-in backend.
+    pub claude_name: String,
     /// The settings of the built-in backend.
     pub claude_keys: super::backend::SettingKeys,
 }

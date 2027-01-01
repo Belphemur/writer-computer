@@ -1,4 +1,49 @@
-# Phase 15: a server does what the desktop does
+# Phases 15 to 18 as built, and the lane plan of phase 15
+
+## As built (2027-01-01)
+
+All four phases are on `feat/phase-15-server-parity`, one pull request (#134) to the default branch. Each lane
+was a stacked pull request with one blind review, squashed into the phase branch:
+
+| Phase | Lane                                                            | PR   | Commit     |
+| ----- | --------------------------------------------------------------- | ---- | ---------- |
+| 15    | 1 image: s6-overlay, one user, `pass`, confined agents, compose | #138 | `57873b57` |
+| 15    | 2 every Writer tool for every agent, Python on the image        | #144 | `4e99ebde` |
+| 15    | 3 cards in the room and on the desktop                          | #139 | `4be69ed6` |
+| 15    | 4 Git from the desktop, SSH deploy key (phase 14)               | #136 | `7d7f4ac6` |
+| 15    | deploy key in memory, out of reach of the agents                | #147 | `141967b3` |
+| 15    | tests that took each other's state on CI                        | #141 | `286ada15` |
+| 16    | 1 the encrypted file, Export… and Import… on the desktop        | #135 | `af43c33d` |
+| 16    | 2 `secrets.import`, Send secrets… and Import file… on a server  | #140 | `9c269128` |
+| 17    | A one path for a chat's images and PDFs                         | #137 | `723491f6` |
+| 17    | B pictures and PDFs from the Matrix room                        | #142 | `4f465868` |
+| 17    | C writing to a server's chat from the desktop, with files       | #143 | `dd0865ca` |
+| 17    | the room's line for a desktop message                           | #146 | `c790d4a4` |
+| 18    | A the list of MCP servers                                       | #145 | `d0f8e38e` |
+| 18    | B the sign-in to them                                           | #148 | `0960cbe2` |
+
+**Not built:** syncing a mounted folder that is already a clone; "Key file" in the setup dialog; a list of the
+approvals a server keeps; free text from a followed pane; the room's line when an MCP server needs a sign-in;
+pictures the bot posts. **What differs from the plan below:** `/data/agents/shared` and the settings snapshot
+stay, and no `ssh-agent` runs ([decision](../../../../docs/decisions/2027-01-01-hand-a-servers-deploy-key-to-git-in-memory-with-no-ssh-agent.md)).
+The rest of what was decided on the way is in the dated notes of each ADR.
+
+**Lessons:**
+
+1. **No direct commit on the phase branch while lanes are open**, docs included: each one makes every open lane
+   merge again and run its CI again. What a lane owes (ADR notes, router lines, changelog) goes to a notes file
+   and lands in one integration pass at the end.
+2. **The gates after every merge include the whole-tree scan tests** (`host_env::`, `path_inventory`, `every_`,
+   `no_other`, `_is_listed`), not only the modules the lane touched: two lanes that are green alone break a scan
+   together.
+3. **Merge only on a "CI gate" check that exists and is green.** A head with no check yet is not a green one.
+4. **The blind review is not a formality:** it found a NO-LAND in three of the last five lanes (#144 an agent's own
+   Python ran with the user's secrets, #145 a new key went to an old address, #148 a stored sign-in was erased
+   without asking). A fix pass made after the review has been read by nobody: name it for the whole-branch review.
+5. **Two lanes that are each right can open a hole together** (one user and an `ssh-agent`: #138 and #136, closed by
+   #147). Look at the security table of each ADR again once both are in.
+
+# The lane plan of phase 15 (2026-12-31)
 
 Added 2026-12-31 by the maintainer after phase 12 merged with four things a server could not do. ADRs
 (all 2026-12-31, the contract of each lane):

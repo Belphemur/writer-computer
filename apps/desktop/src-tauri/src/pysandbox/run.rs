@@ -609,6 +609,7 @@ pub fn env_names_set_by_the_sandbox() -> Vec<String> {
 #[cfg(unix)]
 fn limit(cmd: &mut Command, limits: &Limits) {
     use std::os::unix::process::CommandExt;
+    process_run::no_core_dump(cmd);
     let (memory, file) = (limits.memory, limits.file);
     // SAFETY: only `setrlimit`, which is async-signal-safe, runs between fork and exec.
     unsafe {
@@ -620,7 +621,6 @@ fn limit(cmd: &mut Command, limits: &Limits) {
                 };
                 libc::setrlimit(resource, &l);
             };
-            set(libc::RLIMIT_CORE, 0);
             set(libc::RLIMIT_FSIZE, file);
             // macOS ignores the address-space limit; Linux enforces it
             #[cfg(target_os = "linux")]

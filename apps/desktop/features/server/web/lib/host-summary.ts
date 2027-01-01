@@ -1,21 +1,23 @@
 // Terse one-line host summaries shared by the setup Done step and the Settings > Server row
 // (SPECs/server-mode-spec.md §5.2): vault, agents and gateway state.
 import { FEATURE_MANIFESTS } from "@/lib/features/manifests";
+import backendsSpec from "@shared/agent-backends.json";
 import type { HostAgent, HostCheck, HostInfo, HostSummary } from "../ipc";
 
-const BACKEND_LABELS: Record<string, string> = {
-  claude: "Claude Code",
-  opencode: "OpenCode",
-};
+const featureName = (id: string) => FEATURE_MANIFESTS.find((m) => m.id === id)?.name ?? id;
 
-export const backendLabel = (backend: string) => BACKEND_LABELS[backend] ?? backend;
+/** The core's own backend; every other one is the feature of that id. */
+const CLAUDE = "claude";
+
+/** As the Rust half names them (`BackendOps::label`). */
+export const backendLabel = (backend: string) =>
+  backend === CLAUDE ? backendsSpec.claudeName : featureName(backend);
 
 /** The agents a host can run: Claude, which is the core's own, and every other one whose feature the
  *  host reports as live. Setup offers no install and no login for the rest. */
 export function runnableBackends(info: HostInfo | null): string[] {
-  return Object.keys(BACKEND_LABELS).filter(
-    (id) => id === "claude" || info?.features?.includes(id),
-  );
+  const backends = FEATURE_MANIFESTS.filter((m) => m.extends?.includes("agent.backends"));
+  return [CLAUDE, ...backends.map((m) => m.id).filter((id) => info?.features?.includes(id))];
 }
 
 /** `Claude Code 2.1.325 · OpenCode not installed` (or `No agents` when none are reported). */
@@ -37,8 +39,6 @@ export const changedAddressText = ({
   addressWas,
 }: Pick<HostSummary, "address" | "addressWas">): string | null =>
   addressWas ? `Address changed: ${addressWas} → ${address}` : null;
-
-const featureName = (id: string) => FEATURE_MANIFESTS.find((m) => m.id === id)?.name ?? id;
 
 export type HostTrouble = { tone: "warning" | "danger"; text: string };
 

@@ -48,7 +48,7 @@ export default defineFeature({
       {
         id: manifest.contributes.agentBackends[0]!,
         backendId: OPENCODE_BACKEND_ID,
-        label: "OpenCode",
+        label: manifest.name,
         glyph: "O",
         program: "opencode",
         installUrl: "https://opencode.ai/docs/",
