@@ -12,7 +12,7 @@ use super::core::cards::CardKey;
 use crate::agent::backend::AgentModel;
 use crate::agent::cards::{CardPlace, CardReply, ALREADY_ANSWERED};
 use crate::agent::events::AgentEvent;
-use crate::agent::host_chats::{ChatNews, ChatSink, HostChats};
+use crate::agent::host_chats::{ChatNews, ChatSink, HostChats, HostMessage};
 use crate::agent::host_settings::host_permission_mode;
 use crate::agent::session::{AgentSessions, SessionOrigin, AGENT_UNAVAILABLE};
 use crate::features::host::Host;
@@ -256,17 +256,19 @@ impl AgentPort for HostAgent {
             .get(chat_id)
             .cloned()
             .ok_or_else(|| "chat is not open".to_string())?;
-        agent.send(
-            &open,
-            SessionOrigin::HostGateway,
-            Some(room_sink(
-                sink,
-                Arc::downgrade(agent.sessions()),
-                open.label.clone(),
-                chat_id.to_string(),
-            )),
-            text,
-        )?;
+        agent
+            .send(
+                &open,
+                SessionOrigin::HostGateway,
+                Some(room_sink(
+                    sink,
+                    Arc::downgrade(agent.sessions()),
+                    open.label.clone(),
+                    chat_id.to_string(),
+                )),
+                HostMessage::text(text),
+            )
+            .map_err(|e| e.to_string())?;
         if !self.is_open(chat_id) {
             // the gateway stopped or the chat was closed before the agent knew of this message
             agent.close(&open.label, chat_id);

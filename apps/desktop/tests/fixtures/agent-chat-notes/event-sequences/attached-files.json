@@ -1,0 +1,58 @@
+{
+  "initial": null,
+  "chat": {
+    "title": "Plan the Q4 review",
+    "projectPath": "Projects/Demo",
+    "backendId": "claude",
+    "session": {
+      "sessionId": "5328964b-5fe4-4e06-8843-5cf92bdc9e7c",
+      "cliVersion": "2.1.325",
+      "model": "claude-sonnet-5-5"
+    },
+    "resumeSessionId": null,
+    "reportedModel": null
+  },
+  "chosenModel": "claude-sonnet-5-5",
+  "sentLines": [
+    {
+      "messageId": "m-u1",
+      "text": "",
+      "context": [
+        {
+          "kind": "image",
+          "path": ".writer/chats/assets/photo 1.jpg"
+        }
+      ],
+      "ts": 1794906725123
+    },
+    {
+      "messageId": "u-queued",
+      "text": "and see @Plans/Garden.md",
+      "context": [
+        {
+          "kind": "note",
+          "path": "Plans/Garden.md"
+        },
+        {
+          "kind": "document",
+          "path": "papers/beans.pdf"
+        }
+      ],
+      "ts": 1794906725123,
+      "record": false
+    }
+  ],
+  "events": [],
+  "steps": [
+    {
+      "kind": "event",
+      "ts": 1794906730123,
+      "event": {
+        "type": "message-received",
+        "messageId": "u-queued"
+      }
+    }
+  ],
+  "now": 1794906726123,
+  "owner": null
+}

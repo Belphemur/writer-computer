@@ -1,0 +1,30 @@
+{
+  "$comment": "What the user reads when a file, or a message of files, is not taken: `refused` of agent-chat-files.json filled in. Rust (src-tauri/src/agent/files.rs, FileRefused) knows no name, so it asserts the cases without `file`; the pane (features/agent/web/lib/chat-files.ts) asserts all. `limit` is in files or MB.",
+  "cases": [
+    {
+      "why": "unsupported",
+      "said": "The file is not an image or PDF a chat can read (png, jpg, gif, webp, pdf)"
+    },
+    {
+      "why": "unsupported",
+      "file": "a$&.svg",
+      "said": "a$&.svg is not an image or PDF a chat can read (png, jpg, gif, webp, pdf)"
+    },
+    { "why": "tooLarge", "kind": "image", "limit": 25, "said": "The file is over the 25 MB limit" },
+    {
+      "why": "tooLarge",
+      "kind": "document",
+      "limit": 22,
+      "said": "The file is over the 22 MB PDF limit"
+    },
+    {
+      "why": "tooLarge",
+      "kind": "document",
+      "limit": 22,
+      "file": "big.pdf",
+      "said": "big.pdf is over the 22 MB PDF limit"
+    },
+    { "why": "tooMany", "limit": 10, "said": "At most 10 files in one message" },
+    { "why": "totalTooLarge", "limit": 60, "said": "The files are over 60 MB together" }
+  ]
+}

@@ -1,0 +1,166 @@
+{
+  "$comment": "The lines about a message's files in its prompt. `sent` is buildPrompt (features/agent/web/lib/context-text.ts) of text, refs and files, and with_file_lines (src-tauri/src/agent/files.rs) of prompt and files; `prompt` is buildPrompt of text and refs.",
+  "cases": [
+    {
+      "name": "an image",
+      "text": "what is this?",
+      "refs": [],
+      "files": [
+        {
+          "kind": "image",
+          "path": ".writer/chats/assets/a.png"
+        }
+      ],
+      "cwd": null,
+      "prompt": "what is this?",
+      "sent": "what is this?\n\n<references>\nAttached by the user, paths relative to the working directory (read them with the Read tool when relevant):\n- @.writer/chats/assets/a.png (image, also attached to this message)\n</references>"
+    },
+    {
+      "name": "a PDF",
+      "text": "sum it up",
+      "refs": [],
+      "files": [
+        {
+          "kind": "document",
+          "path": "papers/a.pdf"
+        }
+      ],
+      "cwd": null,
+      "prompt": "sum it up",
+      "sent": "sum it up\n\n<references>\nAttached by the user, paths relative to the working directory (read them with the Read tool when relevant):\n- @papers/a.pdf (PDF, also attached to this message)\n</references>"
+    },
+    {
+      "name": "two images, one of them twice",
+      "text": "compare",
+      "refs": [],
+      "files": [
+        {
+          "kind": "image",
+          "path": "a.png"
+        },
+        {
+          "kind": "image",
+          "path": "b.png"
+        },
+        {
+          "kind": "image",
+          "path": "a.png"
+        }
+      ],
+      "cwd": null,
+      "prompt": "compare",
+      "sent": "compare\n\n<references>\nAttached by the user, paths relative to the working directory (read them with the Read tool when relevant):\n- @a.png (image, also attached to this message)\n- @b.png (image, also attached to this message)\n</references>"
+    },
+    {
+      "name": "a name with spaces",
+      "text": "look",
+      "refs": [],
+      "files": [
+        {
+          "kind": "image",
+          "path": ".writer/chats/assets/Pasted image 1.png"
+        }
+      ],
+      "cwd": null,
+      "prompt": "look",
+      "sent": "look\n\n<references>\nAttached by the user, paths relative to the working directory (read them with the Read tool when relevant):\n- @\".writer/chats/assets/Pasted image 1.png\" (image, also attached to this message)\n</references>"
+    },
+    {
+      "name": "a project's file and one outside of it",
+      "text": "look",
+      "refs": [],
+      "files": [
+        {
+          "kind": "image",
+          "path": "Projects/Demo/.chats/assets/a.png"
+        },
+        {
+          "kind": "image",
+          "path": "pics/b(1).png"
+        }
+      ],
+      "cwd": "Projects/Demo",
+      "prompt": "look",
+      "sent": "look\n\n<references>\nAttached by the user, paths relative to the working directory (read them with the Read tool when relevant):\n- @.chats/assets/a.png (image, also attached to this message)\n- @../../pics/b(1).png (image, also attached to this message)\n</references>"
+    },
+    {
+      "name": "a path that is not the vault's keeps its slash",
+      "text": "look",
+      "refs": [],
+      "files": [
+        {
+          "kind": "image",
+          "path": "/pics/a.png"
+        }
+      ],
+      "cwd": "Projects/Demo",
+      "prompt": "look",
+      "sent": "look\n\n<references>\nAttached by the user, paths relative to the working directory (read them with the Read tool when relevant):\n- @/pics/a.png (image, also attached to this message)\n</references>"
+    },
+    {
+      "name": "a prompt that names a note already",
+      "text": "see @Plans/Garden.md",
+      "refs": [
+        {
+          "kind": "note",
+          "path": "Plans/Garden.md"
+        }
+      ],
+      "files": [
+        {
+          "kind": "image",
+          "path": "a.png"
+        },
+        {
+          "kind": "document",
+          "path": "b.pdf"
+        }
+      ],
+      "cwd": null,
+      "prompt": "see @Plans/Garden.md\n\n<references>\nAttached by the user, paths relative to the working directory (read them with the Read tool when relevant):\n- @Plans/Garden.md (note)\n</references>",
+      "sent": "see @Plans/Garden.md\n\n<references>\nAttached by the user, paths relative to the working directory (read them with the Read tool when relevant):\n- @Plans/Garden.md (note)\n- @a.png (image, also attached to this message)\n- @b.pdf (PDF, also attached to this message)\n</references>"
+    },
+    {
+      "name": "a leading command gets no block",
+      "text": "/tidy this",
+      "refs": [],
+      "files": [
+        {
+          "kind": "image",
+          "path": "a.png"
+        }
+      ],
+      "cwd": null,
+      "prompt": "/tidy this",
+      "sent": "/tidy this"
+    },
+    {
+      "name": "a leading path is no command",
+      "text": "/usr/bin is what?",
+      "refs": [],
+      "files": [
+        {
+          "kind": "image",
+          "path": "a.png"
+        }
+      ],
+      "cwd": null,
+      "prompt": "/usr/bin is what?",
+      "sent": "/usr/bin is what?\n\n<references>\nAttached by the user, paths relative to the working directory (read them with the Read tool when relevant):\n- @a.png (image, also attached to this message)\n</references>"
+    },
+    {
+      "name": "a picture alone",
+      "text": "",
+      "refs": [],
+      "files": [
+        {
+          "kind": "image",
+          "path": "a.png"
+        }
+      ],
+      "cwd": null,
+      "prompt": "",
+      "sent": "\n\n<references>\nAttached by the user, paths relative to the working directory (read them with the Read tool when relevant):\n- @a.png (image, also attached to this message)\n</references>"
+    }
+  ]
+}

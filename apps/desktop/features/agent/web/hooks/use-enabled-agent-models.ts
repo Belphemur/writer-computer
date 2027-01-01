@@ -1,10 +1,17 @@
 import { useMemo, useRef } from "react";
-import type { ModelChoice } from "@features/agent/web/lib/model-ids";
+import { DEFAULT_MODEL_ID, type ModelChoice } from "@features/agent/web/lib/model-ids";
+import type { ChatId, ContextRef } from "@features/agent/web/lib/events";
+import { useChatModel } from "@features/agent/web/hooks/use-agent";
 import { useSettingsStore } from "@/stores/settings-store";
-import { stringList, withCustomModels, type BackendModel } from "@/lib/features/agent-backends";
+import {
+  resolveModel,
+  stringList,
+  withCustomModels,
+  type BackendModel,
+} from "@/lib/features/agent-backends";
 import { useBackendModels } from "@/hooks/use-backend-models";
 import { backendOrDefault } from "@features/agent/web/lib/backends";
-import { liveModelChoices } from "@features/agent/web/lib/live-models";
+import { liveModelChoices, modelRefusal } from "@features/agent/web/lib/live-models";
 
 const EMPTY: BackendModel[] = [];
 
@@ -44,4 +51,20 @@ export function useChatModelChoices(
       offProviders,
     );
   }, [live, models, disabled, offProviders, currentModel, sessionModel, ownDefault]);
+}
+
+/** Why the chat's model cannot take a message with `refs` (`modelRefusal`), or null: the model the
+ *  chat asks for, else the one its session runs, else the one a blank choice starts. */
+export function useModelRefusal(chatId: ChatId, refs: readonly ContextRef[]): string | null {
+  const { choice, sessionModel, backendId } = useChatModel(chatId);
+  const backend = backendOrDefault(backendId);
+  const { state } = useBackendModels(backend.modelsSource === "live" ? backend : null);
+  const models = state.status === "ready" ? state.models : EMPTY;
+  const disabled = useSettingList(backend.keys.disabledModels);
+  const offProviders = useSettingList(backend.keys.disabledProviders);
+  const blank =
+    backend.blankModel === "backend-default"
+      ? DEFAULT_MODEL_ID
+      : (resolveModel(models, disabled, null, offProviders)?.id ?? null);
+  return modelRefusal(models, choice.model ?? sessionModel ?? blank, refs);
 }

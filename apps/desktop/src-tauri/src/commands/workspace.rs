@@ -1133,8 +1133,9 @@ mod tests {
         let scope = app.asset_protocol_scope();
         let img = root.join("New project/.chats/assets/x.png");
         assert!(!scope.is_allowed(&img));
+        let png = b"\x89PNG\r\n\x1a\n";
         let saved =
-            crate::agent::files::save_bytes(&root, Some("New project"), "x.png", &[1, 2]).unwrap();
+            crate::agent::files::save_bytes(&root, Some("New project"), "x.png", png).unwrap();
         allow_chat_assets_dir(app.handle(), saved.abs_path.parent().unwrap());
         assert!(scope.is_allowed(&img));
         assert!(!scope.is_allowed(root.join("New project/.chats/chat.md")));

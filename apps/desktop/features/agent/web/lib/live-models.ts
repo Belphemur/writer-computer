@@ -19,6 +19,8 @@ import {
 } from "@/lib/features/agent-backends";
 import { useSettingsStore } from "@/stores/settings-store";
 import type { AgentBackendDescriptor } from "./backends";
+import { cannotRead, isChatFileRef } from "./chat-files";
+import type { ContextRef } from "./events";
 import { DEFAULT_MODEL_ID, type ModelChoice } from "./model-ids";
 
 /** The reported id of a running model without a context-size mark (`claude-opus-5-5[1m]`). */
@@ -60,6 +62,22 @@ export function modelOfId(models: readonly BackendModel[], id: string): BackendM
     models.find((m) => m.id === id) ??
     models.find((m) => m.id !== DEFAULT_MODEL_ID && m.resolvesTo === running)
   );
+}
+
+/** Why the model `running` cannot take a message with `refs`, or null. Only a "no" of the list
+ *  refuses: a model it does not have, or says nothing of, gets the file. `running` can carry its
+ *  effort (`<id>#<level>`). Twin of `files::refuse_unreadable` in Rust, which has the last word. */
+export function modelRefusal(
+  models: readonly BackendModel[],
+  running: string | null,
+  refs: readonly ContextRef[],
+): string | null {
+  if (!running) return null;
+  const model = modelOfId(models, running) ?? modelOfId(models, running.split("#")[0]!);
+  if (!model) return null;
+  const reads = { image: model.image, document: model.pdf };
+  const refused = refs.filter(isChatFileRef).find((r) => reads[r.kind] === false);
+  return refused ? cannotRead(model.label, refused.kind) : null;
 }
 
 export function liveModelChoices(

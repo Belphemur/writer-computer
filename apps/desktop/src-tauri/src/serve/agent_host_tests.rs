@@ -7,7 +7,7 @@ use super::*;
 use crate::agent::cards::{CardChoice, CardEnd, CardKind, CardPlace, CardReply, OpenCard};
 use crate::agent::chat_store::{self, ExpectedWriter, Quiet};
 use crate::agent::events::AgentEvent;
-use crate::agent::host_chats::{ChatNews, ChatSink, HostChat, HostChats};
+use crate::agent::host_chats::{ChatNews, ChatSink, HostChat, HostChats, HostMessage, SendRefused};
 use crate::agent::session::SessionOrigin;
 use crate::config::ConfigValue;
 use crate::features::host::Host as FeatureHost;
@@ -22,7 +22,7 @@ const DESK: &str = "desk-1";
 /// The host with the fake `claude` as its agent program, which notes how it was started.
 pub(crate) struct AgentHost {
     pub(crate) served: Served,
-    log: PathBuf,
+    pub(super) log: PathBuf,
     child_env: PathBuf,
 }
 
@@ -85,37 +85,23 @@ impl AgentHost {
     }
 
     fn device(&self) -> String {
-        crate::device::existing_id(&self.served.data).unwrap()
+        device(&self.served)
     }
 
-    /// A chat this host owns, with its note and no message.
     pub(crate) fn chat(&self) -> HostChat {
-        let root = &self.served.root;
-        let chat_id = uuid::Uuid::new_v4().to_string();
-        let note =
-            format!("---\nwriter-chat-id: \"{chat_id}\"\nwriter-chat-title: \"Plans\"\n---\n");
-        chat_store::save_with(
-            root,
-            &chat_id,
-            &note,
-            Some("Plans"),
-            &ExpectedWriter::none(),
-            &Quiet,
-        )
-        .unwrap();
-        chat_store::claim_if_unowned(root, &chat_id, &self.device(), 1_000, &Quiet).unwrap();
-        HostChat {
-            root: root.clone(),
-            label: SERVE_LABEL.into(),
-            chat_id,
-            project_path: None,
-            backend: None,
-            model: None,
-        }
+        chat_of(&self.served)
     }
 
     /// Send `text` to the chat; what the chat says from then on is the answer, an error in it too.
     pub(crate) fn send(&self, chat: &HostChat, text: &str) -> Arc<parking_lot::Mutex<String>> {
+        self.send_message(chat, HostMessage::text(text))
+    }
+
+    pub(crate) fn send_message(
+        &self,
+        chat: &HostChat,
+        message: HostMessage,
+    ) -> Arc<parking_lot::Mutex<String>> {
         let said = Arc::new(parking_lot::Mutex::new(String::new()));
         let into = Arc::clone(&said);
         let sink: ChatSink = Arc::new(move |news| match news {
@@ -129,11 +115,8 @@ impl AgentHost {
             } => into.lock().push_str(text),
             _ => {}
         });
-        if let Err(e) = self
-            .chats()
-            .send(chat, SessionOrigin::HostControl, Some(sink), text)
-        {
-            panic!("{text}: {e}: {}", said.lock());
+        if let Err(e) = send_to(&self.chats(), chat, Some(sink), message) {
+            panic!("{e}: {}", said.lock());
         }
         said
     }
@@ -227,6 +210,45 @@ impl AgentHost {
     fn control(&self, command: &str, args: Value) -> Result<Value, IpcError> {
         self.served.control(command, args)
     }
+}
+
+fn device(served: &Served) -> String {
+    crate::device::existing_id(&served.data).unwrap()
+}
+
+/// A chat this host owns, with its note and no message.
+pub(crate) fn chat_of(served: &Served) -> HostChat {
+    let root = &served.root;
+    let chat_id = uuid::Uuid::new_v4().to_string();
+    let note = format!("---\nwriter-chat-id: \"{chat_id}\"\nwriter-chat-title: \"Plans\"\n---\n");
+    chat_store::save_with(
+        root,
+        &chat_id,
+        &note,
+        Some("Plans"),
+        &ExpectedWriter::none(),
+        &Quiet,
+    )
+    .unwrap();
+    chat_store::claim_if_unowned(root, &chat_id, &device(served), 1_000, &Quiet).unwrap();
+    HostChat {
+        root: root.clone(),
+        label: SERVE_LABEL.into(),
+        chat_id,
+        project_path: None,
+        backend: None,
+        model: None,
+    }
+}
+
+/// A message as a paired desktop's: no caller but this names whose session it starts.
+pub(crate) fn send_to(
+    chats: &HostChats,
+    chat: &HostChat,
+    sink: Option<ChatSink>,
+    message: HostMessage,
+) -> Result<(), SendRefused> {
+    chats.send(chat, SessionOrigin::HostControl, sink, message)
 }
 
 fn values_of<'a>(argv: &'a [String], flag: &str) -> Vec<&'a str> {
@@ -963,7 +985,10 @@ fn who_listens_first_hears_that_the_chat_is_not_saved() {
         let (told, sink) = unsaved();
         for text in ["one", "two"] {
             let origin = SessionOrigin::HostControl;
-            let sent = h.chats().send(&chat, origin, Some(Arc::clone(&sink)), text);
+            let message = HostMessage::text(text);
+            let sent = h
+                .chats()
+                .send(&chat, origin, Some(Arc::clone(&sink)), message);
             sent.unwrap();
         }
         assert_eq!(*told.lock(), [true]);
@@ -981,12 +1006,10 @@ fn a_first_message_the_stopping_agent_overtakes_is_refused() {
     chats.set_start_hook(Some(Arc::new(move || {
         weak.upgrade().unwrap().close_vault(SERVE_LABEL);
     })));
-    let sent = chats.send(&chat, SessionOrigin::HostControl, None, "too late");
+    let message = HostMessage::text("too late");
+    let sent = chats.send(&chat, SessionOrigin::HostControl, None, message);
     chats.set_start_hook(None);
-    assert_eq!(
-        sent,
-        Err("the chat ended before the message was sent".into())
-    );
+    assert_eq!(sent, Err(SendRefused::Ended));
     wait_for("no session is left", || {
         chats.sessions().by_chat(&chat.chat_id).is_none()
     });

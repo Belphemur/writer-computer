@@ -15,6 +15,7 @@ import {
   sendAgentNow,
   setAgentDraft,
   stopAgent,
+  draftFileCount,
 } from "@features/agent/web/hooks/agent-api";
 import {
   useActiveNoteRelative,
@@ -26,7 +27,7 @@ import {
   type Chat,
   type Draft,
 } from "@features/agent/web/hooks/use-agent";
-import type { ContextRef } from "@features/agent/web/lib/events";
+import type { ChatId, ContextRef } from "@features/agent/web/lib/events";
 import { alwaysChoice, alwaysTooLong } from "@features/agent/web/lib/tool-kinds";
 import {
   searchMentions,
@@ -50,6 +51,7 @@ import { registerComposerHandle } from "@features/agent/web/lib/composer-handle"
 import { stripQuotes } from "@features/agent/web/lib/inline-quote";
 import { findSecrets, removeMatch, type SecretMatch } from "@features/agent/web/lib/secret-scan";
 import { chatHistoryClient } from "@features/agent/web/lib/chat-history-client";
+import { useModelRefusal } from "@features/agent/web/hooks/use-enabled-agent-models";
 import { canStop, isBusy, isComposerDisabled } from "@features/agent/web/lib/reduce";
 import { CHAT_OWNERSHIP_REFUSED_NOTICE } from "@features/agent/web/stores/agent-store";
 import { selectRemoteWaits, useRemoteCards } from "@features/agent/web/stores/remote-cards";
@@ -63,6 +65,7 @@ import {
 } from "@features/agent/web/lib/slash-commands";
 import { applyTrigger, findTrigger, type Trigger } from "@features/agent/web/lib/trigger";
 import { getWorkspaceRoot } from "@/hooks/workspace-api";
+import { keyedQueue } from "@/lib/keyed-queue";
 import { getRelativePath } from "@/lib/paths";
 import { fuzzySearch } from "@/lib/tauri";
 import { ComposerActions } from "./composer-actions";
@@ -115,6 +118,8 @@ export function placeholder(chat: Chat, startsBranch: boolean): string {
       return "Ask anything, @ to add context, / for commands";
   }
 }
+
+const { run: attachInOrder } = keyedQueue<ChatId>();
 
 export function Composer({
   chat,
@@ -177,22 +182,25 @@ export function Composer({
   const projectPath = chat.projectPath;
   const [dropOver, setDropOver] = useState(false);
   const attachFiles = useCallback(
-    async (sources: readonly ChatFileSource[]) => {
-      const root = getWorkspaceRoot();
-      const resolved = sources.map((s) =>
-        s.kind === "vault" && root ? { ...s, path: getRelativePath(s.path, root) } : s,
-      );
-      const { refs, mentions, notices } = await attachChatFiles(resolved, {
-        projectPath,
-        saveImage: chatHistoryClient.saveImage,
-        importFile: chatHistoryClient.importFile,
-        readBase64: fileToBase64,
-        pdfPages: pdfPagesIo(root),
-      });
-      if (refs.length > 0) addAgentDraftImages(chatId, refs);
-      mentionInDraft(chatId, mentions);
-      if (notices.length > 0) showEditorNotice(notices.join("\n"));
-    },
+    // each counts the files that the paste or drop before it attached
+    (sources: readonly ChatFileSource[]) =>
+      attachInOrder(chatId, async () => {
+        const root = getWorkspaceRoot();
+        const resolved = sources.map((s) =>
+          s.kind === "vault" && root ? { ...s, path: getRelativePath(s.path, root) } : s,
+        );
+        const { refs, mentions, notices } = await attachChatFiles(resolved, {
+          projectPath,
+          attached: draftFileCount(chatId),
+          saveImage: chatHistoryClient.saveImage,
+          importFile: chatHistoryClient.importFile,
+          readBase64: fileToBase64,
+          pdfPages: pdfPagesIo(root),
+        });
+        if (refs.length > 0) addAgentDraftImages(chatId, refs);
+        mentionInDraft(chatId, mentions);
+        if (notices.length > 0) showEditorNotice(notices.join("\n"));
+      }),
     [chatId, projectPath],
   );
   // Text dragged out of a note (HTML5 drag, its source on the drag) is quoted into the text at the
@@ -249,6 +257,8 @@ export function Composer({
   // a run of the chat that goes on after its turn is stopped by Stop too
   const stoppable = canStop(chat, useRemoteCards(selectRemoteWaits(chatId)));
   const text = draft.text;
+  // the picture stays in the draft: another model takes it
+  const cannotRead = useModelRefusal(chatId, draft.mentions);
 
   /** What the pills of the draft are checked against: the attached refs (the active note's
    *  included) and the known skills (undefined until some are listed: nothing is judged). */
@@ -392,6 +402,8 @@ export function Composer({
   /** Sends the message, or holds it when it holds a token (checked here, locally, and never
    *  logged). `anyway` is the person's "Send anyway". */
   function dispatch(now: boolean, anyway = false) {
+    // with no text, "send now" is about the queued message, not this draft
+    if (cannotRead && text.trim()) return;
     if (!anyway) {
       const matches = findSecrets(text);
       if (matches.length > 0) {
@@ -637,8 +649,8 @@ export function Composer({
           busy={busy}
           stoppable={stoppable}
           stopping={chat.state === "cancelling"}
-          canSend={text.trim() !== "" && !disabled && !waitingForSummary}
-          sendHint={waitingForSummary ? "Waiting for the summary" : undefined}
+          canSend={text.trim() !== "" && !disabled && !waitingForSummary && !cannotRead}
+          sendHint={waitingForSummary ? "Waiting for the summary" : (cannotRead ?? undefined)}
           onSend={send}
         />
       </div>
@@ -652,6 +664,15 @@ export function Composer({
             view.current?.focus();
           }}
         />
+      )}
+      {cannotRead && (
+        <p
+          role="status"
+          data-agent-cannot-read
+          className="mx-3 -mt-1 mb-2 text-[11.5px] text-text-muted"
+        >
+          {cannotRead}
+        </p>
       )}
       {unattached.length > 0 && (
         <p

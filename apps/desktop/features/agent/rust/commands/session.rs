@@ -17,7 +17,7 @@ use crate::agent::events::*;
 use crate::agent::model_cache;
 use crate::agent::ports::InjectAgentsMd;
 use crate::agent::project_context::SourceIndex;
-use crate::agent::session::{Sink, StartedIds};
+use crate::agent::session::{PaneMessage, Sink, StartedIds, Way};
 use crate::agent::start_assembly::{assemble_start, StartInput};
 use crate::commands::blocking;
 use crate::error::AppError;
@@ -253,12 +253,27 @@ pub async fn agent_start<R: Runtime>(
     .await
 }
 
+fn message<'a>(
+    id: &'a str,
+    text: String,
+    context: &'a [ContextRef],
+    accepted: Option<bool>,
+) -> PaneMessage<'a> {
+    PaneMessage {
+        accepted: accepted == Some(true),
+        ..PaneMessage::new(id, text, context)
+    }
+}
+
+/// `accepted`: the files of the message were taken for the chat's model while it waited behind a
+/// turn, so the model of now is not asked about them.
 #[tauri::command]
 pub async fn agent_send<R: Runtime>(
     chat_id: ChatId,
     message_id: MessageId,
     text: String,
     context: Vec<ContextRef>,
+    accepted: Option<bool>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<HandOff, AppError> {
@@ -269,7 +284,7 @@ pub async fn agent_send<R: Runtime>(
     log::info!(target: "agent", "agent: send entered for chat {short} ({} context ref(s))", context.len());
     blocking(move || {
         let sent = sessions(&app)?
-            .send(&label, &chat_id, &message_id, text, &context)
+            .deliver(&label, &chat_id, message(&message_id, text, &context, accepted), Way::Send)
             .map_err(AppError::from);
         log::info!(target: "agent", "agent: send for chat {short} returned in {}ms (ok {})", began.elapsed().as_millis(), sent.is_ok());
         sent
@@ -286,6 +301,7 @@ pub async fn agent_steer<R: Runtime>(
     message_id: MessageId,
     text: String,
     context: Vec<ContextRef>,
+    accepted: Option<bool>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<HandOff, AppError> {
@@ -293,7 +309,12 @@ pub async fn agent_steer<R: Runtime>(
     let label = webview.label().to_string();
     blocking(move || {
         sessions(&app)?
-            .steer(&label, &chat_id, &message_id, text, &context)
+            .deliver(
+                &label,
+                &chat_id,
+                message(&message_id, text, &context, accepted),
+                Way::Steer,
+            )
             .map_err(AppError::from)
     })
     .await
@@ -308,6 +329,7 @@ pub async fn agent_queue<R: Runtime>(
     message_id: MessageId,
     text: String,
     context: Vec<ContextRef>,
+    accepted: Option<bool>,
     webview: tauri::Webview<R>,
     app: tauri::AppHandle<R>,
 ) -> Result<HandOff, AppError> {
@@ -315,7 +337,12 @@ pub async fn agent_queue<R: Runtime>(
     let label = webview.label().to_string();
     blocking(move || {
         sessions(&app)?
-            .queue_line(&label, &chat_id, &message_id, text, &context)
+            .deliver(
+                &label,
+                &chat_id,
+                message(&message_id, text, &context, accepted),
+                Way::Queue,
+            )
             .map_err(AppError::from)
     })
     .await

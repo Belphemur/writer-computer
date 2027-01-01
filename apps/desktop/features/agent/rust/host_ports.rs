@@ -23,6 +23,12 @@ impl SettingsPort for Settings {
     fn number(&self, label: &str, key: &str) -> Option<f64> {
         features::host_number(&*self.0, label, key)
     }
+
+    fn known_models(&self, backend: &str) -> Vec<crate::agent::backend::AgentModel> {
+        let dir = self.0.app_data_dir();
+        dir.and_then(|dir| crate::agent::model_cache::read(&dir, backend))
+            .unwrap_or_default()
+    }
 }
 
 /// [`GuidancePort`] over the features that are on where this runs, read from the global settings in

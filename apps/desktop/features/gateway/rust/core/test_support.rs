@@ -970,6 +970,8 @@ fn listed_model(spec: &str) -> AgentModel {
         description: None,
         supports_effort: false,
         effort_levels: Vec::new(),
+        images: None,
+        pdfs: None,
     }
 }
 
