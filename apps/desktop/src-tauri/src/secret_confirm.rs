@@ -440,6 +440,24 @@ pub fn approve_shell_always(
     store.shell_rules_allow(project, rules)
 }
 
+/// "Always allow" of the rules of any other tool in `project`, where Writer keeps them (a server).
+pub fn approve_tools_always(
+    store: &PluginSecrets,
+    confirm: &dyn Confirm,
+    project: &str,
+    rules: &[String],
+) -> Result<(), String> {
+    ask(
+        confirm,
+        format!(
+            "Always allow the agent to use tools as these rules say in \"{}\"?\n{}",
+            folder_of(project),
+            rule_list(rules)
+        ),
+    )?;
+    store.tool_rules_allow(project, rules)
+}
+
 /// "For this chat" of shell rules: commands they cover run with no card until the chat ends.
 /// Nothing is stored: the chat keeps them.
 pub fn approve_shell_for_chat(confirm: &dyn Confirm, rules: &[String]) -> Result<(), String> {

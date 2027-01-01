@@ -409,16 +409,20 @@ pub(super) fn unquote_shell_words(command: &str) -> String {
     out
 }
 
-/// Does any path segment of the shell `word` name Writer's vault configuration (`.obsidian` or
-/// `.git`)? For shell words only: a file tool's path is one path, split on its separators alone.
+/// Does any path segment of the shell `word` name Writer's vault configuration
+/// (`vault_ops::is_unattended_protected`)? For shell words only: a file tool's path is one path,
+/// split on its separators alone.
 /// Tokens break on anything outside `[A-Za-z0-9._-]` (path separators, shell quotes and
 /// escapes, program punctuation like `,`, `+`, `:`), so a quoted or concatenated spelling inside
 /// a program argument (`open('.git/hooks/x')`, `'.ob'+'sidian/app.json'`) still reads as the
 /// directory name.
 pub fn names_vault_config_path(word: &str) -> bool {
     fn token_hit(text: &str) -> bool {
-        text.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
-            .any(crate::vault_ops::is_protected_name)
+        let names: Vec<&str> = text
+            .split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-')))
+            .filter(|name| !name.is_empty())
+            .collect();
+        crate::vault_ops::is_unattended_protected(&names.join("/"))
     }
     let decoded = decode_guard_escapes(word);
     let word = decoded.as_str();
@@ -1081,7 +1085,7 @@ fn changes_vault_config(command: &str, ctx: &GateCtx) -> bool {
 const PROTECTED_FILES_DENY: &str =
     "This is the server's own folder (its settings and secrets); an agent cannot open it";
 
-const VAULT_CONFIG_DENY: &str = "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop";
+const VAULT_CONFIG_DENY: &str = "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop";
 
 /// Decide what to do with the shell command `command`. Logs the rule and the program, never the
 /// text. The origin policy is composed on top of the normal gate: a hard `Deny` always wins,
@@ -1337,8 +1341,8 @@ impl ShellGate {
     }
 
     /// The decision on an edit tool's call in an unattended chat, whatever its permission mode: a
-    /// file in the vault's configuration folders is refused. `paths` are the files the call names;
-    /// one that names none cannot be checked and is refused as well.
+    /// file of the vault's configuration (`vault_ops::writes_protected`) is refused. `paths` are the
+    /// files the call names; one that names none cannot be checked and is refused as well.
     pub fn decide_edit(&self, paths: &[&str]) -> Decision {
         let protected =
             |path: &&str| crate::vault_ops::writes_protected(&self.root, &self.cwd, path);
@@ -4841,7 +4845,14 @@ mod tests {
         std::fs::create_dir_all(root.join(".git")).unwrap();
         std::fs::create_dir_all(root.join("notes")).unwrap();
         #[cfg(unix)]
-        std::os::unix::fs::symlink("../.git", root.join("notes/linked")).unwrap();
+        {
+            use std::os::unix::fs::symlink;
+            symlink("../.git", root.join("notes/linked")).unwrap();
+            // the settings are not there yet: a write through the link would make them
+            symlink("../.claude/settings.local.json", root.join("notes/s.md")).unwrap();
+            symlink("../.claude", root.join("notes/agent")).unwrap();
+            std::fs::create_dir_all(root.join(".claude/skills")).unwrap();
+        }
         let gate = ShellGate::new(
             std::sync::Arc::new(NoGateData),
             root.clone(),
@@ -4862,11 +4873,26 @@ mod tests {
             "missing/../linked/config",
             #[cfg(unix)]
             "linked/config",
+            "../.claude/settings.json",
+            "../.claude/settings.local.json",
+            "../.CLAUDE/settings.local.json",
+            "sub/.claude/settings.json",
+            #[cfg(unix)]
+            "s.md",
+            #[cfg(unix)]
+            "agent/settings.json",
             absolute.to_str().unwrap(),
         ] {
             assert!(denied(path), "{path}");
         }
-        for path in ["a.md", "How .git works.md", "../.gitignore", "../new/a.md"] {
+        for path in [
+            "a.md",
+            "How .git works.md",
+            "../.gitignore",
+            "../new/a.md",
+            "../.claude/skills/tidy/SKILL.md",
+            "settings.json",
+        ] {
             assert!(!denied(path), "{path}");
         }
         assert!(matches!(gate.decide_edit(&[]), Decision::Deny { .. }));

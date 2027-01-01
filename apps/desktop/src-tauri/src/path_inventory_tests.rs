@@ -267,7 +267,7 @@ const LOOKS: Table = &[
             ("fs_entry.rs", 14),
             ("open_folder.rs", 11),
             ("skills_run.rs", 17),
-            ("vault_ops.rs", 15),
+            ("vault_ops.rs", 17),
         ],
     ),
     (

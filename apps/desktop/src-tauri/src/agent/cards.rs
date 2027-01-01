@@ -17,7 +17,7 @@ use super::events::{
     AgentEvent, PermissionDecision, PermissionPersist, PermissionResolution, Question,
     QuestionAnswer, QuestionResolution, SecretOutcome, SecretRow, SecretRunAnswer,
 };
-use super::permission_update::offered;
+use super::kept_rules::Request;
 use super::runner::Session;
 use super::session::{AgentSessions, EventLog};
 use crate::pysandbox::grants::{self, Folder, Mode};
@@ -747,7 +747,11 @@ fn permission_card(cx: &CardCx<'_>, e: &AgentEvent) -> Option<OpenCard> {
         _ => serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string()),
     };
     blocks.push(code("", &shown));
-    let lasting = offered(suggestions, &|t| tools.is_shell(t));
+    let lasting = cx.session.offered(&Request {
+        tool,
+        input,
+        suggestions,
+    });
     let mut offers = vec![offer(CardChoice::Yes, "allow once")];
     if lasting.chat.is_some() {
         offers.push(offer(CardChoice::ForChat, "allow in this chat"));
@@ -814,14 +818,19 @@ fn answer_permission(
 ) -> Result<CardEnd, String> {
     let AgentEvent::PermissionRequest {
         request_id,
+        tool,
+        input,
         suggestions,
         ..
     } = e
     else {
         return Err(NOT_OFFERED.into());
     };
-    let tools = cx.session.backend().tools();
-    let lasting = offered(suggestions, &|t| tools.is_shell(t));
+    let lasting = cx.session.offered(&Request {
+        tool,
+        input,
+        suggestions,
+    });
     let give = |decision, persist: Option<PermissionPersist>| {
         // the rules the card showed, as it showed them, and no other of the request
         let rules = match persist {

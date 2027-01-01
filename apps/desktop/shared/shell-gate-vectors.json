@@ -4062,7 +4062,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4074,7 +4074,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4086,7 +4086,89 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a write of Claude's settings is denied",
+      "input": "printf x > P/.claude/settings.local.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a program argument that names Claude's settings is denied",
+      "input": "python3 -c \"open('.claude/settings.json','w')\"",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: Claude's settings with a dot between are denied",
+      "input": "printf x > .claude/./settings.local.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: Claude's settings by way of another folder are denied",
+      "input": "printf x > .claude/skills/../settings.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a link that leads to Claude's settings is denied",
+      "input": "ln -s .claude/settings.json safe",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a skill beside Claude's settings asks",
+      "input": "cp a.md .claude/skills/a.md",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: reading Claude's settings asks",
+      "input": "cat .claude/settings.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
       }
     },
     {
@@ -4098,7 +4180,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4110,7 +4192,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4216,7 +4298,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4228,7 +4310,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4262,7 +4344,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4274,7 +4356,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4286,7 +4368,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4298,7 +4380,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4310,7 +4392,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4322,7 +4404,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4334,7 +4416,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4346,7 +4428,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     }
   ],
