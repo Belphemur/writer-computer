@@ -647,7 +647,10 @@ mod tests {
             ClaudeOps.models(&ctx_of(&Spawner::detached(), &program)),
             Err(ModelsFailure::Failed)
         );
-        assert!(began.elapsed() < crate::test_script::PATIENCE);
+        // (`Failed` is also what a program that could not start gives, at once)
+        let took = began.elapsed();
+        assert!(took >= MODELS_TIMEOUT, "it never started: {took:?}");
+        assert!(took < crate::test_script::PATIENCE);
         let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
         let alive = std::process::Command::new("kill")
             .args(["-0", pid.trim()])

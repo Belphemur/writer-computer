@@ -471,7 +471,7 @@ pub fn build(dir: &Path, prefix: &str, level: LevelFilter) -> io::Result<Built> 
 /// to the tracing dispatcher of the calling thread (what `LogTracer` does, so a test can scope a
 /// subscriber with `with_default`) and is kept for [`test_records`].
 #[cfg(test)]
-static TEST_RECORDS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+static TEST_RECORDS: Mutex<Vec<(std::thread::ThreadId, String)>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 pub(crate) fn test_logger() {
@@ -484,7 +484,7 @@ pub(crate) fn test_logger() {
             TEST_RECORDS
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .push(format!("{}", r.args()));
+                .push((std::thread::current().id(), format!("{}", r.args())));
             let _ = tracing_log::format_trace(r);
         }
         fn flush(&self) {}
@@ -496,14 +496,27 @@ pub(crate) fn test_logger() {
     });
 }
 
-/// Every `log` record of the test process so far (see [`test_logger`]).
+/// Every `log` record of the test process so far (see [`test_logger`]), those of the tests that run
+/// at the same time too: for "nobody ever logged this secret". A test that looks for its own line,
+/// or counts lines, asks [`test_records_of`].
 #[cfg(test)]
 pub(crate) fn test_records() -> Vec<String> {
     test_logger();
-    TEST_RECORDS
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone()
+    let records = TEST_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    records.iter().map(|(_, line)| line.clone()).collect()
+}
+
+/// What `f` logged on this thread, as it was given to `log` (before the log writer redacts it): no
+/// line of another test, which runs on a thread of its own, and none of a thread `f` starts.
+#[cfg(test)]
+pub(crate) fn test_records_of(f: impl FnOnce()) -> Vec<String> {
+    test_logger();
+    let records = || TEST_RECORDS.lock().unwrap_or_else(|e| e.into_inner());
+    let (before, me) = (records().len(), std::thread::current().id());
+    f();
+    let records = records();
+    let own = records[before..].iter().filter(|(by, _)| *by == me);
+    own.map(|(_, line)| line.clone()).collect()
 }
 
 // ---------- Global install ----------

@@ -996,15 +996,15 @@ SCRIPT
         let flaky = crate::plugin_secrets::Flaky::default();
         let store = PluginSecrets::new(Box::new(flaky.clone()));
         *flaky.fail.lock() = Some("keychain locked".into());
-        crate::logging::test_logger();
-        let before = crate::logging::test_records().len();
-        let rows = statuses(Some(&id), Some(&store), None);
+        let mut rows = Vec::new();
+        let records = crate::logging::test_records_of(|| {
+            rows = statuses(Some(&id), Some(&store), None);
+        });
         let row = rows.iter().find(|r| r.backend == BACKEND_CLAUDE).unwrap();
         assert!(row.installed);
         assert_eq!(row.ok, None, "an unreadable store is unknown, not false");
-        let records = crate::logging::test_records();
         assert!(
-            records[before..]
+            records
                 .iter()
                 .any(|r| r.contains("claude login status could not be read")),
             "{records:?}"
