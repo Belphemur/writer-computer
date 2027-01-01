@@ -124,9 +124,32 @@ fn run_server(token: &str) -> (Running, crate::control::identity::ControlIdentit
     devices::add(&data, "any", "Desk", token, 1).unwrap();
     let kc = Flaky::default();
     let host = Arc::new(StoreHost(PluginSecrets::new(Box::new(kc.clone()))));
-    let control = Arc::new(ControlHost::over(host.clone(), data.clone(), vault));
+    let control = ControlHost::over(host.clone(), data.clone(), vault);
+    let (address, stop, thread) = listen(control, &identity);
+    let running = Running {
+        host,
+        kc,
+        data,
+        address,
+        stop: Arc::new(Mutex::new(Some(stop))),
+        thread: Some(thread),
+        _dir: dir,
+    };
+    (running, identity)
+}
+
+/// A control server over `control`, until what it gives is sent to or dropped.
+pub(super) fn listen(
+    control: ControlHost,
+    identity: &crate::control::identity::ControlIdentity,
+) -> (
+    String,
+    tokio::sync::oneshot::Sender<()>,
+    std::thread::JoinHandle<()>,
+) {
     let any = "127.0.0.1:0".parse().unwrap();
-    let server = ControlServer::bind(any, control, Default::default(), &identity).unwrap();
+    let limits = Default::default();
+    let server = ControlServer::bind(any, Arc::new(control), limits, identity).unwrap();
     let address = server.local_addr().to_string();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let thread = std::thread::spawn(move || {
@@ -138,16 +161,7 @@ fn run_server(token: &str) -> (Running, crate::control::identity::ControlIdentit
             let _ = stopped.await;
         }));
     });
-    let running = Running {
-        host,
-        kc,
-        data,
-        address,
-        stop: Arc::new(Mutex::new(Some(stop))),
-        thread: Some(thread),
-        _dir: dir,
-    };
-    (running, identity)
+    (address, stop, thread)
 }
 
 impl Paired {

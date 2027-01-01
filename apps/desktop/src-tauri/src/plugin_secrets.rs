@@ -274,6 +274,15 @@ impl SkillRun {
 
 pub type SkillRuns = BTreeMap<String, SkillRun>;
 
+/// Why [`PluginSecrets::feature_replace`] changed nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub enum NotReplaced {
+    /// What was given cannot be stored: the sentence names the limit.
+    Given(String),
+    /// The store could not be read or written, in its own words: a caller shows none of them.
+    Store(String),
+}
+
 /// The most "Always allow" entries kept, outside [`MAX_SECRETS`].
 pub const MAX_SKILL_RUNS: usize = 200;
 
@@ -1375,6 +1384,48 @@ impl PluginSecrets {
     pub fn feature_delete(&self, key: &str) -> Result<(), String> {
         check_feature_key(key)?;
         self.remove(key, Who::Feature)
+    }
+
+    /// Makes `values` the feature secrets whose key starts with `prefix`, in one write: each is
+    /// stored, and any other is removed, but for one that `keep` names. `wanted` is asked last, right before the write (`false`: it
+    /// was not, and nothing is written).
+    pub fn feature_replace(
+        &self,
+        prefix: &str,
+        values: &SecretValues,
+        keep: &dyn Fn(&str) -> bool,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<bool, NotReplaced> {
+        let check = || -> Result<(), String> {
+            check_feature_key(prefix)?;
+            values.0.iter().try_for_each(|(key, value)| {
+                if !key.starts_with(prefix) {
+                    return Err("EINVAL: a secret of another feature".into());
+                }
+                check_id(key)?;
+                check_value(value)
+            })
+        };
+        check().map_err(NotReplaced::Given)?;
+        let mut g = self.cache.lock();
+        let mut next = self.loaded(&mut g).map_err(NotReplaced::Store)?.clone();
+        let before = next.secrets.clone();
+        for key in before.keys().filter(|k| k.starts_with(prefix)) {
+            if !values.0.contains_key(key) && !keep(key) {
+                next.forget(key);
+            }
+        }
+        next.secrets.extend(values.0.clone());
+        if next.secrets.len() > MAX_SECRETS && next.secrets.len() > before.len() {
+            return Err(NotReplaced::Given(too_many_secrets()));
+        }
+        if !wanted() {
+            return Ok(false);
+        }
+        if next.secrets != before {
+            self.commit(&mut g, next).map_err(NotReplaced::Store)?;
+        }
+        Ok(true)
     }
 
     /// A secret a server has for itself (`host_secret.rs`): an entry of the store of its own, beside
@@ -2550,6 +2601,54 @@ mod tests {
         assert_eq!(refused.unwrap_err(), "keychain locked");
         assert_eq!(doc(&f), before);
         assert_eq!(s.load_granted("plugins").unwrap().len(), 0);
+    }
+
+    /// A list of a feature's secrets replaces the one before it in one write, and touches no other
+    /// secret; what cannot be whole, or is no longer wanted, changes nothing.
+    #[test]
+    fn a_features_list_is_replaced_in_one_write_or_not_at_all() {
+        let (s, f) = secrets();
+        s.set("plug", "p").unwrap();
+        for key in ["features.x.a.old", "features.x.a.kept", "features.x.ab.k"] {
+            s.feature_set(key, "before").unwrap();
+        }
+        let before = doc(&f);
+        let list = to_import(&[("features.x.a.kept", "now"), ("features.x.a.new", "n")]);
+        let replace = |values: &SecretValues| {
+            s.feature_replace("features.x.a.", values, &|_| false, &|| true)
+        };
+
+        assert!(!s
+            .feature_replace("features.x.a.", &list, &|_| false, &|| false)
+            .unwrap());
+        for bad in ["features.x.ab.k", "plug"] {
+            assert!(replace(&to_import(&[("features.x.a.new", "n"), (bad, "evil")])).is_err());
+        }
+        let other = s.feature_replace("plug", &list, &|_| false, &|| true);
+        assert!(matches!(other, Err(NotReplaced::Given(_))));
+        *f.fail_set.lock() = Some("the store is locked".into());
+        let locked = NotReplaced::Store("the store is locked".into());
+        assert_eq!(replace(&list), Err(locked));
+        *f.fail_set.lock() = None;
+        assert_eq!(doc(&f), before);
+        assert_eq!(s.feature_get("features.x.a.new").unwrap(), None);
+
+        let keep = |key: &str| key.ends_with(".old");
+        assert!(s
+            .feature_replace("features.x.a.", &list, &keep, &|| true)
+            .unwrap());
+        assert!(s.feature_get("features.x.a.old").unwrap().is_some());
+
+        let writes = *f.sets.lock();
+        assert!(replace(&list).unwrap());
+        assert!(replace(&list).unwrap(), "the same list again");
+        assert_eq!(*f.sets.lock(), writes + 1, "one write");
+        let mut want = before;
+        let secrets = want["secrets"].as_object_mut().unwrap();
+        secrets.remove("features.x.a.old");
+        secrets.insert("features.x.a.kept".into(), "now".into());
+        secrets.insert("features.x.a.new".into(), "n".into());
+        assert_eq!(doc(&f), want, "nothing else changed");
     }
 
     /// What the person saw covers a plan that replaces the same secrets for the same readers, or

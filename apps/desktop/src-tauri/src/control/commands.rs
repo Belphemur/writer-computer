@@ -41,7 +41,7 @@ use crate::ipc::registry::{
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The default deadline of a control call (SPECs/server-mode-spec.md §4.2).
 pub const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(10);
@@ -295,6 +295,24 @@ pub(super) fn call_device_id(call: &Call) -> String {
     }
 }
 
+/// Why a command that `device` began at `began`, and that has `limit`, must not go on, if it must not.
+/// Its session ends with a timeout or a revoke, but not the work it began.
+pub(super) fn over_after(
+    began: Instant,
+    limit: Duration,
+    data_dir: &Path,
+    device: &str,
+) -> Option<IpcError> {
+    if began.elapsed() >= limit {
+        return Some(IpcError::new(ErrorCode::Timeout, "the command timed out"));
+    }
+    match devices::is_paired(data_dir, device) {
+        Ok(true) => None,
+        Ok(false) => Some(IpcError::new(ErrorCode::Unauthorized, "unauthorized")),
+        Err(why) => Some(IpcError::new(ErrorCode::Internal, why)),
+    }
+}
+
 fn call_vault_root(call: &Call) -> Result<PathBuf, IpcError> {
     call.vault()
         .map(|v: &Vault| v.root.clone())
@@ -328,7 +346,7 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 40] = [
+static TABLE: [&'static dyn Endpoint; 42] = [
     &HOST_INFO,
     &HOST_ACCEPT,
     &VAULT_INFO,
@@ -339,6 +357,8 @@ static TABLE: [&'static dyn Endpoint; 40] = [
     &SECRETS_PUT,
     &SECRETS_DELETE,
     &super::secrets_import::SECRETS_IMPORT,
+    &super::mcp::MCP_LIST,
+    &super::mcp::MCP_SET,
     &CREDENTIALS_PUT,
     &CREDENTIALS_STATUS,
     &CREDENTIALS_DELETE,

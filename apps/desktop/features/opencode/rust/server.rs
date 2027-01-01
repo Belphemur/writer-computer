@@ -36,6 +36,7 @@ use super::in_force::Expectation;
 use super::opencode_api::{self as api, Info, SseParser, WireEvent, MIN_VERSION};
 use super::plugin_tools;
 use crate::agent::mcp_menu::Switches;
+use crate::agent::mcp_servers::{ReadServer, VAR_PREFIX};
 use crate::features::scope::Spawner;
 use crate::features::HostKind;
 use crate::spawn_identity::ChildFiles;
@@ -112,6 +113,8 @@ pub type Sink = Arc<dyn Fn(ChatInput) + Send + Sync>;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stored {
     pub mcp_on: Vec<String>,
+    /// The servers a desktop gave this server that are on ([`Overrides::mcp_given`]).
+    pub mcp_given: std::collections::BTreeMap<String, Value>,
     pub providers_off: Vec<String>,
 }
 
@@ -253,8 +256,9 @@ pub const SHELL_WRAPPER_NAME: &str = "writer-shell";
 
 /// What Writer sets for the server and no command the agent runs has any business seeing: the
 /// password, Writer's config, the switches and the config home. [`isolated_env`] sets exactly
-/// these (a test says so) and [`shell_wrapper`] unsets exactly these.
-const SERVER_VARS: [&str; 5] = [
+/// these (a test says so) and [`shell_wrapper`] unsets exactly these; an MCP server a desktop gave this
+/// server gets them empty.
+pub(super) const SERVER_VARS: [&str; 5] = [
     "OPENCODE_SERVER_PASSWORD",
     "OPENCODE_CONFIG",
     "OPENCODE_DISABLE_PROJECT_CONFIG",
@@ -343,11 +347,15 @@ pub fn isolated_env(
 /// It does not hide anything from the process table: `ps -E` of the server's pid, by the same user,
 /// still shows its environment (12c). The password stays mandatory; there is no socket or file
 /// option in 2.4.0 (spec 10.9).
-pub fn shell_wrapper() -> String {
+///
+/// `also` are more names to unset: the variables of the MCP servers' values, which are for those
+/// servers.
+pub fn shell_wrapper(also: &[String]) -> String {
     let unset = SERVER_VARS
         .iter()
         .chain([&EXTRA_PASSWORD_VAR])
         .copied()
+        .chain(also.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(" ");
     let posix = crate::agent::bash_rules::posix_shells().join("|");
@@ -369,7 +377,7 @@ pub fn shell_wrapper() -> String {
 
 /// The wrapper, written fresh at every start (a changed script is never left behind) and made
 /// executable.
-fn write_shell_wrapper(settings: &ServerSettings) -> Result<(), ServerError> {
+fn write_shell_wrapper(settings: &ServerSettings, also: &[String]) -> Result<(), ServerError> {
     let failed = || ServerError::Failed("OpenCode's shell wrapper could not be written".into());
     if !settings.shell_wrapper_is_ours() {
         return Err(failed());
@@ -380,7 +388,7 @@ fn write_shell_wrapper(settings: &ServerSettings) -> Result<(), ServerError> {
     ) else {
         return Err(failed());
     };
-    let text = shell_wrapper();
+    let text = shell_wrapper(also);
     let wrapper_mode = 0o700;
     // already there, the same and executable: nothing to write
     #[cfg(unix)]
@@ -786,7 +794,13 @@ impl OpencodeServer {
                     ServerError::Failed("OpenCode's config folder could not be made".into())
                 })?;
         }
-        write_shell_wrapper(&inner.settings)?;
+        let inherited = (inner.inherited)();
+        let of_mcp = inherited
+            .iter()
+            .filter(|(k, _)| k.starts_with(VAR_PREFIX))
+            .map(|(k, _)| k.clone())
+            .collect::<Vec<_>>();
+        write_shell_wrapper(&inner.settings, &of_mcp)?;
         // the deny-all policies are on disk before the first call that boots the location, which
         // is what starts the user's servers (capture C1)
         self.write_config(Reload::None)?;
@@ -796,7 +810,7 @@ impl OpencodeServer {
         let spec = LaunchSpec {
             program: inner.settings.program.clone(),
             root: inner.settings.root.clone(),
-            env: isolated_env((inner.inherited)(), &password, &inner.settings, mode),
+            env: isolated_env(inherited, &password, &inner.settings, mode),
             password,
         };
         let process = inner.launcher.launch(&spec).map_err(|e| match e {
@@ -1076,13 +1090,17 @@ impl OpencodeServer {
             }
         }
         let learned = self.inner.learned.lock();
-        let known: Vec<String> = learned.mcp.iter().cloned().collect();
+        // a server a desktop gave this one is known by its name too
+        let known = learned.mcp.iter().chain(stored.mcp_given.keys());
+        let known: std::collections::BTreeSet<String> = known.cloned().collect();
+        let known: Vec<String> = known.into_iter().collect();
         // the known servers that are on, and the switched-on keys the server has not named (yet)
         let mut mcp_on: Vec<String> = known.iter().filter(|n| sw.on(n)).cloned().collect();
         mcp_on.extend(sw.switched.iter().cloned());
         Overrides {
             mcp_on,
             mcp_known: known,
+            mcp_given: stored.mcp_given,
             foreign_agents: learned.agents.iter().cloned().collect(),
             providers_off: stored.providers_off,
             user_skills,
@@ -1323,6 +1341,46 @@ impl OpencodeServer {
         let _one = self.inner.start_lock.lock();
         if let Some(live) = self.inner.live.lock().take() {
             live.process.stop();
+        }
+    }
+
+    /// Ends the process of a server whose environment is another one now (the values of its MCP
+    /// servers): the next use starts a new one. Its chats hear of a clean end, which an idle one
+    /// takes without a word. Blocks.
+    pub fn end_process(&self) {
+        let _one = self.inner.start_lock.lock();
+        let live = self.inner.live.lock();
+        let process = live.as_ref().map(|l| (l.epoch, Arc::clone(&l.process)));
+        drop(live);
+        let Some((epoch, process)) = process else {
+            return;
+        };
+        let clean = ExitInfo {
+            code: Some(0),
+            signal: None,
+        };
+        self.inner.down(epoch, clean);
+        process.stop();
+    }
+
+    /// The user's own MCP servers, whole (`mcp_servers::definitions`). Nothing of the answer is
+    /// logged: it has their secrets in clear.
+    pub fn mcp_definitions(&self) -> Result<Vec<ReadServer>, String> {
+        let client = self.connection().ok_or("OpenCode is not running")?.client;
+        if self.global_config() != Some(GlobalConfig::Loaded) {
+            return Err("your OpenCode config is not loaded".into());
+        }
+        let wait = self.inner.settings.waits.config_read;
+        let reply = self.inner.io.call(
+            async move { client.request(&api::CONFIG, &[], &[], None, wait).await },
+            wait,
+        );
+        match reply {
+            Some(Ok(reply)) => Ok(super::mcp_servers::definitions(
+                &reply,
+                &self.inner.settings.config_file,
+            )),
+            _ => Err("OpenCode did not answer".into()),
         }
     }
 

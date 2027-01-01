@@ -111,6 +111,27 @@ describeFeatureIpc({
       call: () => ipc.secretsDelete("h1", "JIRA_TOKEN"),
       args: { id: "h1", name: "JIRA_TOKEN" },
     },
+    ...Object.fromEntries(
+      (
+        [
+          ["server_mcp_read", ipc.mcpRead],
+          ["server_mcp_view", ipc.mcpView],
+          ["server_mcp_check", ipc.mcpCheck],
+        ] as const
+      ).map(([command, call]) => [
+        command,
+        { call: () => call("h1", "claude"), args: { id: "h1", backend: "claude" } },
+      ]),
+    ),
+    server_mcp_enter: {
+      call: () => ipc.mcpEnter("h1", "claude", "notes", "path"),
+      args: { id: "h1", backend: "claude", server: "notes", name: "path" },
+    },
+    server_mcp_send: {
+      call: () => ipc.mcpSend("h1", "claude", ["notes"]),
+      args: { id: "h1", backend: "claude", servers: ["notes"] },
+    },
+    server_mcp_close: { call: () => ipc.mcpClose("h1"), args: { id: "h1" } },
     server_credentials_put: {
       call: () => ipc.credentialsPut("h1", "claude", "oauth-token", "secret1"),
       args: { id: "h1", backend: "claude", kind: "oauth-token", value: "secret1" },

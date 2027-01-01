@@ -320,6 +320,7 @@ fn launch_config(model: Option<&str>, effort: Option<Effort>) -> LaunchConfig {
         skills: Vec::new(),
         user_skills: None,
         denied_skills: Vec::new(),
+        mcp_servers: None,
         shell_gate: None,
         origin: crate::agent::session::SessionOrigin::Desktop,
         settings,

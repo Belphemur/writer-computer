@@ -68,6 +68,17 @@ pub enum Purpose {
         replaces: bool,
         put: Put,
     },
+    /// Settings > Server > "MCP servers…": a value that goes to the paired server with the list it is
+    /// of, when the person sends that. Until then `put` keeps it in memory.
+    Held {
+        server: String,
+        address: String,
+        replaces: bool,
+        /// What the person should know of its form, or of the value Writer holds for it. Never a part
+        /// of a value.
+        note: Option<String>,
+        put: Put,
+    },
     /// Settings > Secrets, "Export…": the chosen secrets go to an encrypted file.
     Export,
     /// Settings > Secrets, "Import…": the secrets of such a file come into this computer's keychain.
@@ -197,6 +208,10 @@ pub struct Info {
     pub server_address: Option<String>,
     /// A secret of this name is stored: saving replaces it.
     pub replaces: bool,
+    /// The value is kept in memory until the person sends it to that server.
+    pub held: bool,
+    /// What to know of its form, or of the value that is held. Never a part of a value.
+    pub note: Option<String>,
 }
 
 /// What a submit needs from the app: the store, the dialog and the agent's consumer.
@@ -394,7 +409,7 @@ impl Entries {
             )
         };
         let replaces = match (&name, &purpose) {
-            (_, Purpose::Server { replaces, .. }) => *replaces,
+            (_, Purpose::Server { replaces, .. } | Purpose::Held { replaces, .. }) => *replaces,
             (Some(n), Purpose::Feature { .. }) => !store
                 .feature_keys_set(std::slice::from_ref(n))
                 .map_err(|_| unreadable())?
@@ -428,7 +443,12 @@ impl Entries {
             server: None,
             server_address: None,
             replaces,
+            held: matches!(purpose, Purpose::Held { .. }),
+            note: None,
         };
+        if let Purpose::Held { note, .. } = &purpose {
+            info.note.clone_from(note);
+        }
         match purpose {
             Purpose::Settings | Purpose::Export | Purpose::Import => {}
             Purpose::Agent { project } => {
@@ -436,6 +456,9 @@ impl Entries {
             }
             Purpose::Feature { id } => info.feature = Some(id),
             Purpose::Server {
+                server, address, ..
+            }
+            | Purpose::Held {
                 server, address, ..
             } => {
                 info.server = Some(server);
@@ -523,7 +546,7 @@ fn write(name: &str, value: &str, purpose: &Purpose, ctx: &Ctx<'_>) -> Result<bo
             (ctx.feature_set)(id, name, value)?;
             Ok(existed)
         }
-        Purpose::Server { replaces, put, .. } => {
+        Purpose::Server { replaces, put, .. } | Purpose::Held { replaces, put, .. } => {
             put(name, value)?;
             Ok(*replaces)
         }

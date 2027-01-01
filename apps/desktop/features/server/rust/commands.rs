@@ -636,7 +636,7 @@ impl Target {
         )
     }
 
-    fn call_typed<T: serde::de::DeserializeOwned, A: Serialize>(
+    pub(super) fn call_typed<T: serde::de::DeserializeOwned, A: Serialize>(
         &self,
         limit: Duration,
         cmd: &str,

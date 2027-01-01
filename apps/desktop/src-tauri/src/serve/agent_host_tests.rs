@@ -195,7 +195,7 @@ impl AgentHost {
     }
 
     /// How the agent's process was started, the last time: its arguments and its environment.
-    fn launch(&self) -> (Vec<String>, String) {
+    pub(super) fn launch(&self) -> (Vec<String>, String) {
         let log = std::fs::read_to_string(&self.log).unwrap();
         let argv = log
             .lines()
