@@ -116,6 +116,14 @@ export function useChatProjectPath(chatId: ChatId) {
 export function useChatState(chatId: ChatId) {
   return useAgentStore((s) => s.chats[chatId]?.state ?? "idle");
 }
+/** The owner of the followed chat is live: what this vault has not can be asked for. */
+export function useChatFollowed(chatId: ChatId | undefined): boolean {
+  return useAgentStore((s) => (chatId ? s.chats[chatId]?.remoteFollowing === true : false));
+}
+/** What the owner of a followed chat takes from here; `undefined` for any other chat. */
+export function useRemoteTakes(chatId: ChatId) {
+  return useAgentStore((s) => s.chats[chatId]?.remoteTakes);
+}
 export function useAgentDraft(chatId: ChatId | null) {
   return useAgentStore((s) => (chatId ? s.drafts[chatId] : undefined));
 }

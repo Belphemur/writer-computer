@@ -56,6 +56,13 @@ impl ControlError {
         !self.unsent && !refused
     }
 
+    /// [`Self::may_be_done`] for a call that the host does in steps (a message to a chat, the answer to
+    /// a card): `internal` is its word for a failure between two of them too. A write in one step says
+    /// `internal` only when nothing was written.
+    pub fn may_be_half_done(&self) -> bool {
+        self.may_be_done() || (self.answered && self.code == ControlErrorCode::Internal)
+    }
+
     pub fn new(code: ControlErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
@@ -475,6 +482,37 @@ pub struct FollowSnapshot {
     /// field, and when it does not fit in a frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_cards: Option<Vec<crate::agent::events::AgentEvent>>,
+    /// What a desktop can send to this chat. Absent from a host older than `chat.send` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takes: Option<ChatTakes>,
+}
+
+/// What cannot be sent to the chat, each as the sentence the user gets: nothing at all now, or what its
+/// model says it does not read. Absent: it can, or nobody knows (it is then offered, and a refusal
+/// shown).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTakes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_images: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_pdfs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_messages: Option<String>,
+}
+
+impl ChatTakes {
+    pub fn nothing(why: impl Into<String>) -> Self {
+        Self {
+            no_messages: Some(why.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Of a snapshot that only says "read the note again": a server that takes messages sent it.
+    pub fn not_known_now() -> Self {
+        Self::nothing("The chat is not live now.")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -552,6 +590,137 @@ pub struct ChatCardAnswerArgs {
 #[serde(rename_all = "camelCase")]
 pub struct ChatCardAnswerReply {
     pub end: crate::agent::cards::CardEnd,
+}
+
+/// `chat.file.put`: the next piece of a file for the message `message_id` of this chat, at most
+/// `uploads::PIECE_BYTES`. The pieces of a file follow each other, and one file is on its way at a
+/// time; a piece at offset 0 starts the file (over).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatFilePutArgs {
+    pub chat_id: String,
+    pub message_id: String,
+    pub upload_id: String,
+    pub name: String,
+    /// What the whole file has.
+    pub size: u64,
+    pub offset: u64,
+    #[serde(with = "serde_bytes")]
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for ChatFilePutArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatFilePutArgs")
+            .field("chat_id", &self.chat_id)
+            .field("message_id", &self.message_id)
+            .field("upload_id", &self.upload_id)
+            .field("name", &"<redacted>")
+            .field("size", &self.size)
+            .field("offset", &self.offset)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum ChatFilePutReply {
+    /// The next piece is awaited.
+    More,
+    /// The file is whole and waits for its `chat.send`.
+    #[serde(rename_all = "camelCase")]
+    Whole { file_id: String },
+    /// The chat does not take this file. `message` is for the user.
+    Refused { message: String },
+}
+
+/// `chat.file.drop`: the message is not sent, so the files that wait for it can go. Nothing waits: fine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatFileDropArgs {
+    pub chat_id: String,
+    pub message_id: String,
+}
+
+/// `chat.send`: a message from a paired desktop. `message_id` is a UUID: the same one again is
+/// answered what the first was, and sends nothing. `files` are the ids of `chat.file.put`; they are
+/// in neither `context` nor `prompt`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatSendArgs {
+    pub chat_id: String,
+    pub message_id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub context: Vec<crate::agent::events::ContextRef>,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+impl std::fmt::Debug for ChatSendArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatSendArgs")
+            .field("chat_id", &self.chat_id)
+            .field("message_id", &self.message_id)
+            .field("text", &"<redacted>")
+            .field("prompt", &self.prompt.as_ref().map(|_| "<redacted>"))
+            .field("context", &self.context.len())
+            .field("files", &self.files.len())
+            .finish()
+    }
+}
+
+/// What became of the message. A file that is not here (any more) is the error `conflict`: the
+/// desktop brings the files again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum ChatSendReply {
+    Taken,
+    /// `message` is for the user. Trying again on purpose takes a new `message_id`.
+    Refused {
+        message: String,
+    },
+}
+
+/// `chat.file.get`: a piece of a picture or PDF that the chat's note names.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatFileGetArgs {
+    pub chat_id: String,
+    /// The path as the note has it.
+    pub path: String,
+    pub offset: u64,
+}
+
+impl std::fmt::Debug for ChatFileGetArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatFileGetArgs")
+            .field("chat_id", &self.chat_id)
+            .field("path", &"<redacted>")
+            .field("offset", &self.offset)
+            .finish()
+    }
+}
+
+/// At most `uploads::PIECE_BYTES` from `offset`; the file has `size`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatFileGetReply {
+    pub size: u64,
+    #[serde(with = "serde_bytes")]
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for ChatFileGetReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatFileGetReply")
+            .field("size", &self.size)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -1813,5 +1982,28 @@ mod tests {
                 assert!(waits < 20, "the idle limit started again with every wait");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod may_be_done_tests {
+    use super::{ControlError, ControlErrorCode as Code};
+
+    /// The one rule and its wider form differ in the host's own `internal` alone.
+    #[test]
+    fn a_call_in_steps_may_be_half_done_when_the_host_failed_in_it() {
+        let error = |code| ControlError::new(code, "why");
+        let said = |e: ControlError| (e.may_be_done(), e.may_be_half_done());
+        for code in [Code::Internal, Code::Timeout, Code::Unavailable] {
+            assert_eq!(said(error(code)), (true, true), "{code:?}: no answer came");
+            assert_eq!(
+                said(error(code).unsent()),
+                (false, false),
+                "{code:?}: never left"
+            );
+        }
+        assert_eq!(said(error(Code::Timeout).answered()), (true, true));
+        assert_eq!(said(error(Code::Internal).answered()), (false, true));
+        assert_eq!(said(error(Code::Conflict).answered()), (false, false));
     }
 }

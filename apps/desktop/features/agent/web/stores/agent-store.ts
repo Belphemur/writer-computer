@@ -50,6 +50,7 @@ import {
   isRequestOpen,
   isComposerDisabled,
   takesNoMessage,
+  takesRemoteMessage,
   markCancelling,
   NOT_SENT,
   reduceEvents,
@@ -104,7 +105,12 @@ import { propertyTypeInfo } from "@/stores/property-types-store";
 import { reconcileRefs } from "@features/agent/web/lib/draft-refs";
 import { createRefIo, prepareRefs, type RefIo } from "@features/agent/web/lib/ref-resolve";
 import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
-import { onChatMovedToServer, onChatReturned } from "@/lib/features/remote-chats";
+import {
+  onChatMovedToServer,
+  onChatReturned,
+  type RemoteChatMessage,
+} from "@/lib/features/remote-chats";
+import { isChatFileRef } from "@features/agent/web/lib/chat-files";
 import { useChatFamilyStore } from "@features/agent/web/stores/chat-family-store";
 import type { BranchSummary } from "@features/agent/web/lib/events";
 import {
@@ -542,6 +548,60 @@ function currentOpenTabs(cwd: string | null): OpenTab[] {
 
 /** Signature of the `<open-tabs>` block last sent per chat; a turn repeats it only when it changed. */
 const lastOpenTabsSent = new Map<ChatId, string>();
+
+/** What the agent gets for a message, built when it goes out (the active note resolves now); the card
+ *  and the chat note keep `text` as the user saw it. `fresh`: a session that never saw the open tabs
+ *  of an earlier message. */
+async function composePrompt(chat: Chat, text: string, context: ContextRef[], fresh: boolean) {
+  const refs = await resolveRefs(text, context);
+  const tabs = currentOpenTabs(chat.projectPath);
+  const tabsBlock = openTabsBlock(tabs);
+  const unchanged = !fresh && tabsBlock !== null && lastOpenTabsSent.get(chat.chatId) === tabsBlock;
+  const prompt = buildPrompt({
+    text,
+    refs,
+    cwd: chat.projectPath,
+    skills: knownSkillNames(useAgentStore.getState(), chat),
+    openTabs: unchanged ? [] : tabs,
+  });
+  return { refs, prompt, tabsBlock };
+}
+
+/** The draft as a message to the device that runs the chat: its pictures and PDFs go as files, which
+ *  that device names in the prompt itself. */
+export async function composeForOwner(
+  chatId: ChatId,
+  draft: Draft,
+): Promise<Pick<RemoteChatMessage, "text" | "prompt" | "context" | "files">> {
+  const text = draft.text.trim();
+  const context = contextForSend(draft, text);
+  if (selectionsOverCap(draft, text)) showSelectionLimitNotice();
+  await saveActiveNoteBeforeSend();
+  const chat = useAgentStore.getState().chats[chatId];
+  if (!chat) throw new Error("The chat is closed.");
+  const others = context.filter((r) => !isChatFileRef(r));
+  // (the tabs each time: whose session it is now, and what that one saw, is not known here)
+  const { refs, prompt } = await composePrompt(chat, text, others, true);
+  return { text, prompt, context: refs, files: context.filter(isChatFileRef).map((r) => r.path) };
+}
+
+/** The owner has the message: its text leaves the composer, or what waits for the tab to be opened
+ *  again. False: the user wrote something else there since, which stays as it is. */
+export function dropSentText(chatId: ChatId, sent: Draft): boolean {
+  const { drafts, setDraft } = useAgentStore.getState();
+  const text = sent.text.trim();
+  const isSent = (d: { text: string }) => d.text.trim() === text;
+  const draft = drafts[chatId];
+  if (!draft) {
+    const taken = unsaved.take(chatId, (t) => t.messageId === null && isSent(t.draft));
+    return taken.length > 0 || unsaved.of(chatId).length === 0;
+  }
+  if (draft.text.trim() && !isSent(draft)) return false;
+  const keys = new Set(sent.mentions.map(contextRefKey));
+  const mentions = draft.mentions.filter((m) => !keys.has(contextRefKey(m)));
+  setDraft(chatId, { text: "", mentions, parked: [], removedSelections: [] });
+  return true;
+}
 
 /** The selections a message carries besides the live ones: the inline quotes in its text and the
  *  pinned mentions (older drafts, and "Add selection" before the composer took quotes). The one
@@ -1957,23 +2017,15 @@ export const useAgentStore = create<AgentState>((set, get) => {
           return bail();
         }
       }
-      // What claude receives is built at send time (the active note resolves now); the card and
-      // the chat note keep `text` as the user saw it.
-      const refs = await resolveRefs(text, context);
+      const { refs, prompt, tabsBlock } = await composePrompt(
+        before,
+        text,
+        context,
+        opts.replay === true,
+      );
       lap("refs resolved");
       if (stopped()) return bail();
-      const tabs = currentOpenTabs(before.projectPath);
-      const tabsBlock = openTabsBlock(tabs);
-      // a fresh session (replay) never saw the previous footer
-      const unchanged =
-        !opts.replay && tabsBlock !== null && lastOpenTabsSent.get(chatId) === tabsBlock;
-      let sendText = buildPrompt({
-        text,
-        refs,
-        cwd: before.projectPath,
-        skills: knownSkillNames(get(), before),
-        openTabs: unchanged ? [] : tabs,
-      });
+      let sendText = prompt;
       if (tabsBlock === null) lastOpenTabsSent.delete(chatId);
       if (opts.replay) {
         const seed = await persistence.history.replay(chatId);
@@ -2654,16 +2706,9 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const chat = chatId ? get().chats[chatId] : null;
       const text = rawText.trim();
       if (!chatId || !chat || !text || isComposerDisabled(chat)) return;
-      if (chat.ownershipRefused) {
-        set((s) =>
-          s.chats[chatId]
-            ? withChat(s, chatId, {
-                ...s.chats[chatId]!,
-                localNotice: CHAT_OWNERSHIP_REFUSED_NOTICE,
-              })
-            : s,
-        );
-        return;
+      if (takesRemoteMessage(chat)) {
+        const draft = { ...(get().drafts[chatId] ?? EMPTY_DRAFT), text: rawText };
+        return (await import("./remote-send")).sendRemoteMessage(chatId, draft);
       }
       // a branched chat sends once its summary exists (the composer says so; this is the rule)
       const wait = useBranchLoadStore.getState().loads[chatId];

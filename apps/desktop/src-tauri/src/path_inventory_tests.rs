@@ -265,6 +265,13 @@ const LOOKS: Table = &[
         ],
     ),
     (
+        "no path: the size or the time of a file that `open_folder` has opened, asked of the open file",
+        &[
+            ("control/commands.rs", 1),
+            ("features/server/rust/followed_send.rs", 3),
+        ],
+    ),
+    (
         "the repository and its files: what is there, how big and since when",
         &[
             ("features/git/rust/commands.rs", 1),

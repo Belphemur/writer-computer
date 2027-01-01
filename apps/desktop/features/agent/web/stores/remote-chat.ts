@@ -21,6 +21,7 @@ import {
 } from "@/lib/features/remote-chats";
 import {
   adoptOwnedNote,
+  CHAT_OWNERSHIP_REFUSED_NOTICE,
   flushAgentChat,
   isOwnershipRefusal,
   makeReadOnly,
@@ -260,6 +261,14 @@ function folded(chat: Chat, events: readonly AgentEvent[]): Chat {
   });
 }
 
+/** The chat with what its owner takes from here. One that can be written to is not called read-only. */
+function taking(chat: Chat, takes: FollowSnapshot["takes"]): Chat {
+  const { remoteTakes: _was, ...rest } = chat;
+  if (!takes) return rest;
+  const readOnly = !takes.noMessages && chat.localNotice === CHAT_OWNERSHIP_REFUSED_NOTICE;
+  return { ...rest, remoteTakes: takes, localNotice: readOnly ? null : chat.localNotice };
+}
+
 /** The host's note as this pane's transcript, not live by itself: the follow says when it is.
  *  `running`: the host is in a turn, so the last message of the note with no answer is the one being
  *  answered (a note reads it as finished). */
@@ -281,13 +290,14 @@ function followedChat(
           { ...last, status: "running" as const, startedAt: last.startedAt, finishedAt: null },
         ]
       : base.turns;
+  const chat = readOnlyChat({
+    ...base,
+    turns,
+    ownershipRefused: existing.ownershipRefused,
+    localNotice: existing.localNotice,
+  });
   return {
-    ...readOnlyChat({
-      ...base,
-      turns,
-      ownershipRefused: existing.ownershipRefused,
-      localNotice: existing.localNotice,
-    }),
+    ...taking(chat, existing.remoteTakes),
     ...(existing.remotePending ? { remotePending: existing.remotePending } : {}),
     remoteInfo: infoOf(target),
     remoteFollowing: false,
@@ -432,7 +442,7 @@ export function startFollow(
     onSnapshot: (snapshot: FollowSnapshot) => {
       if (!isCurrent(session)) return;
       setChat(chatId, (chat) => ({
-        ...chat,
+        ...taking(chat, snapshot.takes),
         remoteInfo: infoOf(target, snapshot),
         remoteFollowing: true,
         remoteError: null,
@@ -465,7 +475,7 @@ export function startFollow(
         return;
       }
       setChat(chatId, (chat) => ({
-        ...chat,
+        ...taking(chat, snapshot.takes),
         remoteInfo: infoOf(target, snapshot),
         remoteFollowing: !session.failed,
       }));
@@ -777,6 +787,10 @@ export async function routeRemoteChatAction(
     return { handled: true, reason };
   }
 }
+
+/** Who runs the chat, while it is followed. */
+export const followedTarget = (chatId: string): EventTarget | null =>
+  sessions.get(chatId)?.target ?? null;
 
 /** Stops the turn its host runs. What the pane shows follows from the host's events. */
 export async function stopRemoteChat(chatId: string): Promise<void> {

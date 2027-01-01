@@ -438,6 +438,189 @@
           }
         }
       }
+    },
+    {
+      "name": "file put call: a piece",
+      "frame": {
+        "frame": "call",
+        "id": 24,
+        "cmd": "chat.file.put",
+        "args": {
+          "chatId": "chat-1",
+          "messageId": "5f0c6f0e-0a5b-4c39-9f5e-1f2d3c4b5a69",
+          "uploadId": "up-1",
+          "name": "a.png",
+          "size": 8,
+          "offset": 4,
+          "bytes": [13, 10, 26, 10]
+        }
+      }
+    },
+    {
+      "name": "file put reply: more",
+      "frame": {
+        "frame": "reply",
+        "id": 24,
+        "to": "call",
+        "outcome": {
+          "Ok": {
+            "state": "more"
+          }
+        }
+      }
+    },
+    {
+      "name": "file put reply: whole",
+      "frame": {
+        "frame": "reply",
+        "id": 24,
+        "to": "call",
+        "outcome": {
+          "Ok": {
+            "state": "whole",
+            "fileId": "up-1"
+          }
+        }
+      }
+    },
+    {
+      "name": "file put reply: refused",
+      "frame": {
+        "frame": "reply",
+        "id": 24,
+        "to": "call",
+        "outcome": {
+          "Ok": {
+            "state": "refused",
+            "message": "words cannot read images"
+          }
+        }
+      }
+    },
+    {
+      "name": "chat send call",
+      "frame": {
+        "frame": "call",
+        "id": 25,
+        "cmd": "chat.send",
+        "args": {
+          "chatId": "chat-1",
+          "messageId": "5f0c6f0e-0a5b-4c39-9f5e-1f2d3c4b5a69",
+          "text": "look",
+          "prompt": "look\n\n<references>",
+          "context": [
+            {
+              "kind": "note",
+              "path": "Plan.md"
+            }
+          ],
+          "files": ["up-1"]
+        }
+      }
+    },
+    {
+      "name": "chat send reply: taken",
+      "frame": {
+        "frame": "reply",
+        "id": 25,
+        "to": "call",
+        "outcome": {
+          "Ok": {
+            "state": "taken"
+          }
+        }
+      }
+    },
+    {
+      "name": "chat send reply: refused",
+      "frame": {
+        "frame": "reply",
+        "id": 25,
+        "to": "call",
+        "outcome": {
+          "Ok": {
+            "state": "refused",
+            "message": "the chat has ended"
+          }
+        }
+      }
+    },
+    {
+      "name": "file get call",
+      "frame": {
+        "frame": "call",
+        "id": 26,
+        "cmd": "chat.file.get",
+        "args": {
+          "chatId": "chat-1",
+          "path": "assets/a.png",
+          "offset": 0
+        }
+      }
+    },
+    {
+      "name": "file get reply",
+      "frame": {
+        "frame": "reply",
+        "id": 26,
+        "to": "call",
+        "outcome": {
+          "Ok": {
+            "size": 4,
+            "bytes": [137, 80, 78, 71]
+          }
+        }
+      }
+    },
+    {
+      "name": "file drop call",
+      "frame": {
+        "frame": "call",
+        "id": 27,
+        "cmd": "chat.file.drop",
+        "args": {
+          "chatId": "chat-1",
+          "messageId": "5f0c6f0e-0a5b-4c39-9f5e-1f2d3c4b5a69"
+        }
+      }
+    },
+    {
+      "name": "follow snapshot: what the chat takes",
+      "frame": {
+        "frame": "subscribed",
+        "id": 28,
+        "snapshot": {
+          "chatId": "chat-1",
+          "ownerDeviceId": "host-1",
+          "ownerEpoch": 2,
+          "state": "idle",
+          "afterSeq": 0,
+          "events": [],
+          "resync": false,
+          "takes": {
+            "noImages": "words cannot read images"
+          }
+        }
+      }
+    },
+    {
+      "name": "follow snapshot: nothing can be sent now",
+      "frame": {
+        "frame": "subscribed",
+        "id": 28,
+        "snapshot": {
+          "chatId": "chat-1",
+          "ownerDeviceId": "host-1",
+          "ownerEpoch": 2,
+          "state": "idle",
+          "afterSeq": 0,
+          "events": [],
+          "resync": true,
+          "takes": {
+            "noMessages": "The chat is not live now."
+          }
+        }
+      }
     }
   ]
 }

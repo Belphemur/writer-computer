@@ -170,6 +170,15 @@ export const chatCardAnswer = (
   cardId: string,
   reply: wire.CardReply,
 ) => commands.serverChatCardAnswer(hostId, chatId, cardId, reply);
+export type ChatMessage = wire.ChatMessage;
+export const chatSend = (hostId: string, message: wire.ChatMessage) =>
+  commands.serverChatSend(hostId, message);
+/** True: the message will not go. False: the server has been asked to send it. */
+export const chatSendCancel = (messageId: string) => commands.serverChatSendCancel(messageId);
+export const chatFileStamps = (paths: string[]) => commands.serverChatFileStamps(paths);
+/** Null: the open vault has the same picture. */
+export const chatPicture = (hostId: string, chatId: string, path: string) =>
+  commands.serverChatPicture(hostId, chatId, path);
 export const ownershipTake = (hostId: string, chatId: string, requestId: string) =>
   commands.serverOwnershipTake(hostId, chatId, requestId);
 export const ownershipTakeCancel = (hostId: string, chatId: string, requestId: string) =>
@@ -234,8 +243,11 @@ export type FollowResyncPayload = wire.FollowResyncPayload;
 const followEvents = featureEvents<{
   "follow-event": FollowEventPayload;
   "follow-resync": FollowResyncPayload;
+  "chat-send-progress": wire.ChatSendProgress;
 }>(manifest.id);
 export const listenFollowEvent = (fn: (p: FollowEventPayload) => void) =>
   followEvents.listen("follow-event", fn);
 export const listenFollowResync = (fn: (p: FollowResyncPayload) => void) =>
   followEvents.listen("follow-resync", fn);
+export const listenChatSendProgress = (fn: (p: wire.ChatSendProgress) => void) =>
+  followEvents.listen("chat-send-progress", fn);

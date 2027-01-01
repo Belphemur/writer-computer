@@ -132,6 +132,20 @@ export const commands = {
 	serverChatAction: (hostId: string, chatId: string, action: string, title: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ChatActionReply>("plugin:server|server_chat_action", { hostId, chatId, action, title }, options),
 	serverChatCardView: (hostId: string, chatId: string, cardId: string, options?: InvokeOptions) => __TAURI_INVOKE<ChatCardReply>("plugin:server|server_chat_card_view", { hostId, chatId, cardId }, options),
 	serverChatCardAnswer: (hostId: string, chatId: string, cardId: string, reply: CardReply, options?: InvokeOptions) => __TAURI_INVOKE<CardAnswered>("plugin:server|server_chat_card_answer", { hostId, chatId, cardId, reply }, options),
+	/**
+	 * Sends the message to its chat on the server; the answer ends the wait, the progress events only
+	 * say how far its files are.
+	 */
+	serverChatSend: (hostId: string, message: ChatMessage, options?: InvokeOptions) => __TAURI_INVOKE<ChatSent>("plugin:server|server_chat_send", { hostId, message }, options),
+	/** Takes a message back. True: it will not be sent. False: the server has been asked to send it. */
+	serverChatSendCancel: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_chat_send_cancel", { messageId }, options),
+	/**
+	 * A picture that the chat's note names, as the server has it: a `data:` URL, never written here.
+	 * `None`: this vault has the same one at that path. Another picture can be there under the same name.
+	 */
+	serverChatPicture: (hostId: string, chatId: string, path: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("plugin:server|server_chat_picture", { hostId, chatId, path }, options),
+	/** Each of these files of the vault as it is now, to tell whether one changed; `None`: it is not there. */
+	serverChatFileStamps: (paths: string[], options?: InvokeOptions) => __TAURI_INVOKE<(string | null)[]>("plugin:server|server_chat_file_stamps", { paths }, options),
 	serverOwnershipTake: (hostId: string, chatId: string, requestId: string, options?: InvokeOptions) => __TAURI_INVOKE<OwnershipTakeReply>("plugin:server|server_ownership_take", { hostId, chatId, requestId }, options),
 	/**
 	 * Cancel an in-flight `server_ownership_take` by the same request id: the host cancels before
@@ -597,10 +611,40 @@ export type ChatCardReply = {
 	view?: CardView | null,
 };
 
+/**  The message as the pane gives it. */
+export type ChatMessage = {
+	chatId: string,
+	/**  A UUID. The same one again never sends twice. */
+	messageId: string,
+	text: string,
+	prompt?: string | null,
+	/**  What it names in the vault, its pictures and PDFs aside. */
+	context: ContextRef[],
+	/**  The vault paths of its pictures and PDFs. */
+	files: string[],
+	/**  The answer to this same message was lost before: the server is asked what it came to first. */
+	again: boolean,
+};
+
 export type ChatReadReply = {
 	markdown: string,
 	summary: ChatSummary,
 };
+
+export type ChatSendProgress = {
+	messageId: string,
+	sent: number,
+	total: number,
+};
+
+/**  What became of a message. */
+export type ChatSent = { state: "taken" } | 
+/**  The user took it back before it was sent. */
+{ state: "cancelled" } | 
+/**  The server did not take it. Another try is another message, with an id of its own. */
+{ state: "refused"; message: string } | 
+/**  No answer came: the server may have taken it. The same id asks again. */
+{ state: "unknown"; message: string };
 
 export type ChatSummary = {
 	chatId: string,
@@ -632,6 +676,17 @@ export type ChatSummary = {
 	 */
 	owner?: string | null,
 	ownerEpoch?: number | null,
+};
+
+/**
+ *  What cannot be sent to the chat, each as the sentence the user gets: nothing at all now, or what its
+ *  model says it does not read. Absent: it can, or nobody knows (it is then offered, and a refusal
+ *  shown).
+ */
+export type ChatTakes = {
+	noImages?: string | null,
+	noPdfs?: string | null,
+	noMessages?: string | null,
 };
 
 /**  The one typed `gateway.config.set` argument shape (camelCase fields; unknown fields refused). */
@@ -680,6 +735,29 @@ export type ConnectionStatusPayload = {
 	 */
 	reason?: string | null,
 };
+
+/**
+ *  Data types (`ContextRef`, `ProjectSource`) use `kind` as their discriminant; events and
+ *  commands use `type`.
+ */
+export type ContextRef = { kind: "active-note"; path: string; inline: boolean } | { kind: "selection"; path: string; text: string; fromLine: number; toLine: number } | { kind: "note"; path: string } | { kind: "folder"; path: string } | { kind: "tag"; tag: string } | { kind: "property"; name: string; value?: string | null } | { kind: "project-instructions"; path: string } | { kind: "project-source"; source: ProjectSource } | 
+/**
+ *  An image attached to the message (vault-relative path): sent to the model as a native
+ *  image block and listed in the references footer. Pasted images live in the chat's hidden
+ *  `assets/` folder (`files.rs`), an image from the sidebar is referenced where it is.
+ */
+{ kind: "image"; path: string } | 
+/**
+ *  A PDF attached to the message (vault-relative path): sent to the model as a native
+ *  `document` block and listed in the references footer, stored like an image.
+ */
+{ kind: "document"; path: string } | 
+/**
+ *  The summary a branched chat starts from (ADR 2026-12-01): the parent's agent's summary,
+ *  or the capped replay of its note (`replay`) when the agent could not write one. Sent in
+ *  the references footer as quoted text; `chat_id` and `title` name the parent.
+ */
+{ kind: "branch-summary"; chatId: string; title: string; text: string; replay: boolean };
 
 /**
  *  The `credentials.delete` reply: the stored login is gone. `note` is what is left for the user
@@ -826,6 +904,8 @@ export type FollowSnapshot = {
 	 *  field, and when it does not fit in a frame.
 	 */
 	openCards?: AgentEvent[] | null,
+	/**  What a desktop can send to this chat. Absent from a host older than `chat.send` only. */
+	takes?: ChatTakes | null,
 };
 
 /**  The `server_follow_subscribe` reply: the local subscription id and the host snapshot. */
@@ -1268,6 +1348,8 @@ export type OwnershipTakeReply = {
 };
 
 export type PermissionResolution = "allowed" | "denied" | "cancelled";
+
+export type ProjectSource = { kind: "folder"; path: string; raw: string } | { kind: "note"; path: string; raw: string } | { kind: "tag"; tag: string; raw: string } | { kind: "property"; name: string; value?: string | null; raw: string } | { kind: "url"; url: string; raw: string };
 
 /**
  *  A question the agent asks the user (backend-neutral: the Claude `AskUserQuestion` tool is one
