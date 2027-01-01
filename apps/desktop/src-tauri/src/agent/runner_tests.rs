@@ -10020,6 +10020,103 @@ fn the_cli_gets_the_servers_handshake_before_the_start_answer_and_its_call_reach
     assert!(!h.app_data().join("agent-run").exists());
 }
 
+/// The app's link as it is on both hosts where a tool writes: the chat hears it (`ipc::server`).
+struct ChatLink(Arc<super::runner::Session>);
+
+struct ChatLinkPort(Arc<Mutex<Option<Arc<super::runner::Session>>>>);
+
+impl super::ports::AppLinkPort for ChatLinkPort {
+    fn link(&self, _: super::ports::InAppCall) -> Arc<dyn crate::cli::AppLink> {
+        Arc::new(ChatLink(self.0.lock().clone().unwrap()))
+    }
+}
+
+impl crate::cli::AppLink for ChatLink {
+    fn call(
+        &self,
+        _: &crate::cli::Env,
+        _: &str,
+        _: Option<&Path>,
+        _: crate::ipc::protocol::Routing,
+        _: rmpv::Value,
+    ) -> Result<rmpv::Value, crate::ipc::client::ClientError> {
+        Err(crate::ipc::client::ClientError::NotRunning)
+    }
+
+    fn about_to_write(&self, rels: &[String]) {
+        self.0.note_vault_writes(rels);
+    }
+}
+
+/// A file one of Writer's in-process tools writes is on the turn's Changes card with its diff and an
+/// Undo, and a note is stamped once more at the turn's end, never `created_at`.
+#[test]
+fn what_an_in_process_tool_writes_is_on_the_card_with_its_undo() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let note = h.root.join("Plan.md");
+    let before =
+        "---\ncreated_at: 2026-01-01T00:00:00Z\nupdated_at: 2026-01-01T00:00:00Z\n---\none\n";
+    std::fs::write(&note, before).unwrap();
+    let call = |id: &str, name: &str, args: &str| {
+        format!(
+            r#"{{"type":"control_request","request_id":"{id}","request":{{"subtype":"mcp_message","server_name":"writer","message":{{"method":"tools/call","params":{{"name":"{name}","arguments":{args},"_meta":{{"claudecode/toolUseId":"toolu_{id}"}}}},"jsonrpc":"2.0","id":7}}}}}}"#
+        )
+    };
+    let turn = std::fs::read_to_string(fixture("synthetic-in-process-call-turn")).unwrap();
+    let mut lines: Vec<String> = turn.lines().map(String::from).collect();
+    lines.splice(
+        1..3,
+        [
+            call("w1", "append", r#"{"path":"Plan.md","content":"two"}"#),
+            call("w2", "create", r#"{"path":"New.md","content":"new"}"#),
+            call("w3", "read", r#"{"path":"Plan.md"}"#),
+        ],
+    );
+    std::fs::write(h.fdir.join("derived.jsonl"), lines.join("\n") + "\n").unwrap();
+    let turns = format!("{}\n", h.fdir.join("derived.jsonl").display());
+    std::fs::write(h.fdir.join("turns.txt"), turns).unwrap();
+    let chat: Arc<Mutex<Option<Arc<super::runner::Session>>>> = Arc::default();
+    let port = ChatLinkPort(Arc::clone(&chat));
+    h.sessions.ports().set_app_link(Arc::new(port));
+    start_wired_chat(&h);
+    *chat.lock() = h.sessions.by_chat(CHAT);
+    h.send(CHAT, "write");
+
+    let summary = turn_changes(&mut h);
+    let files: Vec<(&str, ChangeStatus)> = summary
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.status))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ("Plan.md", ChangeStatus::Modified),
+            ("New.md", ChangeStatus::Added)
+        ]
+    );
+    assert!(summary
+        .files
+        .iter()
+        .all(|f| !f.no_diff && f.origin != ChangeOrigin::Command));
+    assert!(!summary.bash);
+    let now = std::fs::read_to_string(&note).unwrap();
+    assert!(now.contains("created_at: 2026-01-01T00:00:00Z"), "{now}");
+    assert_eq!(now.matches("updated_at:").count(), 1, "{now}");
+    let changes = h.sessions.changes();
+    let paths = ["Plan.md".to_string(), "New.md".to_string()];
+    let out = changes
+        .revert(CHAT, &summary.turn_id, &h.root, &paths)
+        .unwrap();
+    assert!(
+        out.iter().all(|r| r.result == RevertResult::Reverted),
+        "{out:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), before);
+    assert!(!h.root.join("New.md").exists());
+    chat.lock().take();
+}
+
 #[test]
 fn each_chats_in_process_call_reaches_the_app_as_that_chat() {
     let mut h = Harness::new(&["synthetic-in-process-call-turn"], "normal");

@@ -468,6 +468,100 @@ fn a_turn_of_a_chat_of_the_host_is_one_version() {
     assert!(message.starts_with("agent("), "{message}");
 }
 
+/// What Writer's own tools write during a turn is the agent's, as what its write tool writes is: each
+/// turn below is one `agent(...)` version with its chat, which holds every file the tool changed.
+#[test]
+fn what_writers_tools_write_in_a_turn_is_the_agents_version() {
+    let Some(h) = super::agent_host_tests::agent_host() else {
+        return;
+    };
+    let chat = h.chat();
+    let r = Rig::of(h.served);
+    write(&r.s.root, "Notes/Link.md", "see [[Plan]]\n");
+    write(
+        &r.s.root,
+        "All.base",
+        "views:\n  - type: table\n    name: All\n",
+    );
+    r.setup(json!({}));
+    let trailer = format!("--grep=Writer-Chat: {}", chat.chat_id);
+    // (the turn's own: the chat's note is a version of the chat too)
+    let versions =
+        |file: &str| r.git(&["log", "--no-renames", "--format=%H", &trailer, "--", file]);
+    let nodes = json!({"nodes": [{"id": "a", "text": "A"}]}).to_string();
+    // (the tool, its arguments, the files of the version)
+    let calls = [
+        (
+            "create",
+            json!({"path": "Plan.md", "content": "one"}),
+            vec!["Plan.md"],
+        ),
+        (
+            "append",
+            json!({"path": "Plan.md", "content": "two"}),
+            vec!["Plan.md"],
+        ),
+        (
+            "base_create",
+            json!({"path": "All.base", "name": "Item"}),
+            vec!["Item.md"],
+        ),
+        (
+            "excalidraw_create",
+            json!({"path": "Map", "spec": nodes}),
+            vec!["Map.excalidraw"],
+        ),
+        (
+            "icon_set",
+            json!({"path": "Plan.md", "icon": "emoji:\u{2b50}"}),
+            vec![".writer/icons.json"],
+        ),
+        // (the note that links to it is rewritten in the same call)
+        (
+            "move",
+            json!({"path": "Plan.md", "to": "Done/Goal.md"}),
+            vec!["Done/Goal.md", "Notes/Link.md", "Plan.md"],
+        ),
+        (
+            "delete",
+            json!({"path": "Notes/Link.md"}),
+            vec!["Notes/Link.md"],
+        ),
+    ];
+    for (tool, args, files) in calls {
+        let count = |file: &str| versions(file).lines().count();
+        let before: Vec<usize> = files.iter().map(|f| count(f)).collect();
+        let plan = std::fs::read_to_string(r.s.root.join("Plan.md")).ok();
+        let answer = super::agent_host_tests::tool_of(&r.s, &chat, tool, args);
+        wait_for(&format!("the version of {tool} ({answer})"), || {
+            files.iter().zip(&before).all(|(f, n)| count(f) == n + 1)
+        });
+        let made: std::collections::BTreeSet<String> = files
+            .iter()
+            .map(|f| versions(f).lines().next().unwrap().to_string())
+            .collect();
+        assert_eq!(made.len(), 1, "{tool}: one version");
+        let message = r.git(&["log", "-1", "--format=%B", made.first().unwrap()]);
+        assert!(message.starts_with("agent("), "{tool}: {message}");
+        assert!(message.contains("Writer-Turn: "), "{tool}: {message}");
+        if tool == "move" {
+            // neither the move nor the rewritten link is an edit: no note is stamped for it
+            let text = |rel: &str| std::fs::read_to_string(r.s.root.join(rel)).ok();
+            assert!(plan.as_ref().is_some_and(|t| t.contains("updated_at")));
+            assert_eq!(text("Done/Goal.md"), plan);
+            assert_eq!(text("Notes/Link.md").unwrap(), "see [[Goal]]\n");
+        }
+    }
+    // a restore is the version it makes itself, never a second one of the turn
+    let first = versions("Done/Goal.md");
+    let rev = first.lines().last().unwrap();
+    write(&r.s.root, "Done/Goal.md", "mine\n");
+    let args = json!({"path": "Done/Goal.md", "rev": rev});
+    super::agent_host_tests::tool_of(&r.s, &chat, "git_restore", args);
+    std::thread::sleep(Duration::from_secs(3));
+    assert_eq!(versions("Done/Goal.md"), first);
+}
+
 /// The two routes of an agent: Writer's tools run in the host, and its shell is kept from the
 /// server's folder.
 #[test]

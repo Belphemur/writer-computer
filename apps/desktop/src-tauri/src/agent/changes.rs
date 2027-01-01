@@ -320,6 +320,20 @@ impl Inner {
         true
     }
 
+    /// The chat's open turn, which begins with its first change or the first call that may make one.
+    fn opened(&mut self, chat_id: &str, root: &Path) -> &mut OpenTurn {
+        let id = self.next_turn_id();
+        self.open
+            .entry(chat_id.to_string())
+            .or_insert_with(|| OpenTurn {
+                id,
+                root: root.to_path_buf(),
+                files: Vec::new(),
+                bash: false,
+                bytes: 0,
+            })
+    }
+
     fn next_turn_id(&mut self) -> String {
         self.counter += 1;
         let ms = SystemTime::now()
@@ -664,21 +678,18 @@ impl ChangeStore {
         for f in &kept {
             g.track_in_session(chat_id, root, f, self.max_total);
         }
-        let stamp = g.next_turn_id();
-        let open = g
-            .open
-            .entry(chat_id.to_string())
-            .or_insert_with(|| OpenTurn {
-                id: stamp,
-                root: root.to_path_buf(),
-                files: Vec::new(),
-                bash: false,
-                bytes: 0,
-            });
+        let open = g.opened(chat_id, root);
         open.bash |= shell;
         open.files.extend(kept);
         open.bytes += add_bytes;
         g.used += add_bytes;
+    }
+
+    /// The chat's turn is open from here on, for what [`Self::record_command_changes`] finds.
+    pub fn open_turn(&self, chat_id: &str, root: &Path) {
+        if let Ok(root) = root.canonicalize() {
+            self.inner.lock().opened(chat_id, &root);
+        }
     }
 
     /// A `Bash` call of the chat started (its `tool-call-started`): from now its window explains

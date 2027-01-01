@@ -700,15 +700,25 @@ fn write(
     let project = handle.project();
     let app = running(&call.host)?;
     let layer = crate::pysandbox::app_run::layer(call.host.as_ref(), &root);
-    with_env(
-        &app,
-        layer,
-        crate::pysandbox::app_run::mode_of(call.host.as_ref()),
-        &chat,
-        &project,
-        handle.as_ref(),
-        owner,
-        |env| write::handle_made(env, &root, w, &made),
+    // the skill's files are the turn's, as what any other tool writes
+    let told = Arc::clone(handle);
+    crate::vault_writes::reported(
+        &root,
+        move |rels| {
+            told.note_vault_writes(rels);
+        },
+        || {
+            with_env(
+                &app,
+                layer,
+                crate::pysandbox::app_run::mode_of(call.host.as_ref()),
+                &chat,
+                &project,
+                handle.as_ref(),
+                owner,
+                |env| write::handle_made(env, &root, w, &made),
+            )
+        },
     )?
     .map_err(refused)
 }

@@ -11,6 +11,7 @@
 //! macOS): only the system can put a link in `/`.
 
 use crate::features::HostKind;
+use crate::vault_writes::{about_to_change, about_to_move};
 use std::ffi::OsStr;
 use std::fs::{File, Metadata, Permissions};
 use std::io::{Error, ErrorKind, Read, Result};
@@ -77,6 +78,7 @@ fn capped(file: File, cap: u64) -> Result<Vec<u8>> {
 /// Removes the file at `path`; a link there goes itself, never what it leads to.
 pub fn remove(path: &Path) -> Result<()> {
     let (folder, name) = Folder::of(path)?;
+    about_to_change(path);
     folder.remove(name)
 }
 
@@ -84,6 +86,7 @@ pub fn remove(path: &Path) -> Result<()> {
 /// anywhere below it, goes itself.
 pub fn remove_tree(path: &Path) -> Result<()> {
     let (folder, name) = Folder::of(path)?;
+    about_to_change(path);
     folder.remove_tree(name)
 }
 
@@ -137,6 +140,7 @@ fn host_trash_in(vault: &Path, path: &Path) -> Result<()> {
     let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
     let own = format!("{}-{}", now.as_millis(), uuid::Uuid::new_v4());
     let into = vault.join(OWN_TRASH).join(own);
+    about_to_change(path);
     let moved = Folder::make(&into).and_then(|into| folder.rename(name, &into, name));
     if moved.is_err() {
         let _ = remove_dir(&into);
@@ -149,6 +153,7 @@ fn trash_by(
     to_trash: impl FnOnce(&Path) -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
     Folder::of(path).map_err(|e| e.to_string())?;
+    about_to_change(path);
     to_trash(path)
 }
 
@@ -162,6 +167,7 @@ pub fn symlink(target: &Path, path: &Path) -> Result<()> {
 /// Gives the file or folder at `from` the path `to`, whose folder must be there.
 pub fn rename(from: &Path, to: &Path) -> Result<()> {
     let ((folder, name), (into, as_name)) = (Folder::of(from)?, Folder::of(to)?);
+    about_to_move(from, to);
     folder.rename(name, &into, as_name)
 }
 

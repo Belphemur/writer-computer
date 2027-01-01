@@ -700,6 +700,7 @@ fn create_from(
     write_new(&folder, &tmp, from, permissions)?.sync_all().ok();
     #[cfg(test)]
     crate::commands::fs::run_before_rename(abs);
+    crate::vault_writes::about_to_change(abs);
     Ok(commit(&folder, &tmp, &folder, name)?)
 }
 
@@ -755,6 +756,7 @@ pub(crate) fn commit_new(tmp: &Path, abs: &Path) -> std::io::Result<bool> {
     let (from, tmp) = Folder::of(tmp)?;
     #[cfg(test)]
     crate::commands::fs::run_before_rename(abs);
+    crate::vault_writes::about_to_change(abs);
     match Folder::of(abs) {
         Ok((folder, name)) => commit(&from, tmp, &folder, name),
         Err(e) => {
@@ -945,6 +947,7 @@ pub fn remove_file_if_unchanged(abs: &Path, seen: &Seen) -> Result<bool, VaultOp
     let at = abs.with_file_name(&aside);
     #[cfg(test)]
     crate::commands::fs::run_before_rename(abs);
+    crate::vault_writes::about_to_change(abs);
     folder.rename(name, &folder, &aside)?;
     if seen.holds(&at) {
         folder.remove(&aside)?;

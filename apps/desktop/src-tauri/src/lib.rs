@@ -95,6 +95,7 @@ mod updater;
 pub mod url_value;
 pub mod vault_events;
 pub mod vault_ops;
+pub mod vault_writes;
 pub mod version;
 mod visible_chars;
 mod watcher;

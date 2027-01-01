@@ -1707,6 +1707,8 @@ impl Session {
         // a turn ended on this line (the model of its usage report, if any): `agent.turn-finished`
         let mut turn_over: Option<Vec<String>> = None;
         let mut finished_turn = 0;
+        // a call began whose changes only the watcher sees: the turn is there to take them
+        let mut watched = false;
         // an edit call ended: the session's counts may have changed
         let mut edit_ended = false;
         // an answer to a card came while the turn ran: the agent hears it now that the turn ended
@@ -1787,7 +1789,7 @@ impl Session {
                             .pending
                             .values()
                             .any(|p| p.command_call.as_deref() == Some(tool_call_id));
-                        if tools.is_shell(tool) && !waiting {
+                        if self.changes_unseen(&g, tool) && !waiting {
                             let by = g.subs.author_of(Some(tool_call_id));
                             self.changes.command_started(
                                 &self.chat_id,
@@ -1827,6 +1829,7 @@ impl Session {
                         }
                         if let Some(tool) = g.tool_names.get(tool_call_id) {
                             let by = g.subs.author_of(Some(tool_call_id));
+                            watched |= self.changes_unseen(&g, tool);
                             captures.push((tool.clone(), input.clone(), by));
                         }
                     }
@@ -1847,7 +1850,10 @@ impl Session {
                     } => {
                         let by = g.subs.author_of(tool_call_id.as_deref());
                         captures.push((tool.clone(), input.clone(), by));
-                        if let Some(call) = tool_call_id.as_deref().filter(|_| tools.is_shell(tool))
+                        watched |= self.changes_unseen(&g, tool);
+                        if let Some(call) = tool_call_id
+                            .as_deref()
+                            .filter(|_| self.changes_unseen(&g, tool))
                         {
                             self.changes
                                 .command_finished(&self.chat_id, call, Instant::now());
@@ -1924,6 +1930,9 @@ impl Session {
                     self.apply(&mut g, ev, &mut started);
                 }
             }
+        }
+        if watched {
+            self.changes.open_turn(&self.chat_id, &self.root);
         }
         for (tool, input, by) in captures {
             self.changes.capture_by(
@@ -2184,7 +2193,7 @@ impl Session {
                         suggestions: suggestions.clone(),
                         command_call: tool_call_id
                             .clone()
-                            .filter(|_| self.backend.tools().is_shell(tool)),
+                            .filter(|_| self.changes_unseen(g, tool)),
                         shell: self.backend.tools().is_shell(tool),
                         question: None,
                     },
@@ -2373,6 +2382,21 @@ impl Session {
             text: tool_route::COLLISION_NOTICE.into(),
             lasting: true,
         })
+    }
+
+    /// Does a call of `tool` change the vault where the app sees only the files change: the shell,
+    /// or a tool of Writer's in a server process the backend starts? The watcher's reports are then
+    /// the call's while it runs (`command_windows.rs`). In-process a tool says itself what it writes
+    /// (`vault_writes`).
+    fn changes_unseen(&self, g: &Inner, tool: &str) -> bool {
+        let tools = self.backend.tools();
+        let served_apart = || g.launch.mcp.as_ref().is_some_and(|w| !w.in_band());
+        let writes = || {
+            tool_route::server_prefix(tools)
+                .and_then(|prefix| tool.strip_prefix(prefix.as_str()))
+                .is_some_and(crate::cli::mcp::writes_out_of_the_app)
+        };
+        tools.is_shell(tool) || (served_apart() && writes())
     }
 
     /// Marks a call (or its permission request) of a tool named like Writer's that Writer did not
@@ -4935,7 +4959,7 @@ impl Session {
         true
     }
 
-    /// A script's copy-back is about to write `rels` in the vault (ADR 2026-12-10): their
+    /// A script's copy-back (ADR 2026-12-10) or a tool of Writer's is about to write `rels`: their
     /// pre-images go to the turn's Changes card, so the writes show there with Undo.
     pub(crate) fn note_vault_writes(&self, rels: &[String]) -> Vec<String> {
         self.changes

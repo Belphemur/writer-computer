@@ -679,4 +679,11 @@ impl crate::cli::AppLink for DirectLink {
     fn command_panicked(&self, feature: Option<&'static str>) {
         self.dispatcher.host.command_panicked(feature);
     }
+
+    fn about_to_write(&self, rels: &[String]) {
+        if let Some(chat) = self.dispatcher.host.chat(&self.caller.chat) {
+            // what could not be kept is listed with no Undo: the tool writes it all the same
+            chat.note_vault_writes(rels);
+        }
+    }
 }

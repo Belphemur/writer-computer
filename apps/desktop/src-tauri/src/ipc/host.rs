@@ -319,10 +319,11 @@ pub trait ChatHandle: Send + Sync {
     /// written or a run finished after the user's late approval, a refusal): a message of its own
     /// on an idle chat, with the next message of a turn that runs. The default does nothing.
     fn note_late(&self, _text: String) {}
-    /// A script's copy-back is about to write these vault-relative paths (ADR 2026-12-10): the chat
+    /// A script's copy-back (ADR 2026-12-10) or a tool of Writer's (`vault_writes`) is about to
+    /// write these vault-relative paths: the chat
     /// keeps their pre-images for the turn's Changes card. The default, for a chat with no card of
     /// changes, does nothing.
-    /// Returns the paths whose pre-image could not be kept (those are not written); the default
+    /// Returns the paths whose pre-image could not be kept (a script does not write those); the default
     /// keeps none and refuses none.
     fn note_vault_writes(&self, _rels: &[String]) -> Vec<String> {
         Vec::new()

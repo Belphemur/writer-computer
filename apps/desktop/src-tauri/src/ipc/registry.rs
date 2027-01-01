@@ -189,6 +189,14 @@ impl Call {
             .ok_or_else(|| IpcError::new(ErrorCode::InvalidArgs, "this command needs a vault"))
     }
 
+    /// The live chat whose tool the app runs in-process made this call; `None` on any other way in.
+    pub fn in_app_chat(&self) -> Option<Arc<dyn super::host::ChatHandle>> {
+        match &self.origin {
+            Origin::InApp(caller) => self.host.chat(&caller.chat),
+            Origin::Socket(_) | Origin::Control { .. } => None,
+        }
+    }
+
     /// The chat a request is for, or why it cannot be told. The request names the chat (`chat`:
     /// Claude's MCP server and shell) or its backend session (`session`: OpenCode's plugin tool) and
     /// carries the chat's key (`chat_key`): a request with neither, an id that has no live agent, an

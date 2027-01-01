@@ -570,6 +570,7 @@ fn write_bytes_atomic_gated(
         let _ = folder.remove(&temp);
         return Ok(None);
     }
+    crate::vault_writes::about_to_change(file_path);
     if let Err(e) = folder.rename(&temp, &folder, name) {
         let _ = folder.remove(&temp);
         return Err(e.into());
