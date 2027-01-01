@@ -122,14 +122,17 @@ runs:
     - name: Verify the server's user, its secrets and the vault contract
       # Required gate before the push: one ordinary user for everything but s6, what an agent
       # reaches of the server's folders and secrets, a secret that is encrypted and still there in
-      # a new container, a start that fails and says why, and the vault's owner
-      # (packaging/docker/verify-container.sh).
+      # a new container, a start that fails and says why, the vault's owner, and Writer's tools for an
+      # agent with a Python script in its sandbox (packaging/docker/verify-container.sh).
       shell: bash
       env:
         IMAGE: ${{ inputs.image }}
         TAGS: ${{ inputs.tags }}
+        WRITER_VERIFY_ONLINE: "1"
       run: |
         primary="${TAGS%%$'\n'*}"
+        # Ubuntu keeps an ordinary user from a namespace of its own; a server there runs scripts offline
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
         bash packaging/docker/verify-container.sh "${IMAGE}:${primary}"
     - name: Push the server image tags
       # Publishes exactly the image the gates verified (the daemon image from the load build);

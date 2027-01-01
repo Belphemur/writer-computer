@@ -824,6 +824,9 @@ fn docker_argv_builders_keep_the_host_user_volumes_port_and_hostname() {
         "writer-data:/data",
         "--mount",
         "type=bind,source=/srv/vault,target=/data/vault",
+        "seccomp=/dev/stdin",
+        "systempaths=unconfined",
+        "apparmor=unconfined",
         "img:1",
     ] {
         assert!(
@@ -928,9 +931,7 @@ fn compose_run(text: &str) -> (Vec<String>, Vec<String>) {
                     }
                 }
             }
-            "security_opt" => {
-                more.extend(list(value).iter().map(|o| format!("--security-opt {o}")))
-            }
+            "security_opt" => run.extend(list(value).iter().map(|o| format!("--security-opt {o}"))),
             "secrets" => more.extend(list(value).iter().map(|s| format!("secret {s}"))),
             other => panic!("{other} is in compose.yaml and not in ContainerRun"),
         }
@@ -980,6 +981,10 @@ fn the_compose_file_starts_the_container_the_desktop_makes() {
         }
         // the desktop's mark on a container it made, which it takes away and updates by
         run.retain(|a| !a.starts_with("--label "));
+        // the same file: a compose file names it, the app hands it over
+        for option in &mut run {
+            *option = option.replace("seccomp=/dev/stdin", "seccomp=./seccomp.json");
+        }
         run.sort();
         run
     };
@@ -1012,9 +1017,6 @@ fn the_compose_file_starts_the_container_the_desktop_makes() {
     assert_eq!(
         more,
         [
-            "--security-opt apparmor=unconfined",
-            "--security-opt seccomp=./seccomp.json",
-            "--security-opt systempaths=unconfined",
             "-e PGID=1000",
             "-e PUID=1000",
             "-e WRITER_PASS_PASSPHRASE_FILE=/run/secrets/writer-passphrase",
@@ -3285,6 +3287,7 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
         },
         paired_devices: 2,
         confinement: Some("confined (bubblewrap)".into()),
+        python: Some("online and offline".into()),
         warning: Some("Time zone A/B is unknown here: times are in UTC.".into()),
         turn_running: Some(true),
     };
@@ -3301,6 +3304,7 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
     );
     assert_eq!(json["safeMode"], false);
     assert_eq!(json["confinement"], "confined (bubblewrap)");
+    assert_eq!(json["python"], "online and offline");
     assert_eq!(json["crashDisabled"][0], "gateway");
     assert_eq!(json["agents"][0]["backend"], "claude");
     assert_eq!(json["agents"][0]["ok"], true);

@@ -888,7 +888,12 @@ fn who_listens_hears_of_a_desktops_message() {
             files,
         } = news
         {
-            let said = (origin, message_id.to_string(), text.to_string(), files);
+            let said = (
+                origin,
+                message_id.to_string(),
+                text.to_string(),
+                files.to_vec(),
+            );
             into.lock().push(said);
         }
     });
@@ -909,7 +914,12 @@ fn who_listens_hears_of_a_desktops_message() {
     let door = SessionOrigin::HostControl;
     assert_eq!(
         *heard.lock(),
-        [(door, sent.message_id, "look".to_string(), 1)]
+        [(
+            door,
+            sent.message_id,
+            "look".to_string(),
+            vec![files::FileKind::Image]
+        )]
     );
 }
 

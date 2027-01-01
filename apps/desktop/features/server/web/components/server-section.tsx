@@ -13,12 +13,14 @@ import {
   confinementSummary,
   gatewaySummary,
   hostTrouble,
+  pythonSummary,
   TONE_CLASS,
 } from "../lib/host-summary";
 import { phaseLabel, withStartProgress } from "../lib/start-progress";
 import { useByKey } from "../lib/state";
 import { BUTTON, LINK } from "../lib/ui";
 import { useUnusedContexts } from "../hooks/use-server-work";
+import { mcpAskSeen, useAskedMcp } from "../stores/asked-step-store";
 import { contextSettled, serverFailures, serverPhases } from "../stores/server-work-store";
 import { ConnectServerDialog } from "./connect-dialog";
 import { HostSecrets } from "./host-secrets";
@@ -135,6 +137,7 @@ export function ServerSection() {
             vault: null,
             error: errorMessage(e),
             confinement: null,
+            python: null,
             safeMode: false,
             crashDisabled: [],
           }),
@@ -290,6 +293,15 @@ export function ServerSection() {
     stoppingSetups.set(context, null);
   };
 
+  // "Sign in" in the pane of a chat that a server runs. A dialog that is open stays: it can be a setup.
+  const askedMcp = useAskedMcp((s) => s.hostId);
+  useEffect(() => {
+    if (askedMcp === null || hosts === null) return;
+    mcpAskSeen();
+    const host = hosts.find((h) => h.id === askedMcp);
+    if (host) setDialog((was) => was ?? { kind: "setup", host, step: MCP_STEP });
+  }, [askedMcp, hosts]);
+
   const closeDialog = () => {
     setDialog(null);
     void read(true);
@@ -356,6 +368,14 @@ export function ServerSection() {
                         data-server-confinement={h.id}
                       >
                         {confinementSummary(check.confinement)}
+                      </div>
+                    )}
+                    {connected && check.python && (
+                      <div
+                        className="text-[12px] text-[var(--text-muted)]"
+                        data-server-python={h.id}
+                      >
+                        {pythonSummary(check.python)}
                       </div>
                     )}
                     {trouble && (

@@ -159,17 +159,17 @@ impl Recipe<'_> {
     /// Runs the container of `image`. Never cut by a Stop: until it answers there may be no
     /// container at all.
     fn run(&self, image: &str) -> Result<(), RunFailed> {
-        let args = ContainerRun {
+        let zone = commands::this_zone();
+        let server = ContainerRun {
             container: self.container,
             setup: self.setup,
             data_volume: self.data_volume,
             shape: self.shape,
             image,
-            zone: commands::this_zone().as_deref(),
-        }
-        .args();
+            zone: zone.as_deref(),
+        };
         let out = Docker::of(self.host)
-            .run(&args, STEP)
+            .run_server(&server, STEP)
             .map_err(|why| RunFailed {
                 why,
                 made: Made::Cut,

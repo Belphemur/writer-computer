@@ -21,6 +21,11 @@ pub trait Host: Send + Sync + 'static {
     fn feature_recovery(&self) -> crate::features::runtime::Recovery {
         Default::default()
     }
+    /// What the person should know about this host, one sentence each (`host.info`): it is looked at
+    /// now, and what changed under the host is put right. Blocking.
+    fn warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// A command's task panicked: mark the feature that contributed it (if any) as failed, like
     /// any other feature boundary (`features::guard`).
     fn command_panicked(&self, feature: Option<&'static str>);

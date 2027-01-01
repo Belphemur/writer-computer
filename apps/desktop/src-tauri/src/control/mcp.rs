@@ -23,7 +23,7 @@ use super::commands::{
 use super::protocol::SecretWire;
 use crate::agent::backend::{with_ctx, Backend};
 use crate::agent::events::{McpServerStatus, McpState};
-use crate::agent::mcp_auth::{Attempts, Failure, SignInAsk};
+use crate::agent::mcp_auth::{may_be_plain, Attempts, Failure, SignInAsk};
 use crate::agent::mcp_menu::{SwitchSpec, Switches};
 use crate::agent::mcp_servers::{
     self, McpServerDef, McpTransport, Refused, SecretRef, SentValue, Store,
@@ -101,6 +101,9 @@ pub struct McpListedServer {
     /// The names of the values it has here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stored: Vec<SecretRef>,
+    /// The way into it is a sign-in, which can be made again while it works.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sign_in: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -173,8 +176,8 @@ pub struct McpAuthStartReply {
 #[serde(deny_unknown_fields)]
 pub struct McpAuthFinishArgs {
     pub attempt: String,
-    /// The whole address the browser ended on. [`ErrorCode::InvalidArgs`]: it is of another sign-in,
-    /// and this one waits on.
+    /// The whole address the browser ended on. [`ErrorCode::InvalidArgs`]: it is of another sign-in, or
+    /// an answer is being looked at, and this one waits on.
     pub callback: SecretWire,
 }
 
@@ -283,6 +286,7 @@ impl<'a> Target<'a> {
                 reason: why,
                 stored: mcp_servers::stored(self.secrets, self.backend.id, def)
                     .map_err(|_| store_unavailable())?,
+                sign_in: store.has_sign_in(self.backend.id, def),
             })
         });
         Ok(McpListReply {
@@ -434,8 +438,9 @@ pub(crate) fn set(
 /// A sign-in that does not go on, for the desktop.
 fn no_sign_in(why: Failure) -> IpcError {
     let code = match why {
-        Failure::Connected | Failure::Busy => ErrorCode::Conflict,
-        Failure::OtherAddress => ErrorCode::InvalidArgs,
+        // the one a desktop asks the person about
+        Failure::Connected => ErrorCode::Conflict,
+        Failure::OtherAddress | Failure::Busy => ErrorCode::InvalidArgs,
         Failure::Over | Failure::NotThere => ErrorCode::NotFound,
         Failure::NoAnswer => ErrorCode::Timeout,
         _ => ErrorCode::Unavailable,
@@ -453,11 +458,7 @@ impl Target<'_> {
         let on = Switches::new(&self.spec, self.switched()).on(name);
         let runs = |d: &McpServerDef| on && store.unavailable(self.backend.id, d).is_none();
         let def = def.filter(runs).ok_or(Failure::NotThere)?;
-        let off = def.oauth.as_ref().is_some_and(|o| o.off);
-        if off || def.transport == McpTransport::Stdio {
-            return Err(Failure::NoSignIn);
-        }
-        Ok(def)
+        def.takes_sign_in().then_some(def).ok_or(Failure::NoSignIn)
     }
 }
 
@@ -475,27 +476,40 @@ pub(crate) fn auth_start(
     let given = || sessions.given_servers(SERVE_LABEL, backend);
     let scope = sessions.spawner();
     let of = (backend.id, args.server.as_str());
-    let offer = sessions.mcp_auth().start(of, scope.token(), |cancel| {
-        // read once the attempt is there: a list that comes from now on ends it
-        let def = target.to_sign_in(&args.server)?;
-        let ask = SignInAsk {
-            def: &def,
-            port: args.port,
-            again: args.again,
-            given: &given,
-            cancel,
-        };
-        with_ctx(
-            &*target.host,
-            sessions,
-            backend,
-            SERVE_LABEL,
-            &root,
-            |ctx| backend.ops().mcp_auth_start(ctx, &ask),
-        )
-        .unwrap_or(Err(Failure::NoAnswer))
-    });
-    let offer = offer.map_err(no_sign_in)?;
+    // first, so that a start that cannot be ends no other one
+    let def = target.to_sign_in(&args.server).map_err(no_sign_in)?;
+    let plain = may_be_plain(def.address.as_deref());
+    let offer = sessions
+        .mcp_auth()
+        .start(of, plain, scope.token(), |cancel| {
+            // again, once the attempt is there: a list that comes from now on ends it
+            let def = target.to_sign_in(&args.server)?;
+            let ask = SignInAsk {
+                def: &def,
+                port: args.port,
+                again: args.again,
+                given: &given,
+                cancel,
+            };
+            with_ctx(
+                &*target.host,
+                sessions,
+                backend,
+                SERVE_LABEL,
+                &root,
+                |ctx| backend.ops().mcp_auth_start(ctx, &ask),
+            )
+            .unwrap_or(Err(Failure::NoAnswer.into()))
+        });
+    let (lost, state) = match &offer {
+        Ok(offer) => (offer.lost, McpState::NeedsAuth),
+        Err(none) => (none.lost, McpState::Unknown),
+    };
+    if lost {
+        // also when nobody finishes the new one
+        sessions.mcp_seen(backend.id, &root, &args.server, state);
+    }
+    let offer = offer.map_err(|none| no_sign_in(none.why))?;
     if let Some(why) = over() {
         sessions.mcp_auth().cancel(&offer.attempt);
         return Err(why);

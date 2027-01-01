@@ -25,6 +25,7 @@ use super::protocol::{
 use super::registry::{Ctx, Endpoint, InAppCaller, Origin, Registry, Vault, VaultRule, Wanted};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncBufRead, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
@@ -162,6 +163,8 @@ pub struct Shared {
     pub procs: Arc<dyn Processes>,
     /// Writer's own `writer` command, which the agent's MCP server must be (`<app data>/bin`).
     pub launcher: Option<PathBuf>,
+    /// Set by [`ServerHandle::stop`]: a connection made before it gets no command run after it.
+    stopped: Arc<AtomicBool>,
 }
 
 impl Shared {
@@ -177,6 +180,7 @@ impl Shared {
             read_timeout: READ_TIMEOUT,
             procs: Arc::new(SystemProcesses),
             launcher: None,
+            stopped: Arc::default(),
         }
     }
 
@@ -271,6 +275,9 @@ pub fn admit(shared: &Shared, frame: rmpv::Value) -> Result<Admitted, Refused> {
             ErrorCode::UnsupportedVersion,
             "unsupported protocol version",
         ));
+    }
+    if shared.stopped.load(Ordering::SeqCst) {
+        return Err(refuse(ErrorCode::Unavailable, "Writer is closing"));
     }
     match shared.dispatcher.command(&request.cmd) {
         Ok(command) => Ok(Admitted { request, command }),
@@ -465,14 +472,17 @@ where
 }
 
 /// The running server: stop it at exit (also on drop). Stopping closes the listener and removes
-/// the socket and the token, so a client sees "not running" at once.
+/// the socket and the token, so a client sees "not running" at once, and one that was connected
+/// already begins no command.
 pub struct ServerHandle {
     shutdown: Arc<Notify>,
+    stopped: Arc<AtomicBool>,
     dir: PathBuf,
 }
 
 impl ServerHandle {
     pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
         self.shutdown.notify_one();
         endpoint::remove_files(&self.dir);
     }
@@ -505,9 +515,11 @@ pub fn start(
     );
     let shared = Arc::new(shared);
     let shutdown = Arc::new(Notify::new());
+    let stopped = Arc::clone(&shared.stopped);
     rt.spawn(accept_unix(listener, shared, shutdown.clone()));
     Ok(ServerHandle {
         shutdown,
+        stopped,
         dir: dir.to_path_buf(),
     })
 }
@@ -574,9 +586,11 @@ pub fn start(
         .map_err(endpoint::EndpointError::Io)?;
     let shared = Arc::new(Shared::over(dispatcher, token));
     let shutdown = Arc::new(Notify::new());
+    let stopped = Arc::clone(&shared.stopped);
     rt.spawn(accept_pipe(name, first, shared, shutdown.clone()));
     Ok(ServerHandle {
         shutdown,
+        stopped,
         dir: dir.to_path_buf(),
     })
 }

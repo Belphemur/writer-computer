@@ -197,6 +197,11 @@ pub trait ToolsAdapter: std::fmt::Debug {
     fn launch_servers(&self, _servers: &[GivenServer], _file: &Path) -> Option<ServersLaunch> {
         None
     }
+    /// Is a sign-in to one of those servers kept by its whole definition, so that another value of it
+    /// loses the sign-in (Claude)?
+    fn sign_in_has_values(&self) -> bool {
+        false
+    }
     /// The starts of what the backend replaces by a variable or a file in a server's definition: text
     /// of the user's with one of them would not stay what it is.
     fn reference_marks(&self) -> Marks;

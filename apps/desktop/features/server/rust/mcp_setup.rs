@@ -14,6 +14,7 @@ use super::control::{MCP_LIST, MCP_SET};
 use super::mcp_signin::{McpSignIn, SignIns};
 use super::secret_send::said;
 use crate::agent::backend::{with_ctx, Backend};
+use crate::agent::mcp_auth::may_be_plain;
 use crate::agent::mcp_menu::Switches;
 use crate::agent::mcp_servers::{check_value, McpTransport, ReadServer, SecretRef, SentValue};
 use crate::agent::session::AgentSessions;
@@ -30,6 +31,7 @@ use crate::secret_entry::{Prefill, Purpose, Request};
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, Runtime, Webview};
 
@@ -86,7 +88,12 @@ pub struct McpSetup {
     pub unread: Option<String>,
     /// Why the server could not say how each does.
     pub unchecked: Option<String>,
+    /// Higher in one that is newer: two that were asked for can arrive in the other order.
+    pub revision: u32,
 }
+
+/// Of this process, so that it goes on when the feature starts again.
+static REVISIONS: AtomicU32 = AtomicU32::new(0);
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(super) struct Key {
@@ -115,7 +122,7 @@ pub(super) fn gone() -> AppError {
 
 pub(super) struct Drafts {
     open: Mutex<HashMap<Key, Draft>>,
-    serials: std::sync::atomic::AtomicU64,
+    serials: AtomicU64,
     /// One read of an agent's program at a time: a step that is opened again and again starts no
     /// second row of its processes.
     reading: Mutex<HashMap<String, Arc<Mutex<()>>>>,
@@ -133,7 +140,6 @@ impl Drafts {
     }
 
     fn begin(&self, key: &Key) -> u64 {
-        use std::sync::atomic::Ordering;
         let serial = self.serials.fetch_add(1, Ordering::SeqCst);
         let draft = Draft {
             serial,
@@ -167,11 +173,12 @@ impl Drafts {
         serial: Option<u64>,
         work: impl FnOnce(&mut Draft),
     ) -> Result<McpSetup, AppError> {
-        let setup = self.with(key, serial, |draft| {
-            work(draft);
-            draft.view()
-        })?;
-        Ok(self.signs.show(key, setup))
+        self.signs.show(key, || {
+            self.with(key, serial, |draft| {
+                work(draft);
+                draft.view()
+            })
+        })
     }
 
     pub(super) fn view(&self, key: &Key) -> Result<McpSetup, AppError> {
@@ -181,6 +188,19 @@ impl Drafts {
     /// The server the step was opened for. `None`: it is being read.
     pub(super) fn target(&self, key: &Key) -> Result<Option<Target>, AppError> {
         self.with(key, None, |draft| draft.target.clone())
+    }
+
+    /// `agent::mcp_auth::may_be_plain`, as far as this computer knows the address of `name` itself: the
+    /// server on the other side is not believed about it.
+    pub(super) fn may_be_plain(&self, key: &Key, name: &str) -> bool {
+        let of_it = |draft: &mut Draft| {
+            let there = draft.there.servers.iter().find(|l| l.name == name)?;
+            let here = draft.here.iter().map(|(s, _)| &s.def);
+            let mut same = here.filter(|d| d.name == name && d.target() == there.target);
+            Some(may_be_plain(same.next()?.address.as_deref()))
+        };
+        self.with(key, None, of_it)
+            .is_ok_and(|plain| plain == Some(true))
     }
 
     /// `(host, backend, server)` is in `state` now, wherever it is shown.
@@ -225,14 +245,13 @@ impl Drafts {
     }
 }
 
-/// What to do about the sign-in of a server of the list. One that works with a key of its own has none
-/// to make again.
+/// What to do about the sign-in of a server of the list. Whether one that works has a sign-in is the
+/// server's to say: it has the definition and the values.
 fn sign_in_of(listed: &McpListedServer) -> Option<McpSignIn> {
-    let own_key = |value: &SecretRef| value.as_str().eq_ignore_ascii_case("header.Authorization");
     match listed.state {
         _ if listed.transport == McpTransport::Stdio => None,
         McpServerState::NeedsAuth => Some(McpSignIn::Offer),
-        McpServerState::Connected if !listed.stored.iter().any(own_key) => Some(McpSignIn::Again),
+        McpServerState::Connected if listed.sign_in => Some(McpSignIn::Again),
         _ => None,
     }
 }
@@ -296,7 +315,28 @@ impl Draft {
             damaged: self.there.damaged,
             unread: self.unread.clone(),
             unchecked: self.there.error.clone(),
+            revision: REVISIONS.fetch_add(1, Ordering::SeqCst),
         }
+    }
+
+    /// The servers of `args` that work there and had a header, which is sent again: a sign-in they have
+    /// beside it goes with it, if it is another one. Whether it is, only the server could say. One with
+    /// `Authorization` of its own has no sign-in.
+    fn may_lose_sign_in(&self, args: &McpSetArgs) -> Vec<String> {
+        let has_header = |listed: &McpListedServer, name: &SecretRef| {
+            name.of_header().is_some() && listed.stored.contains(name)
+        };
+        let own_key = |name: &SecretRef| {
+            let header = name.of_header();
+            header.is_some_and(|h| h.eq_ignore_ascii_case("Authorization"))
+        };
+        let again = self.there.servers.iter().filter(|listed| {
+            let mut sent = args.values.iter().filter(|v| v.server == listed.name);
+            listed.state == McpServerState::Connected
+                && !listed.stored.iter().any(own_key)
+                && sent.any(|v| has_header(listed, &v.name))
+        });
+        again.map(|listed| listed.name.clone()).collect()
     }
 
     /// The call for the servers `names`, with every value there is for them.
@@ -582,7 +622,8 @@ fn send<R: Runtime>(
         let args = draft.call(&key.backend, names)?;
         draft.sending = true;
         let had = draft.there.servers.iter().map(|l| l.name.clone());
-        Ok((draft.serial, target, args, had.collect::<Vec<_>>()))
+        let had = (had.collect::<Vec<_>>(), draft.may_lose_sign_in(&args));
+        Ok((draft.serial, target, args, had))
     })?;
     let (serial, target, args, had) = begun.map_err(AppError::Refused)?;
     let sent = deliver(app, drafts, (key, serial), &target, &args, &had);
@@ -591,22 +632,27 @@ fn send<R: Runtime>(
     sent
 }
 
-/// Asks the person, then sends `args`.
+/// Asks the person, then sends `args`. `had`: the servers that are there, and those of them that may lose
+/// their sign-in ([`Draft::may_lose_sign_in`]).
 fn deliver<R: Runtime>(
     app: &AppHandle<R>,
     drafts: &Drafts,
     (key, serial): (&Key, u64),
     target: &Target,
     args: &McpSetArgs,
-    had: &[String],
+    (had, again): &(Vec<String>, Vec<String>),
 ) -> Result<Option<McpSetup>, AppError> {
     let confirm = Arc::clone(&app.state::<ConfirmPort>().0);
     let to = (target.host.name.as_str(), target.host.address.as_str());
     let (_, backend) = agent_of(app, &key.backend)?;
     let names: Vec<&str> = args.servers.iter().map(|d| d.name.as_str()).collect();
     let had: Vec<&str> = had.iter().map(String::as_str).collect();
+    let keeps_by_value = backend.mcp().sign_in_has_values();
+    let again = again.iter().filter(|_| keeps_by_value);
+    let again: Vec<&str> = again.map(String::as_str).collect();
     let goes = (names.as_slice(), args.values.len());
-    if !secret_confirm::send_mcp_servers(&*confirm, to, backend.ops().label(), goes, &had) {
+    let label = backend.ops().label();
+    if !secret_confirm::send_mcp_servers(&*confirm, to, label, goes, (&had, &again)) {
         return Ok(None);
     }
     // the step was closed while the person was asked: that is a no

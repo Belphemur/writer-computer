@@ -15,11 +15,8 @@ fn closed(port: u16) {
 }
 
 fn redirect(host: &str, port: u16) -> Redirect {
-    Redirect::of(&auth_url(
-        &format!("http://{host}:{port}/callback"),
-        "state-1",
-    ))
-    .unwrap()
+    let url = auth_url(&format!("http://{host}:{port}/callback"), "state-1");
+    Redirect::of(&url, false).unwrap()
 }
 
 /// What a browser gets for `target` from `address`.
@@ -42,8 +39,8 @@ struct Serving {
     end: std::thread::JoinHandle<End>,
 }
 
-/// One for `localhost` that lives for `lives` and takes an address when `takes` says so.
-fn serving(lives: Duration, takes: fn(&str) -> bool) -> Serving {
+/// One for `localhost` that lives for `lives`. An address with `code=1` in it is no sign-in.
+fn serving(lives: Duration) -> Serving {
     let listener = Loopback::free().unwrap();
     let port = listener.port().unwrap();
     let to = redirect("localhost", port);
@@ -51,9 +48,10 @@ fn serving(lives: Duration, takes: fn(&str) -> bool) -> Serving {
     let (cancel, (told, took)) = (CancelToken::default(), mpsc::channel());
     let token = cancel.clone();
     let end = std::thread::spawn(move || {
-        listener.serve(&to, &token, Instant::now() + lives, |address| {
-            told.send(address.to_string()).unwrap();
-            takes(address)
+        listener.serve(&to, &token, Instant::now() + lives, |address, page| {
+            let good = !address.contains("code=1");
+            told.send(address).unwrap();
+            page.say(good);
         })
     });
     Serving {
@@ -65,8 +63,8 @@ fn serving(lives: Duration, takes: fn(&str) -> bool) -> Serving {
 }
 
 #[test]
-fn only_the_request_of_the_sign_in_ends_it() {
-    let s = serving(SOON, |_| true);
+fn only_the_request_of_the_sign_in_is_given_on() {
+    let s = serving(SOON);
     // a connection that says nothing holds nobody up
     let _silent = TcpStream::connect((V4, s.port)).unwrap();
     for other in [
@@ -90,19 +88,51 @@ fn only_the_request_of_the_sign_in_ends_it() {
     // as the browser asked for it, on the host the sign-in names and not the one the request does
     let took = s.took.recv().unwrap();
     assert_eq!(took, format!("http://localhost:{}{target}", s.port));
-    assert_eq!(s.end.join().unwrap(), End::Answered);
-    closed(s.port);
 }
 
+/// The browser says what came of it, which only the server knows.
 #[test]
 fn a_no_is_given_on_and_one_that_was_not_taken_can_come_again() {
-    let s = serving(SOON, |address| address.contains("code=2"));
-    for query in ["error=access_denied", "code=1", "code=2"] {
+    let s = serving(SOON);
+    for (query, says) in [
+        ("error=access_denied", "You can close this tab."),
+        ("code=1", "Not signed in. Go back to Writer."),
+        ("code=2", "You can close this tab."),
+    ] {
         let target = format!("/callback?{query}&state=state-1");
-        assert!(get(V4, s.port, &asking(&target)).starts_with("HTTP/1.1 200 "));
+        let answer = get(V4, s.port, &asking(&target));
+        assert!(answer.starts_with("HTTP/1.1 200 ") && answer.contains(says));
         assert!(s.took.recv().unwrap().contains(query));
     }
-    assert_eq!(s.end.join().unwrap(), End::Answered);
+}
+
+/// Another program of this computer opens connection after connection, right after the browser's.
+#[test]
+fn silent_connections_do_not_take_the_place_of_a_request() {
+    let s = serving(SOON);
+    let mut browser = TcpStream::connect((V4, s.port)).unwrap();
+    let target = asking("/callback?code=c&state=state-1");
+    browser.write_all(target.as_bytes()).unwrap();
+    let silent: Vec<_> = (0..40)
+        .map(|_| TcpStream::connect((V4, s.port)).unwrap())
+        .collect();
+    assert!(s.took.recv_timeout(SOON).unwrap().contains("code=c"));
+    // nor do they keep it from being ended
+    s.cancel.cancel();
+    assert_eq!(s.end.join().unwrap(), End::Cancelled);
+    drop(silent);
+}
+
+/// What `bind` fails with where the kernel has no IPv6 has no name in `ErrorKind`.
+#[test]
+fn only_an_address_of_another_program_is_taken() {
+    for kind in [ErrorKind::AddrInUse, ErrorKind::PermissionDenied] {
+        assert!(is_taken(kind));
+    }
+    let no_family = std::io::Error::from_raw_os_error(libc::EAFNOSUPPORT).kind();
+    for kind in [ErrorKind::AddrNotAvailable, no_family] {
+        assert!(!is_taken(kind), "{kind:?}");
+    }
 }
 
 #[test]
@@ -110,19 +140,19 @@ fn it_listens_on_both_addresses_of_localhost() {
     if TcpListener::bind((V6, 0)).is_err() {
         return; // this computer has no such address
     }
-    let s = serving(SOON, |_| true);
+    let s = serving(SOON);
     get(V6, s.port, &asking("/callback?code=c&state=state-1"));
-    assert_eq!(s.end.join().unwrap(), End::Answered);
+    assert!(s.took.recv().unwrap().contains("code=c"));
 }
 
 #[test]
 fn it_is_closed_when_it_is_cancelled_and_when_its_time_is_over() {
-    let s = serving(SOON, |_| true);
+    let s = serving(SOON);
     s.cancel.cancel();
     assert_eq!(s.end.join().unwrap(), End::Cancelled);
     closed(s.port);
 
-    let s = serving(Duration::from_millis(1), |_| true);
+    let s = serving(Duration::from_millis(1));
     assert_eq!(s.end.join().unwrap(), End::Late);
     closed(s.port);
 }
@@ -155,6 +185,6 @@ fn it_binds_loopback_addresses_only_and_knows_where_it_is() {
     // an address that is not of this computer is no redirect at all
     for host in ["192.0.2.1", "0.0.0.0", "login.example.test"] {
         let url = auth_url(&format!("http://{host}:{port}/callback"), "state-1");
-        assert!(Redirect::of(&url).is_none());
+        assert!(Redirect::of(&url, false).is_err());
     }
 }

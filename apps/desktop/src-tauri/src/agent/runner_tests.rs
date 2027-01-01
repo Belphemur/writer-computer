@@ -8989,6 +8989,34 @@ fn a_send_during_the_respawn_joins_the_held_queue_in_order() {
     );
 }
 
+/// A mode picked before or while the chat starts again without the hook is the new process's.
+#[test]
+fn a_mode_picked_around_the_respawn_is_the_new_processs() {
+    use super::events::AgentPermissionMode;
+    use super::transport::Transport;
+    for during in [false, true] {
+        let (h, t) = gated_chat("init-silent", &["ok-turn"]);
+        h.wait_until("the first process is up", || {
+            !h.lines("pids.log").is_empty() && !h.log("init.log").is_empty()
+        });
+        if !during {
+            t.set_permission_mode(AgentPermissionMode::Plan);
+        }
+        let restart = t
+            .begin_refusal(t.serial(), super::stdio_transport::StartLost::Hooks)
+            .expect("the registration was open");
+        if during {
+            t.set_permission_mode(AgentPermissionMode::Plan);
+        }
+        h.set_mode("normal");
+        t.finish_refusal(restart);
+        h.wait_until("the new process is up", || h.lines("argv.log").len() == 2);
+        let argv = h.lines("argv.log");
+        assert!(!argv[0].contains("--permission-mode plan"), "{}", argv[0]);
+        assert!(argv[1].contains("--permission-mode plan"), "{}", argv[1]);
+    }
+}
+
 /// A CLI older than the verified one is not asked for the hooks, and Writer's server goes only with
 /// the hook on its tools (review F2): no start request at all, the server withheld, the shell the
 /// route with no `mcp__writer__` allow rule on the argv; the Python patterns stay as the guard
@@ -10614,6 +10642,88 @@ fn gateway_policy_asks_for_shell_calls_in_the_claude_hook_when_approvals_are_on(
     let (_h, reply) = hook_round_gateway("cat /data/writer/secrets.json", true);
     let reply = reply.expect("a reply");
     assert_eq!(hook_output(&reply)["permissionDecision"], "deny");
+}
+
+/// In auto a shell command of a host chat follows the gate alone, whatever the approvals setting: a
+/// refused one is refused, and Writer's hook says nothing of the others, which leaves them to the
+/// CLI's own auto mode, as on the desktop.
+#[test]
+fn a_host_chats_shell_command_in_auto_is_refused_by_the_gate_or_runs() {
+    let auto = super::events::AgentPermissionMode::Auto;
+    for approvals in [true, false] {
+        for (command, denied) in [
+            ("ls", false),
+            ("make all", false),
+            ("cat /data/writer/secrets.json", true),
+            ("echo x > .git/config", true),
+        ] {
+            let (_h, reply) = hook_round_host(auto, approvals, |call| {
+                call["request"]["input"]["tool_input"]["command"] = command.into();
+            });
+            let reply = reply.expect("a reply");
+            if denied {
+                assert_eq!(
+                    hook_output(&reply)["permissionDecision"],
+                    "deny",
+                    "{command}"
+                );
+                continue;
+            }
+            let said = &reply["response"]["response"];
+            let decision = &said["hookSpecificOutput"]["permissionDecision"];
+            assert!(
+                decision.is_null() || decision == "allow",
+                "{command}: {reply}"
+            );
+        }
+    }
+}
+
+/// The same where the CLI asks after the hook (its auto mode was not sure): the gate answers, and no
+/// card opens, whatever the approvals setting.
+#[test]
+fn a_host_chats_shell_command_the_cli_asks_about_in_auto_runs_with_no_card() {
+    for approvals in [true, false] {
+        let mut h = Harness::new(&["permission-allow"], "normal");
+        h.sessions
+            .ports()
+            .set_shell_gate(Arc::new(GatewayTestGate { approvals }));
+        let mut p = h.params(CHAT, "w", None);
+        p.cli_dir = Some(h.launcher());
+        p.origin = super::session::SessionOrigin::HostGateway;
+        p.request.settings.permission_mode = super::events::AgentPermissionMode::Auto;
+        h.sessions.start(p).unwrap();
+        h.send(CHAT, "run it");
+        // the fixture's first ask is a file write, which the gate says nothing about
+        let asked = h.next(CHAT, "the write's card", |e| {
+            matches!(e, AgentEvent::PermissionRequest { .. })
+        });
+        let AgentEvent::PermissionRequest {
+            request_id, tool, ..
+        } = asked
+        else {
+            unreachable!()
+        };
+        assert_eq!(tool, "Write");
+        let allow = PermissionDecision::Allow;
+        h.sessions
+            .permission("w", CHAT, &request_id, allow, None, None, None)
+            .unwrap();
+        // its second is the shell command: nobody answers it here, and the turn ends
+        assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+        let stdin = h.log("stdin.log");
+        let answers: Vec<serde_json::Value> = stdin
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .filter(|l: &serde_json::Value| l["type"] == "control_response")
+            .collect();
+        assert_eq!(answers.len(), 2, "{stdin}");
+        for answer in &answers {
+            let response = &answer["response"];
+            assert_eq!(response["subtype"], "success", "{stdin}");
+            assert_eq!(response["response"]["behavior"], "allow", "{stdin}");
+        }
+    }
 }
 
 /// The vault's configuration stays out of reach of a host chat in every permission mode: the CLI

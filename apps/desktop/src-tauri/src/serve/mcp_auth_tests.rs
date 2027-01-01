@@ -161,7 +161,63 @@ fn a_server_that_works_is_signed_in_again_only_when_the_call_says_so() {
     h.served.control("mcp.auth.cancel", args).unwrap();
     let over = finish(&h, &again, &callback(&again, "code=c")).unwrap_err();
     assert_eq!(over.code, ErrorCode::NotFound);
+    assert_eq!(state(&h, false), "needs-auth", "every desktop is told");
     assert_eq!(state(&h, true), "needs-auth", "what the person agreed to");
+}
+
+/// A provider that takes the renewal back, as Claude finds it: signing in works again, with no question.
+#[test]
+fn a_sign_in_that_is_no_longer_good_is_made_again() {
+    let Some(h) = host() else { return };
+    let started = start(&h, "my notes", false).unwrap();
+    finish(&h, &started, &callback(&started, "code=c")).unwrap();
+    let home = h.log.with_file_name("home");
+    let signed_in = std::fs::read_dir(&home).unwrap().filter_map(|entry| {
+        let path = entry.unwrap().path();
+        let name = path.file_name()?.to_str()?;
+        name.starts_with("mcp-").then_some(path)
+    });
+    let signed_in: Vec<_> = signed_in.collect();
+    assert_eq!(signed_in.len(), 1);
+    std::fs::remove_file(&signed_in[0]).unwrap();
+    assert_eq!(state(&h, true), "needs-auth");
+    let again = start(&h, "my notes", false).unwrap();
+    let done = finish(&h, &again, &callback(&again, "code=c")).unwrap();
+    assert_eq!(done, json!({"state": "connected"}));
+}
+
+/// Which servers are signed in to is said by the host, which has the whole definition and the values.
+#[test]
+fn a_server_with_a_key_of_its_own_is_not_said_to_have_a_sign_in() {
+    let Some(h) = host() else { return };
+    let list = |servers: Value, values: Value| {
+        let args = json!({"backend": "claude", "servers": servers, "values": values});
+        let reply = h.served.control("mcp.set", args).unwrap();
+        reply["servers"][0]["sign_in"] == true
+    };
+    let one = |more: Value| {
+        let mut one = json!({"name": "notes", "transport": "http", "address": "https://mcp.example.test", "enabled": true});
+        let more = more.as_object().unwrap().clone();
+        one.as_object_mut().unwrap().extend(more);
+        json!([one])
+    };
+    let value =
+        |name: &str, value: &str| json!([{"server": "notes", "name": name, "value": value}]);
+    let (path, key) = (json!({"values": ["path"]}), "k".repeat(20));
+    assert!(list(one(json!({})), json!([])));
+    assert!(list(one(path.clone()), value("path", "/mcp")));
+    assert!(!list(one(path.clone()), value("path", "/mcp?key=1")));
+    let long = format!("/{key}/mcp");
+    assert!(!list(one(path), value("path", &long)));
+    for header in ["header.Authorization", "header.X-Api-Key"] {
+        assert!(!list(one(json!({"values": [header]})), value(header, "v")));
+    }
+    let client = json!({"values": ["header.X-Team"], "oauth": {"client_id": "an-id"}});
+    assert!(list(one(client), value("header.X-Team", "v")));
+    assert!(!list(one(json!({"oauth": {"off": true}})), json!([])));
+    let program =
+        json!([{"name": "notes", "transport": "stdio", "command": "sh", "enabled": true}]);
+    assert!(!list(program, json!([])));
 }
 
 #[test]
@@ -180,6 +236,17 @@ fn what_cannot_be_signed_in_to_says_why() {
     assert_eq!(why("no-client"), (ErrorCode::Unavailable, id.into()));
 
     let started = start(&h, "my notes", false).unwrap();
+    // a start that cannot be leaves the one that waits alone
+    let switch = |off: &[&str]| {
+        let off = off.iter().map(|k| k.to_string()).collect();
+        let key = "agent.claude.disabled-mcp-servers";
+        let host: &dyn crate::features::Host = &h.served.host;
+        host.write_global_setting(key, crate::config::ConfigValue::List(off))
+            .unwrap();
+    };
+    switch(&["my_notes", "off"]);
+    assert_eq!(why("my notes"), (ErrorCode::NotFound, gone.into()));
+    switch(&["off"]);
     let no = callback(&started, "error=access_denied");
     let refused = finish(&h, &started, &no).unwrap_err();
     assert_eq!(refused.message, "the sign-in was refused");

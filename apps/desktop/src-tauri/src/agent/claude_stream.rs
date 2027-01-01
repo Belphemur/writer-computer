@@ -1504,16 +1504,11 @@ pub fn build_title_args(model: Option<&str>, system_prompt: &str) -> Result<Vec<
 /// The request id of the one-shot model list ([`encode_models_request`], [`parse_models`]).
 const MODELS_REQUEST_ID: &str = "models";
 
-/// The argv of the one-shot model list: a session in stream-json that is only asked
-/// [`encode_models_request`] and ends at the end of its stdin, with nothing saved to the CLI's
-/// session history and no setting files, skills or MCP servers loaded. No user message is ever
+/// The argv of a process that is only asked control requests: the one-shot model list
+/// ([`encode_models_request`]) and the sign-in to an MCP server (`claude_signin`). It ends at the end of
+/// its stdin, with nothing saved to the CLI's session history and no setting files or skills loaded. The
+/// MCP servers it is given after these arguments are the only ones it has. No user message is ever
 /// written, so there is no turn and no token spent. Verified against claude 2.1.353.
-pub fn build_models_args() -> Vec<String> {
-    build_control_args()
-}
-
-/// A process that is only asked control requests. The MCP servers it is given after these arguments
-/// are the only ones it has (`claude_signin`).
 pub fn build_control_args() -> Vec<String> {
     [
         "-p",
@@ -4176,7 +4171,7 @@ mod tests {
             sent,
             json!({"type":"control_request","request_id":"models","request":{"subtype":"initialize"}})
         );
-        let args = build_models_args();
+        let args = build_control_args();
         let at = |flag: &str| args.iter().position(|a| a == flag).unwrap();
         assert_eq!(args[at("--setting-sources") + 1], "");
         assert_eq!(args[at("--tools") + 1], "");
@@ -4196,7 +4191,7 @@ mod tests {
         ] {
             assert!(hygiene.iter().any(|h| h == flag), "{flag}");
         }
-        for args in [build_models_args(), build_title_args(None, "sys").unwrap()] {
+        for args in [build_control_args(), build_title_args(None, "sys").unwrap()] {
             assert!(
                 args.windows(hygiene.len()).any(|w| w == hygiene.as_slice()),
                 "{args:?}"

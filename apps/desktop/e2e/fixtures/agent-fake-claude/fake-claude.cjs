@@ -300,6 +300,12 @@ const mcpLooked = new Set();
 const mcpWaiting = new Map();
 
 function mcpControl(requestId, request) {
+  // a provider that takes its time: while this file is there, a code is not exchanged
+  const held = path.join(HOME, "mcp-hold");
+  if (request.subtype === "mcp_oauth_callback_url" && fs.existsSync(held)) {
+    setTimeout(mcpControl, 20, requestId, request);
+    return;
+  }
   const answer = (o) =>
     out({ type: "control_response", response: { ...o, request_id: requestId } });
   const good = (response) => answer({ subtype: "success", response });

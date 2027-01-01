@@ -858,21 +858,28 @@ impl AgentSessions {
         &self,
         label: &str,
         backend: &Backend,
-    ) -> Option<(super::mcp_wiring::Launch, Vec<(String, String)>)> {
-        let switches = self.shared.mcp_switches(label, backend)?;
+    ) -> Result<Option<super::ports::GivenServers>, super::ports::NotGiven> {
+        let Some(switches) = self.shared.mcp_switches(label, backend) else {
+            return Ok(None);
+        };
         let port = self.shared.ports.mcp_servers();
         port.launch(backend, &|name| switches.on(name))
     }
 
-    /// Someone signed in to `server` of `backend`, which does as `state` says now: what is known of it
-    /// says so, and the chats that started without it connect to it.
-    pub fn mcp_signed_in(&self, backend: &str, root: &Path, server: &str, state: McpState) {
+    /// `server` of `backend` does as `state` says now: what is known of it says so.
+    pub fn mcp_seen(&self, backend: &str, root: &Path, server: &str, state: McpState) {
         let seen = McpServerStatus {
             name: server.to_string(),
             status: state,
             in_process: false,
         };
         self.shared.mcp.observe(backend, root, &[seen]);
+    }
+
+    /// Someone signed in to `server` of `backend` ([`Self::mcp_seen`]): the chats that started without it
+    /// connect to it.
+    pub fn mcp_signed_in(&self, backend: &str, root: &Path, server: &str, state: McpState) {
+        self.mcp_seen(backend, root, server, state);
         let all = self.shared.all();
         for session in all.iter().filter(|s| s.backend().id == backend) {
             session.reconnect_mcp(server);
@@ -1130,17 +1137,11 @@ impl AgentSessions {
         };
         // What the features on tell every agent about their tools and the shell commands those
         // tools replace (ADR 2026-12-01), read once per session start.
-        // Nothing is told of tools this backend is not offered here.
-        let cut_off = crate::cli::mcp::cut_off(
-            crate::features::HostKind::running(),
-            backend.mcp().native_chat_bound(),
-        );
         let guidance = if mcp.is_some() {
             self.shared.ports.guidance().guidance()
         } else {
             Guidance::default()
-        }
-        .for_agent(cut_off);
+        };
         let mcp = mcp.map(|w| {
             // the shell is the route when Claude's `init` says Writer's server is not connected:
             // the forms its note names are the tools in force now, read off any lock
@@ -1162,7 +1163,6 @@ impl AgentSessions {
             p.root.clone(),
             cwd.to_path_buf(),
             &guidance,
-            cut_off,
         )
         // the user's saved "Always allow" rules for this chat's project (Writer's own store, both
         // backends); they are asked after the decision, never before

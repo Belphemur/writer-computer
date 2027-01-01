@@ -501,6 +501,12 @@ export function startFollow(
     .catch((e) => fail(session, e));
 }
 
+/** Shows where the owner of a followed chat is signed in to its MCP servers; null where it cannot be. */
+export function remoteMcpSignIn(chatId: string): (() => void) | null {
+  const target = sessions.get(chatId)?.target;
+  return target?.signInToMcp ? () => target.signInToMcp?.() : null;
+}
+
 export function stopFollow(chatId: string, keepPending = false): void {
   const session = sessions.get(chatId);
   if (!session) return;

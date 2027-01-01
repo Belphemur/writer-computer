@@ -246,6 +246,86 @@ fn the_desktops_servers_go_to_the_host_with_the_values_it_was_given() {
     r.close();
 }
 
+/// The server says which of its servers has a sign-in: none is offered again for one that works with a key
+/// or without a login.
+#[test]
+fn a_sign_in_is_offered_where_the_server_says_there_is_one() {
+    use McpServerState::{Connected, Failed, NeedsAuth, Unknown};
+    use McpTransport::{Http, Sse, Stdio};
+    let of = |transport, state, sign_in| {
+        sign_in_of(&McpListedServer {
+            name: "notes".into(),
+            transport,
+            target: "mcp.example.test".into(),
+            state,
+            reason: None,
+            stored: Vec::new(),
+            sign_in,
+        })
+    };
+    for (transport, state, sign_in, offered) in [
+        (Http, NeedsAuth, false, Some(McpSignIn::Offer)),
+        (Sse, NeedsAuth, true, Some(McpSignIn::Offer)),
+        (Http, Connected, true, Some(McpSignIn::Again)),
+        (Http, Connected, false, None),
+        (Http, Failed, true, None),
+        (Http, Unknown, true, None),
+        (Stdio, NeedsAuth, true, None),
+        (Stdio, Connected, true, None),
+    ] {
+        let said = of(transport, state, sign_in);
+        assert_eq!(said, offered, "{transport:?} {state:?} {sign_in}");
+    }
+    // an older server says nothing of it
+    let old = json!({"name": "n", "transport": "http", "target": "t", "state": "connected"});
+    let old: McpListedServer = serde_json::from_value(old).unwrap();
+    assert!(!old.sign_in);
+}
+
+#[test]
+fn a_header_that_is_sent_again_can_end_the_sign_in_of_a_server_that_works() {
+    let header = |name: &str| SecretRef::header(name).unwrap();
+    let asks = |state, stored: &[&str], sent: &[&str]| {
+        let listed = McpListedServer {
+            name: "notes".into(),
+            transport: McpTransport::Http,
+            target: "mcp.example.test".into(),
+            state,
+            reason: None,
+            stored: stored.iter().map(|n| header(n)).collect(),
+            sign_in: false,
+        };
+        let draft = Draft {
+            serial: 1,
+            target: None,
+            here: Vec::new(),
+            unread: None,
+            there: McpListReply {
+                servers: vec![listed],
+                ..Default::default()
+            },
+            sending: false,
+        };
+        let values = sent.iter().map(|n| McpValue {
+            server: "notes".into(),
+            name: header(n),
+            value: SecretWire::new("v"),
+        });
+        let args = McpSetArgs {
+            backend: "claude".into(),
+            servers: Vec::new(),
+            values: values.collect(),
+        };
+        !draft.may_lose_sign_in(&args).is_empty()
+    };
+    use McpServerState::{Connected, NeedsAuth};
+    assert!(asks(Connected, &["X-Team"], &["X-Team"]));
+    assert!(!asks(NeedsAuth, &["X-Team"], &["X-Team"]), "it has none");
+    assert!(!asks(Connected, &["X-Team"], &[]), "it is kept");
+    let own = ["authorization"];
+    assert!(!asks(Connected, &own, &own), "its key is its way in");
+}
+
 /// Arguments the program prints in one line are looked at before they go: what was read can be taken as
 /// it is, or typed as a list. The page is told how it was read, and never what.
 #[test]

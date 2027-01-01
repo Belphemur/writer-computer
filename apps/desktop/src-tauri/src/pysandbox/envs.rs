@@ -8,14 +8,20 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-/// The cache key of a requirement set: the same set reuses the same environment.
-pub fn key(deps: &[String]) -> String {
+/// The cache key of a requirement set: the same set reuses the same environment. `python`: the
+/// interpreter a server chose (`toolchain::on_server`), resolved, so an environment built on another
+/// one is never used; `None` where uv chooses.
+pub fn key(deps: &[String], python: Option<&Path>) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
     h.update(b"writer-python-env-v1\n");
     for d in deps {
         h.update(d.as_bytes());
         h.update(b"\n");
+    }
+    if let Some(python) = python {
+        h.update(b"python ");
+        h.update(python.as_os_str().as_encoded_bytes());
     }
     h.finalize()
         .iter()
@@ -128,10 +134,13 @@ mod tests {
 
     #[test]
     fn the_key_ignores_nothing_it_is_given_and_is_stable() {
-        let a = key(&["numpy".into(), "rich".into()]);
-        assert_eq!(a, key(&["numpy".into(), "rich".into()]));
-        assert_ne!(a, key(&["numpy".into()]));
+        let both = ["numpy".to_string(), "rich".into()];
+        let a = key(&both, None);
+        assert_eq!(a, key(&both, None));
+        assert_ne!(a, key(&["numpy".into()], None));
         assert_eq!(a.len(), 16);
+        let on = |python: &str| key(&both, Some(Path::new(python)));
+        assert!(on("/a/python3") != a && on("/a/python3") != on("/b/python3"));
     }
 
     #[test]

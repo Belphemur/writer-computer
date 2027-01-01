@@ -171,6 +171,10 @@ impl IpcHost for ControlHost {
         self.inner.feature_recovery()
     }
 
+    fn warnings(&self) -> Vec<String> {
+        self.inner.warnings()
+    }
+
     fn command_panicked(&self, feature: Option<&'static str>) {
         self.inner.command_panicked(feature);
     }
@@ -435,6 +439,10 @@ pub struct HostInfo {
     /// (`agent_confinement::Confinement::label`). `None`: a host of before there was such a thing.
     #[serde(default)]
     pub confinement: Option<String>,
+    /// What the agents' Python scripts can do here, and why not more, in words to show
+    /// (`pysandbox::Mode::label`). `None`: a host of before there was such a thing.
+    #[serde(default)]
+    pub python: Option<String>,
     /// Something the user should know about this host, in words to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -505,6 +513,8 @@ impl Rpc for HostInfoCmd {
                     state: "off".to_string(),
                     ..GatewayStatus::default()
                 });
+                let mut warnings = host.warnings();
+                warnings.extend(crate::local_time::zone_warning());
                 Ok(HostInfo {
                     version,
                     host_id: identity.host_id,
@@ -519,9 +529,10 @@ impl Rpc for HostInfoCmd {
                         || crate::agent_confinement::Confinement::None.label(None),
                         |identity| identity.rule.label(),
                     )),
+                    python: Some(crate::pysandbox::mode_of_host(&data_dir).label()),
                     gateway,
                     paired_devices: paired.len(),
-                    warning: crate::local_time::zone_warning(),
+                    warning: Some(warnings.join(" ")).filter(|w| !w.is_empty()),
                     turn_running: Some(
                         host.existing_chat_sessions()
                             .is_some_and(|sessions| sessions.working_total() > 0),
@@ -2734,6 +2745,7 @@ impl Rpc for OwnershipGiveCmd {
             let chat_id = args.chat_id;
             let markdown = args.markdown;
             let epoch = args.epoch;
+            let feature_host = ctx.host.feature_host();
             blocking(move || {
                 let host_device = host_device_id(&data_dir)?;
                 let replaced = devices::replaced_ids(&data_dir, &caller)
@@ -2748,6 +2760,10 @@ impl Rpc for OwnershipGiveCmd {
                     &writes,
                 )
                 .map_err(|m| IpcError::new(ErrorCode::Internal, m))?;
+                // its room hears it again at once: the desktop can write to it from here on
+                if let Some(feature_host) = feature_host.as_deref().filter(|_| reason.is_none()) {
+                    crate::features::host_chat_changed(feature_host, &chat_id);
+                }
                 Ok(OwnershipGiveReply {
                     accepted: reason.is_none(),
                     reason,

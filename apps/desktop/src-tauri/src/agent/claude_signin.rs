@@ -13,7 +13,7 @@ use super::claude_stream::{
 };
 use super::env;
 use super::events::{McpServerStatus, McpState};
-use super::mcp_auth::{Begun, Failure, GivenNow, SignIn, SignInAsk};
+use super::mcp_auth::{settle, Begun, Failure, GivenNow, NotBegun, SignIn, SignInAsk, LOOK};
 use super::mcp_wiring::Launch;
 use super::stdio_transport::{LineBuf, LineItem};
 use crate::features::scope::{CancelToken, ScopedChild};
@@ -28,10 +28,13 @@ use std::time::{Duration, Instant};
 const LIVES: Duration = Duration::from_secs(5 * 60);
 /// How long a start, an answer or a look at the servers may take, all its requests together.
 const WAIT: Duration = Duration::from_secs(45);
+/// What a start keeps of it for the one request that ends a sign-in the server has: a request is never
+/// made with no time left for its answer.
+const TO_ANSWER: Duration = Duration::from_secs(15);
+/// What the last look at the servers has for its answer.
+const TO_LOOK: Duration = Duration::from_secs(1);
 /// How long a process that did its work may take to end by itself.
 const ENDS: Duration = Duration::from_secs(5);
-/// Between two looks at servers that are still connecting, and at the token.
-const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 250 });
 
 struct Control {
     child: Mutex<ScopedChild>,
@@ -52,7 +55,8 @@ impl Control {
         given: GivenNow<'_>,
         cancel: CancelToken,
     ) -> Result<Self, Failure> {
-        let Some((Launch::Argv(servers), values)) = given() else {
+        let given = given().map_err(|_| Failure::NotGiven)?;
+        let Some((Launch::Argv(servers), values)) = given else {
             return Err(Failure::NoSignIn);
         };
         let injected: Vec<_> = ctx.injected_env.iter().cloned().chain(values).collect();
@@ -103,6 +107,15 @@ impl Control {
         until: Instant,
     ) -> Result<Result<Value, String>, Failure> {
         let mut answers = self.answers.lock();
+        let goes_on = || {
+            if self.cancel.is_cancelled() {
+                return Err(Failure::Over);
+            }
+            (Instant::now() < until)
+                .then_some(())
+                .ok_or(Failure::NoAnswer)
+        };
+        goes_on()?;
         answers.asked += 1;
         let id = format!("mcp-{}", answers.asked);
         let line = line(&id) + "\n";
@@ -115,12 +128,7 @@ impl Control {
                 .map_err(|_| Failure::NoAnswer)?;
         }
         loop {
-            if self.cancel.is_cancelled() {
-                return Err(Failure::Over);
-            }
-            if Instant::now() >= until {
-                return Err(Failure::NoAnswer);
-            }
+            goes_on()?;
             match answers.from.recv_timeout(LOOK) {
                 Ok(answer) if answer.request_id == id => return Ok(answer.result),
                 // of a request that was given up
@@ -150,16 +158,12 @@ impl Control {
         settled: impl Fn(&[McpServerStatus]) -> bool,
         until: Instant,
     ) -> Result<Vec<McpServerStatus>, Failure> {
-        loop {
+        let look = || {
             let answer = self.mcp(&McpRequest::Status, until)?;
-            let servers = parse_mcp_status(&answer.map_err(refused)?);
-            if settled(&servers) || Instant::now() + LOOK >= until {
-                return Ok(servers);
-            }
-            if !self.cancel.sleep(LOOK) {
-                return Err(Failure::Over);
-            }
-        }
+            Ok(parse_mcp_status(&answer.map_err(refused)?))
+        };
+        let settled = |servers: &Vec<McpServerStatus>| settled(servers);
+        settle(&self.cancel, until - TO_LOOK, settled, look)
     }
 
     fn state_of(&self, name: &str, until: Instant) -> Result<McpState, Failure> {
@@ -211,32 +215,46 @@ pub fn check(ctx: &HelperCtx<'_>, given: GivenNow<'_>) -> Result<Vec<McpServerSt
     }
 }
 
-/// Starts a sign-in. Claude drops the one a server has before it asks for another, so a server that
-/// works is left alone unless the person agreed. Blocking.
-pub fn start(ctx: &HelperCtx<'_>, ask: &SignInAsk<'_>) -> Result<Begun, Failure> {
-    let until = Instant::now() + WAIT;
+/// Starts a sign-in. Claude drops the one a server has before it asks for another, so that is asked only
+/// of a server that says it needs one, or that works and whose sign-in the person agreed to lose. Any
+/// other may have one that its next connection uses, and could not make a new one now. Blocking.
+pub fn start(ctx: &HelperCtx<'_>, ask: &SignInAsk<'_>) -> Result<Begun, NotBegun> {
+    let known_by = Instant::now() + WAIT - TO_ANSWER;
+    start_by(ctx, ask, known_by)
+}
+
+/// `known_by`: until when the server may take to say how it does.
+fn start_by(
+    ctx: &HelperCtx<'_>,
+    ask: &SignInAsk<'_>,
+    known_by: Instant,
+) -> Result<Begun, NotBegun> {
     let port = ask.def.oauth.as_ref().and_then(|o| o.callback_port);
-    let port = port.or(ask.port).ok_or(Failure::NotStarted)?;
+    let port = port.or(ask.port).ok_or(Failure::NoPort)?;
     let control = Control::open(ctx, ask.given, ask.cancel.clone())?;
-    control.greet(until)?;
+    control.greet(known_by)?;
     let name = ask.def.name.clone();
-    if control.state_of(&name, until)? == McpState::Connected && !ask.again {
-        return Err(Failure::Connected);
-    }
+    let lost = match control.state_of(&name, known_by)? {
+        McpState::NeedsAuth => false,
+        McpState::Connected if ask.again => true,
+        McpState::Connected => return Err(Failure::Connected.into()),
+        _ => return Err(Failure::Unreachable.into()),
+    };
+    let none = |why| NotBegun { why, lost };
     let request = McpRequest::Authenticate {
         server: &name,
         redirect: &format!("http://localhost:{port}/callback"),
     };
-    let answer = control
-        .mcp(&request, until)?
-        .map_err(|code| match refused(code) {
-            Failure::NotTaken => Failure::NotStarted,
-            why => why,
-        })?;
-    let url = answer["authUrl"].as_str().ok_or(Failure::NotStarted)?;
+    let answer = control.mcp(&request, known_by + TO_ANSWER).map_err(none)?;
+    let answer = answer.map_err(|code| match refused(code) {
+        Failure::NotTaken => none(Failure::NotStarted),
+        why => none(why),
+    })?;
+    let url = answer["authUrl"].as_str();
     Ok(Begun {
-        url: url.to_string(),
+        url: url.ok_or(none(Failure::NotStarted))?.to_string(),
         lives: LIVES,
+        lost,
         sign_in: Box::new(ClaudeSignIn { control, name }),
     })
 }

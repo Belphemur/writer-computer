@@ -120,6 +120,7 @@ const CONTENT: Table = &[
             ("ipc/peer.rs", 2),
             ("local_time.rs", 1),
             ("pysandbox/boot.rs", 1),
+            ("pysandbox/mode.rs", 1),
         ],
     ),
     (
@@ -154,7 +155,7 @@ const CONTENT: Table = &[
         ],
     ),
     (
-        "a vault file is hashed or judged to be text; its bytes stay in the function (scripts do not run on a host)",
+        "a vault file is hashed or judged to be text; its bytes stay in the function, so a link an agent put there tells it no more than whether the file is the one of before the run",
         &[
             ("pysandbox/writeback.rs", 3),
         ],
@@ -175,6 +176,8 @@ const LOOKS: Table = &[
             ("agent/binary.rs", 1),
             ("agent/cli_launcher.rs", 3),
             ("agent/program_file.rs", 1),
+            // is this a container (`/.dockerenv`)?
+            ("pysandbox/mode.rs", 1),
             // the folders no agent may see, and what is beside them
             ("agent_confinement.rs", 5),
             ("cli/vault.rs", 6),

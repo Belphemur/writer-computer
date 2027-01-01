@@ -1,7 +1,7 @@
 //! The listener a sign-in page comes back to (`mcp_signin.rs`): on the loopback addresses only, for as
-//! long as its sign-in waits. It answers one request, the one of its own sign-in
-//! (`agent::mcp_auth::Redirect::check`), and a 404 to any other: a page that guesses the port cannot end
-//! it. Tauri-free.
+//! long as its sign-in waits. It gives on one request, the one of its own sign-in
+//! (`agent::mcp_auth::Redirect::check`), whose browser is told what came of it once that is known
+//! ([`Page`]), and answers a 404 to any other: a page that guesses the port cannot end it. Tauri-free.
 //!
 //! What it reads has a code in it: nothing here logs or prints.
 
@@ -16,7 +16,7 @@ const V6: IpAddr = IpAddr::V6(Ipv6Addr::LOCALHOST);
 
 /// Between two looks at the sockets.
 const LOOK: Duration = Duration::from_millis(50);
-/// A browser also opens connections it says nothing on.
+/// A browser also opens connections it says nothing on. As many are taken in one round.
 const MAX_OPEN: usize = 16;
 const IDLE: Duration = Duration::from_secs(10);
 /// The address, and the cookies a browser has for every program of this computer.
@@ -36,10 +36,14 @@ pub(super) struct Loopback {
 /// Why it does not listen any more.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum End {
-    /// Its request came and was taken.
-    Answered,
     Late,
     Cancelled,
+}
+
+/// Is an address that cannot be listened on another program's? Any other failure says that this computer
+/// does not have it: one that has IPv6 off fails in a way `ErrorKind` has no name for.
+fn is_taken(kind: ErrorKind) -> bool {
+    matches!(kind, ErrorKind::AddrInUse | ErrorKind::PermissionDenied)
 }
 
 impl Loopback {
@@ -53,8 +57,8 @@ impl Loopback {
                     port = listener.local_addr().map_err(|_| Taken)?.port();
                     listeners.push((*address, listener));
                 }
-                // this computer does not have that address: a browser does not go there either
-                Err(e) if e.kind() == ErrorKind::AddrNotAvailable && addresses.len() > 1 => {}
+                // not there for a browser either, which goes to the other one
+                Err(e) if addresses.len() > 1 && !is_taken(e.kind()) => {}
                 Err(_) => return Err(Taken),
             }
         }
@@ -86,24 +90,24 @@ impl Loopback {
         self.port() == Some(redirect.port) && addresses_of(redirect).iter().any(has)
     }
 
-    /// Waits for the request that answers `redirect`'s sign-in and gives its whole address to `take`,
-    /// until that says it was taken. Ends when `cancel` fires or at `until`.
+    /// Gives the whole address of a request that answers `redirect`'s sign-in to `take`, which must not
+    /// wait for what comes of it: nothing else is looked at meanwhile. Ends when `cancel` fires or at
+    /// `until`, and not by a request.
     pub(super) fn serve(
         self,
         redirect: &Redirect,
         cancel: &CancelToken,
         until: Instant,
-        mut take: impl FnMut(&str) -> bool,
+        mut take: impl FnMut(String, Page),
     ) -> End {
         let mut open: Vec<Conn> = Vec::new();
         loop {
             for (_, listener) in &self.listeners {
-                while let Ok((stream, _)) = listener.accept() {
-                    if open.len() == MAX_OPEN {
-                        open.remove(0);
-                    }
-                    open.extend(Conn::of(stream));
-                }
+                let new = std::iter::from_fn(|| listener.accept().ok());
+                open.extend(
+                    new.take(MAX_OPEN)
+                        .filter_map(|(stream, _)| Conn::of(stream)),
+                );
             }
             let mut waiting = Vec::new();
             for mut conn in std::mem::take(&mut open) {
@@ -112,14 +116,15 @@ impl Loopback {
                     Head::Gone => {}
                     Head::Of(target) => {
                         let address = target.map(|target| redirect.address(&target));
-                        let address = address.filter(|a| is_answer(redirect, a));
-                        conn.answer(address.is_some());
-                        if address.is_some_and(|a| take(&a)) {
-                            return End::Answered;
+                        match address.filter(|a| is_answer(redirect, a)) {
+                            Some(address) => take(address, Page(conn)),
+                            None => conn.answer("404 Not Found", "Not found."),
                         }
                     }
                 }
             }
+            // each was read before it goes: the oldest of those that say nothing
+            waiting.drain(..waiting.len().saturating_sub(MAX_OPEN));
             open = waiting;
             if Instant::now() >= until {
                 return End::Late;
@@ -141,6 +146,22 @@ fn addresses_of(redirect: &Redirect) -> &'static [IpAddr] {
         "localhost" => &[V4, V6],
         "[::1]" => &[V6],
         _ => &[V4],
+    }
+}
+
+/// The browser whose request was given on, which waits for what came of it.
+pub(super) struct Page(Conn);
+
+impl Page {
+    pub(super) fn say(self, signed_in: bool) {
+        self.0.answer(
+            "200 OK",
+            if signed_in {
+                "You can close this tab."
+            } else {
+                "Not signed in. Go back to Writer."
+            },
+        );
     }
 }
 
@@ -190,13 +211,9 @@ impl Conn {
         Head::Partly
     }
 
-    fn answer(mut self, is_it: bool) {
-        let (status, body) = if is_it {
-            ("200 OK", "<p>You can close this tab.</p>")
-        } else {
-            ("404 Not Found", "<p>Not found.</p>")
-        };
-        let page = format!("<!doctype html><meta charset=\"utf-8\"><title>Writer</title>{body}");
+    fn answer(mut self, status: &str, text: &str) {
+        let page =
+            format!("<!doctype html><meta charset=\"utf-8\"><title>Writer</title><p>{text}</p>");
         let answer = format!(
             "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\n\r\n{page}",
             page.len()

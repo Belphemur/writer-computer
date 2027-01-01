@@ -109,6 +109,7 @@ import manifest from "../feature.json";
 import server from "../web";
 import { gatewayQueue } from "../web/components/gateway-step";
 import { ServerSection } from "../web/components/server-section";
+import { askForMcp, useAskedMcp } from "../web/stores/asked-step-store";
 import { ServerSetupDialog } from "../web/components/setup-dialog";
 import { gatewaySummary } from "../web/lib/host-summary";
 import { serverFailures, serverPhases, useServerWork } from "../web/stores/server-work-store";
@@ -2164,6 +2165,19 @@ describe("server feature", () => {
     expect(at("[data-server-status=h1]")!.textContent).toBe("Connected");
   });
 
+  it("the row says what the agents' Python can do on the server, and why not more", async () => {
+    const less = "offline only: Docker hides /proc";
+    for (const [python, text] of [
+      ["online and offline", "Python: online and offline"],
+      [less, `Python: ${less}`],
+      [undefined, undefined], // a server of before
+    ]) {
+      await showHost({ python });
+      expect(at("[data-server-python=h1]")?.textContent).toBe(text);
+      act(() => root.render(<></>));
+    }
+  });
+
   it("the row says how the server keeps its agents from its secrets", async () => {
     const reachable = "confined (Landlock, secret store reachable: kernel older than 6.12)";
     for (const [confinement, text] of [
@@ -2551,6 +2565,20 @@ describe("server feature", () => {
       ["h1", "opencode"],
     ]);
     expect(at("[data-test=server-mcp-claude]")!.textContent).toContain("No MCP servers.");
+  });
+
+  it("opens them when the pane asks for a server's sign-in, over no dialog that is open", async () => {
+    ipc.hostInfo.mockResolvedValue({ agents: [], features: [], vault: "v", version: "1" });
+    // asked for before the page is there
+    askForMcp("h1");
+    await showHost();
+    expect(at("[data-test=server-setup-step]")!.textContent).toBe("MCP servers");
+    expect(ipc.mcpRead.mock.calls).toEqual([["h1", "claude"]]);
+    expect(useAskedMcp.getState().hostId).toBeNull();
+    await act(async () => askForMcp("h1"));
+    expect(ipc.mcpRead).toHaveBeenCalledTimes(1);
+    await act(async () => askForMcp("another"));
+    expect(useAskedMcp.getState().hostId).toBeNull();
   });
 
   it("says in the MCP servers of a server that it did not answer, and asks again", async () => {

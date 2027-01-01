@@ -13,11 +13,11 @@
 use super::api::BACKEND_CLAUDE;
 use super::binary::{self, AgentBinaryInfo};
 use super::claude_adapter::ClaudeAdapter;
-use super::claude_stream::{build_models_args, encode_models_request, parse_models};
+use super::claude_stream::{build_control_args, encode_models_request, parse_models};
 use super::config_sync::{McpProbe, ProbeTarget, MCP_LIST_TIMEOUT};
 use super::env;
 use super::events::McpServerStatus;
-use super::mcp_auth::{Begun, Failure, GivenNow, SignInAsk};
+use super::mcp_auth::{Begun, Failure, GivenNow, NotBegun, SignInAsk};
 use super::mcp_menu::{Applies, SwitchSpec};
 use super::mcp_servers::ReadServer;
 use super::mcp_wiring::ToolsAdapter;
@@ -284,8 +284,12 @@ pub trait BackendOps: Send + Sync {
 
     /// Starts signing in to one of those servers; the answer is given to what comes back
     /// (`mcp_auth::SignIn`). The program keeps the sign-in, where every chat of it finds it. Blocking.
-    fn mcp_auth_start(&self, _ctx: &HelperCtx<'_>, _ask: &SignInAsk<'_>) -> Result<Begun, Failure> {
-        Err(Failure::Unsupported)
+    fn mcp_auth_start(
+        &self,
+        _ctx: &HelperCtx<'_>,
+        _ask: &SignInAsk<'_>,
+    ) -> Result<Begun, NotBegun> {
+        Err(Failure::Unsupported.into())
     }
 
     /// The servers a desktop gave this server were replaced, and their values with them. For a
@@ -507,7 +511,7 @@ impl BackendOps for ClaudeOps {
         super::claude_signin::check(ctx, given)
     }
 
-    fn mcp_auth_start(&self, ctx: &HelperCtx<'_>, ask: &SignInAsk<'_>) -> Result<Begun, Failure> {
+    fn mcp_auth_start(&self, ctx: &HelperCtx<'_>, ask: &SignInAsk<'_>) -> Result<Begun, NotBegun> {
         super::claude_signin::start(ctx, ask)
     }
 
@@ -523,7 +527,7 @@ impl BackendOps for ClaudeOps {
         let stdout = binary::run_capture_partial(
             ctx.spawner,
             ctx.program,
-            &build_models_args(),
+            &build_control_args(),
             &std::env::temp_dir(),
             Some(&encode_models_request()),
             MODELS_TIMEOUT,
@@ -737,7 +741,7 @@ mod tests {
         assert!(!format!("{models:?}").contains("secret"));
         let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
         assert_eq!(read("stdin").trim(), encode_models_request());
-        assert_eq!(read("argv").trim(), build_models_args().join(" "));
+        assert_eq!(read("argv").trim(), build_control_args().join(" "));
         assert_eq!(
             std::fs::canonicalize(read("cwd").trim()).unwrap(),
             std::fs::canonicalize(std::env::temp_dir()).unwrap()

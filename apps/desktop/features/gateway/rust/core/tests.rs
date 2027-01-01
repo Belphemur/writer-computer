@@ -10,6 +10,7 @@ use super::transport::{ConnectionMode, MembershipEvent, MessageEvent, TransportE
 use crate::agent::cards::{CardChoice, CardEnd, CardReply};
 use crate::agent::chat_store::{self, ExpectedWriter, ListOptions, ListScope};
 use crate::agent::events::{Question, QuestionOption, TurnFinishReason};
+use crate::agent::files::FileKind;
 
 const ALICE: &str = "@alice:m.example";
 const BOB: &str = "@bob:m.example";
@@ -5960,6 +5961,131 @@ fn a_gap_in_a_bound_room_is_told_once() {
     assert!(sent_in(&h, "!elsewhere").is_empty());
 }
 
+// ---- what a desktop writes -----------------------------------------------------------
+
+fn from_desktop(text: &str, files: &[FileKind]) -> AgentNotification {
+    AgentNotification::FromDesktop {
+        text: text.into(),
+        files: files.to_vec(),
+    }
+}
+
+#[test]
+fn a_desktops_message_is_one_line_in_the_chats_room_after_the_answer_before_it() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let control = sent_in(&h, "!ctrl").len();
+    // all before one look: the answer still waits for the lines of its changes
+    let file = ChangeEntry {
+        path: "garden.md".into(),
+        added: 1,
+        removed: 0,
+    };
+    h.agent.notify(&chat, rf_text("the first answer"));
+    h.agent.notify(&chat, rf_finished(false));
+    let changes = AgentNotification::TurnChanges {
+        turn_id: "t1".into(),
+        files: vec![file],
+    };
+    h.agent.notify(&chat, changes);
+    h.notify(&chat, from_desktop("and <b>?", &[FileKind::Image]), T + 3);
+    let sent = sent_in(&h, &room);
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert!(sent[0].starts_with("the first answer\n\nChanged 1 note"));
+    assert_eq!(sent[1], "From the desktop (1 picture):\n\nand <b>?");
+
+    // the largest one is one message too
+    h.notify(&chat, from_desktop(&"a ".repeat(512 * 1024), &[]), T + 4);
+    let sent = sent_in(&h, &room);
+    assert_eq!(sent.len(), 3);
+    assert!(sent[2].ends_with("\n\nThe rest is in the chat's note."));
+    assert_eq!(sent_in(&h, "!ctrl").len(), control);
+
+    // a chat with no room
+    let sent = h.transport.sent().len();
+    h.engine
+        .on_agent_notification("no-room", from_desktop("hello", &[]), T + 5);
+    remove_alice(&mut h, T + 6);
+    h.notify(&chat, from_desktop("hello", &[]), T + 7);
+    h.run_for(T + 7, 2);
+    assert_eq!(h.transport.sent().len(), sent);
+}
+
+/// Nobody in the room has said anything since the host started.
+#[test]
+fn the_first_message_after_a_restart_is_shown_in_the_rooms_of_this_hosts_chats() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let (moved, _) = new_chat(&mut h, T + 1, "");
+    let (archived, _) = new_chat(&mut h, T + 2, "");
+    hand_to(&h, &moved, "desk-9");
+    rf_action(&h, &archived, chat_store::ChatAction::Archive);
+
+    h.restart();
+    assert!(h.agent.is_chat_open(&chat), "before the first sync");
+    assert!(!h.agent.is_chat_open(&moved) && !h.agent.is_chat_open(&archived));
+    h.notify(&chat, from_desktop("good morning", &[]), T + 10);
+    assert_eq!(sent_in(&h, &room), ["From the desktop:\n\ngood morning"]);
+
+    // one that comes back later, or that the port lost, is heard from the next look on
+    super::agent::AgentPort::close_chat(h.agent.as_ref(), &chat);
+    hand_to(&h, &moved, "host-device-1");
+    h.engine.reconcile_chats(T + 11);
+    assert!(h.agent.is_chat_open(&chat) && h.agent.is_chat_open(&moved));
+}
+
+/// Nobody reads the room of a bot that is logged out: what is written meanwhile is not kept for it.
+#[test]
+fn a_bot_that_logs_in_shows_no_message_from_before() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.transport.set_logged_in(false);
+    h.notify(&chat, from_desktop("logged out", &[]), T + 1);
+
+    h.restart();
+    assert!(!h.agent.is_chat_open(&chat));
+    h.notify(&chat, from_desktop("and started again", &[]), T + 2);
+    h.login();
+    h.tick(T + 3);
+    assert!(sent_in(&h, &room).is_empty());
+    h.notify(&chat, from_desktop("good morning", &[]), T + 4);
+    assert_eq!(sent_in(&h, &room), ["From the desktop:\n\ngood morning"]);
+}
+
+/// A homeserver that is away is not a bot that is logged out: its rooms get what was written.
+#[test]
+fn a_desktops_message_waits_for_a_homeserver_that_is_away() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let away = super::transport::TransportErrorKind::Network;
+    h.transport.fail_sends_with(Some(away));
+    h.notify(&chat, from_desktop("hello", &[]), T + 1);
+    assert!(sent_in(&h, &room).is_empty());
+    h.transport.fail_sends_with(None);
+    h.run_for(T + 1, 60);
+    assert_eq!(sent_in(&h, &room), ["From the desktop:\n\nhello"]);
+}
+
+#[test]
+fn a_desktops_message_that_may_hold_the_secret_a_card_asks_for_is_not_repeated() {
+    const VALUE: &str = "marker-Zq93-VALUE-of-the-garden";
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.notify(&chat, wants("s-1", &["GARDEN_KEY"]), T + 1);
+    h.notify(&chat, from_desktop(VALUE, &[]), T + 2);
+    let line = "From the desktop:\n\n\
+                Not shown here: it may hold a secret. It is in the chat's note.";
+    assert_eq!(sent_in(&h, &room).last().unwrap(), line);
+    assert!(!format!("{:?}", h.transport.sent()).contains(VALUE));
+
+    // a name with digits in an ordinary message looks the same; plain words pass
+    h.notify(&chat, from_desktop("read draft-2027-01.md", &[]), T + 3);
+    assert_eq!(sent_in(&h, &room).last().unwrap(), line);
+    h.notify(&chat, from_desktop("water the plants", &[]), T + 4);
+    let line = "From the desktop:\n\nwater the plants";
+    assert_eq!(sent_in(&h, &room).last().unwrap(), line);
+}
+
 // ---- restart and hand-over -----------------------------------------------------------
 
 #[test]
@@ -5999,6 +6125,23 @@ fn a_restart_during_a_turn_tells_the_room_once_and_closes_its_cards() {
     h.restart();
     h.tick(T + 2_000);
     assert_eq!(sent_in(&h, &room).len(), sent);
+}
+
+/// The room reads about the lost turn while the chat's next one runs: that one is lost at the next
+/// restart, and is told then.
+#[test]
+fn what_a_restart_lost_does_not_end_the_turn_after_it() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.push(Harness::bound_message(&room, ALICE, "do it"), T + 1);
+    for start in 1..=2 {
+        h.restart();
+        h.notify(&chat, AgentNotification::Received, T + start * 1_000);
+        h.tick(T + start * 1_000 + 1);
+        let lost = "The host restarted. Send your message again.";
+        let told = sent_in(&h, &room).iter().filter(|m| *m == lost).count() as u64;
+        assert_eq!(told, start);
+    }
 }
 
 #[test]
@@ -7345,12 +7488,16 @@ fn mode_says_what_the_shell_gate_does_with_a_command() {
             false,
             Vec::new(),
         );
-        let expected = match gate.decide("ls") {
+        let expected = |mode: &str| match gate.clone().in_auto(mode == "auto").decide("ls") {
             Decision::Deny { .. } => "Shell commands are refused.",
             Decision::Ask => "No shell command runs without your approval.",
+            Decision::Allow => "Shell commands run without asking.",
             other => panic!("{other:?}"),
         };
-        assert_eq!(expected.contains("approval"), approvals == Some(true));
+        assert_eq!(
+            expected("manual").contains("approval"),
+            approvals == Some(true)
+        );
         for option in crate::config::schema_options(keys::PERMISSION_MODE) {
             let text = format!("/mode {option}");
             h.push(Harness::bound_message("!ctrl", ALICE, &text), T + 1);
@@ -7359,12 +7506,12 @@ fn mode_says_what_the_shell_gate_does_with_a_command() {
                 answer.starts_with(&format!("Mode: {option} — ")),
                 "{answer}"
             );
-            assert!(answer.ends_with(expected), "{answer}");
+            assert!(answer.ends_with(expected(option)), "{answer}");
             assert_eq!(answer.matches("ommand").count(), 1, "said once: {answer}");
         }
         h.push(Harness::bound_message("!ctrl", ALICE, "/mode"), T + 2);
         let shown = sent_in(&h, "!ctrl").pop().unwrap();
-        assert!(shown.contains(expected), "{shown}");
+        assert!(shown.contains(expected("manual")), "{shown}");
     }
 }
 

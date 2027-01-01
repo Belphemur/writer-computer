@@ -259,10 +259,14 @@ impl Call {
             .route_of_key(key)
             .ok_or_else(|| refused("the key is not that chat's"))?;
         // the process: the same words as a wrong key, so the client learns nothing; the log says
-        if !peer
-            .allowed(chat.backend_pid(), chat.agent_levels())
-            .permits(route)
-        {
+        // a server's confinement stands between the backend and what it starts; a backend with no
+        // process of its own on this route (0) has none there either
+        let held = self.host.spawn_identity().map_or(0, |i| i.rule.by.levels());
+        let levels = match chat.agent_levels() {
+            0 => 0,
+            own => own + held,
+        };
+        if !peer.allowed(chat.backend_pid(), levels).permits(route) {
             return Err(refused("the call is not from the chat's process tree"));
         }
         if chat.root() != vault {

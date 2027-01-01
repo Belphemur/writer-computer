@@ -19,7 +19,7 @@ use crate::agent::backend::{
 use crate::agent::binary::{self, AgentBinaryInfo};
 use crate::agent::config_sync::McpProbe;
 use crate::agent::events::{McpServerStatus, McpState};
-use crate::agent::mcp_auth::{Begun, Failure, SignInAsk};
+use crate::agent::mcp_auth::{Begun, Failure, NotBegun, SignInAsk};
 use crate::agent::mcp_menu::SwitchSpec;
 use crate::agent::mcp_servers::ReadServer;
 use crate::agent::model_cache;
@@ -228,9 +228,13 @@ impl BackendOps for Driver {
         true
     }
 
-    fn mcp_auth_start(&self, ctx: &HelperCtx<'_>, ask: &SignInAsk<'_>) -> Result<Begun, Failure> {
+    fn mcp_auth_start(&self, ctx: &HelperCtx<'_>, ask: &SignInAsk<'_>) -> Result<Begun, NotBegun> {
         let server = self.servers.ensure_up(ctx.label, ctx.root);
-        super::mcp_signin::start(server.map_err(|_| Failure::NoAnswer)?, ask)
+        // nothing is lost by it, begun or not
+        Ok(super::mcp_signin::start(
+            server.map_err(|_| Failure::NoAnswer)?,
+            ask,
+        )?)
     }
 
     fn mcp_replaced(&self, label: &str) {

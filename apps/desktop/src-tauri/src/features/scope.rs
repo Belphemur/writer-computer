@@ -167,6 +167,11 @@ type SpawnFn =
     dyn Fn(&'static str, Box<dyn FnOnce(CancelToken) + Send>) -> io::Result<()> + Send + Sync;
 type ProcessFn = dyn Fn(&mut Command) -> io::Result<ScopedChild> + Send + Sync;
 
+/// Prepares `cmd` for a child of `identity`. `Err`: it must not start.
+fn hold(identity: Option<&SpawnIdentity>, cmd: &mut Command) -> io::Result<()> {
+    identity.map_or(Ok(()), |identity| identity.apply(cmd))
+}
+
 /// What a Tauri-free core (the agent) is given to start its threads and child processes: the
 /// scope's `spawn` and `process` and its token, without the scope. After the scope stopped,
 /// both are refused.
@@ -202,11 +207,8 @@ impl Spawner {
     /// and processes stay the scope's.
     pub fn with_token(&self, token: CancelToken) -> Spawner {
         Spawner {
-            spawn: Arc::clone(&self.spawn),
-            process: Arc::clone(&self.process),
             token,
-            identity: self.identity.clone(),
-            settings: self.settings.clone(),
+            ..self.clone()
         }
     }
 
@@ -270,9 +272,7 @@ impl Spawner {
             }),
             process: Arc::new({
                 move |cmd| {
-                    if let Some(id) = &for_child {
-                        id.apply(cmd)?;
-                    }
+                    hold(for_child.as_deref(), cmd)?;
                     #[cfg(unix)]
                     {
                         use std::os::unix::process::CommandExt;
@@ -592,9 +592,7 @@ impl FeatureScope {
         if self.is_stopped() {
             return Err(refused(&self.0.id));
         }
-        if let Some(identity) = &self.0.identity {
-            identity.apply(cmd)?;
-        }
+        hold(self.0.identity.as_deref(), cmd)?;
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

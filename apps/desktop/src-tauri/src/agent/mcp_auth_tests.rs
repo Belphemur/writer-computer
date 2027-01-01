@@ -1,5 +1,5 @@
 use super::*;
-use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::channel;
 
 /// An address as a program gives it, back to `redirect`.
@@ -15,12 +15,13 @@ const TO: &str = "http://localhost:41999/callback";
 
 #[test]
 fn a_page_must_come_back_to_this_computer() {
-    let of = |to: &str| Redirect::of(&auth_url(to, "s"));
+    let of = |to: &str| Redirect::of(&auth_url(to, "s"), false);
     let found = of(TO).unwrap();
     assert_eq!(
         (found.host.as_str(), found.port, found.path.as_str()),
         ("localhost", 41999, "/callback")
     );
+    assert_eq!(found.page, "login.example.test");
     assert_eq!(of("http://127.0.0.1:1/").unwrap().path, "/");
     assert_eq!(of("http://[::1]:80/x").unwrap().port, 80);
     for other in [
@@ -32,20 +33,78 @@ fn a_page_must_come_back_to_this_computer() {
         "http://me@localhost:41999/callback",
         "http://localhost:41999/callback?next=1",
         "http://localhost:41999/callback#x",
+        "http://localhost:0/callback",
         "writer://callback",
         "not an address",
     ] {
-        assert!(of(other).is_none(), "{other}");
+        assert_eq!(of(other).err(), Some(Failure::NotLoopback), "{other}");
     }
-    assert!(Redirect::of(&auth_url(TO, "")).is_none(), "no state");
-    assert!(Redirect::of(&format!("{}&state=t", auth_url(TO, "s"))).is_none());
-    assert!(Redirect::of("file:///etc/hosts?redirect_uri=x&state=s").is_none());
-    assert!(Redirect::of("https://login.example.test/authorize?state=s").is_none());
+    let of = |url: &str| Redirect::of(url, false).err();
+    let elsewhere = Some(Failure::NotLoopback);
+    assert_eq!(of(&auth_url(TO, "")), elsewhere, "no state");
+    let twice = format!("{}&state=t", auth_url(TO, "s"));
+    assert_eq!(of(&twice), elsewhere);
+    let none = "https://login.example.test/authorize?state=s";
+    assert_eq!(of(none), elsewhere);
+}
+
+/// What the browser opens: nothing that looks like another site, and nothing that sends a password in the
+/// clear for a server that is not in the clear itself.
+#[test]
+fn only_a_page_that_is_safe_to_open_is_one() {
+    let good = auth_url(TO, "s");
+    let on = |page: &str| good.replace("https://login.example.test", page);
+    for page in [
+        "https://accounts.example.test@evil.example.test",
+        "https://me:word@login.example.test",
+        "file://login.example.test",
+        "javascript://login.example.test",
+    ] {
+        for plain in [false, true] {
+            let refused = Redirect::of(&on(page), plain).err();
+            assert_eq!(refused, Some(Failure::BadPage), "{page}");
+        }
+    }
+    assert_eq!(Redirect::of("x", true).err(), Some(Failure::BadPage));
+    for page in ["http://login.example.test", "http://192.168.1.1"] {
+        let refused = Redirect::of(&on(page), false).err();
+        assert_eq!(refused, Some(Failure::BadPage), "{page}");
+        let host = page.strip_prefix("http://").unwrap();
+        assert_eq!(Redirect::of(&on(page), true).unwrap().page, host);
+    }
+    for (server, plain) in [
+        (Some("http://mcp.example.test"), true),
+        (Some("https://127.0.0.1:1"), true),
+        (Some("https://mcp.example.test"), false),
+        (Some("https://localhost.example.test"), false),
+        (None, false),
+    ] {
+        assert_eq!(may_be_plain(server), plain, "{server:?}");
+    }
+}
+
+#[test]
+fn what_does_not_settle_is_given_as_it_was_seen_last() {
+    let soon = || Instant::now() + LOOK * 5;
+    let (never, looks) = (CancelToken::default(), AtomicUsize::new(0));
+    let look = || Ok(looks.fetch_add(1, Ordering::SeqCst));
+    assert_eq!(settle(&never, soon(), |n| *n == 1, look), Ok(1));
+    let last = settle(&never, soon(), |_| false, look).unwrap();
+    assert_eq!(last + 1, looks.load(Ordering::SeqCst));
+    assert_eq!(settle(&never, Instant::now(), |_| false, || Ok(7)), Ok(7));
+    let over = CancelToken::default();
+    over.cancel();
+    assert_eq!(
+        settle(&over, soon(), |_| false, || Ok(7)),
+        Err(Failure::Over)
+    );
+    let fails = settle(&never, soon(), |_: &()| false, || Err(Failure::NoAnswer));
+    assert_eq!(fails, Err(Failure::NoAnswer));
 }
 
 #[test]
 fn only_the_answer_of_the_same_sign_in_is_taken() {
-    let redirect = Redirect::of(&auth_url(TO, "s 1")).unwrap();
+    let redirect = Redirect::of(&auth_url(TO, "s 1"), false).unwrap();
     let check = |query: &str| redirect.check(&redirect.address(&format!("/callback?{query}")));
     assert_eq!(check("code=c&state=s%201&iss=https%3A%2F%2Fx"), Ok(()));
     assert_eq!(check("code=c&state=s+1"), Ok(()));
@@ -125,10 +184,11 @@ fn begun(
     seen: &Arc<Seen>,
     lives: Duration,
     answer: impl Fn() -> Result<McpState, Failure> + Send + Sync + 'static,
-) -> Result<Begun, Failure> {
+) -> Result<Begun, NotBegun> {
     Ok(Begun {
         url: auth_url(TO, "s"),
         lives,
+        lost: false,
         sign_in: Box::new(Fake {
             seen: Arc::clone(seen),
             answer: Box::new(answer),
@@ -138,7 +198,7 @@ fn begun(
 
 fn start(table: &Attempts, of: (&str, &str), lives: Duration) -> (Arc<Seen>, String) {
     let seen = Arc::new(Seen::default());
-    let offer = table.start(of, &CancelToken::default(), |_| {
+    let offer = table.start(of, false, &CancelToken::default(), |_| {
         begun(&seen, lives, || Ok(McpState::Connected))
     });
     (seen, offer.ok().unwrap().attempt)
@@ -170,7 +230,7 @@ fn an_answer_ends_the_sign_in_and_says_of_which_server() {
 fn a_program_that_waits_on_is_asked_again_and_one_that_fails_is_told() {
     let table = Attempts::default();
     let (seen, tries) = (Arc::new(Seen::default()), AtomicUsize::new(0));
-    let offer = table.start(NOTES, &CancelToken::default(), |_| {
+    let offer = table.start(NOTES, false, &CancelToken::default(), |_| {
         begun(&seen, LONG, move || {
             match tries.fetch_add(1, Ordering::SeqCst) {
                 0 => Err(Failure::OtherAddress),
@@ -251,43 +311,62 @@ fn a_start_that_was_ended_meanwhile_is_dropped() {
     ] {
         let table = Attempts::default();
         let seen = Arc::new(Seen::default());
-        let offer = table.start(NOTES, &CancelToken::default(), |cancel| {
+        let offer = table.start(NOTES, false, &CancelToken::default(), |cancel| {
             end(&table);
             assert!(cancel.is_cancelled(), "its program is told to stop");
             begun(&seen, LONG, || Ok(McpState::Connected))
         });
-        assert_eq!(offer.err(), Some(Failure::Over));
+        assert_eq!(offer.err(), Some(Failure::Over.into()));
         assert_eq!(seen.all(), [0, 1, 1]);
     }
+    // what its program gave up first is gone all the same
+    let table = Attempts::default();
+    let offer = table.start(NOTES, false, &CancelToken::default(), |_| {
+        table.clear(None);
+        let (why, lost) = (Failure::NotStarted, true);
+        Err(NotBegun { why, lost })
+    });
+    let (why, lost) = (Failure::Over, true);
+    assert_eq!(offer.err(), Some(NotBegun { why, lost }));
 }
 
 #[test]
 fn a_start_that_fails_leaves_nothing() {
     let table = Attempts::default();
-    let none = table.start(NOTES, &CancelToken::default(), |_| {
-        Err(Failure::NeedsClient)
+    let none = table.start(NOTES, false, &CancelToken::default(), |_| {
+        Err(Failure::NeedsClient.into())
     });
-    assert_eq!(none.err(), Some(Failure::NeedsClient));
+    assert_eq!(none.err(), Some(Failure::NeedsClient.into()));
     let seen = Arc::new(Seen::default());
-    let away = table.start(NOTES, &CancelToken::default(), |_| {
+    let away = table.start(NOTES, false, &CancelToken::default(), |_| {
         let mut begun = begun(&seen, LONG, || Ok(McpState::Connected))?;
         begun.url = auth_url("https://elsewhere.example.test/callback", "s");
+        begun.lost = true;
         Ok(begun)
     });
-    assert_eq!(away.err(), Some(Failure::NotLoopback));
+    let (why, lost) = (Failure::NotLoopback, true);
+    assert_eq!(away.err(), Some(NotBegun { why, lost }));
     assert_eq!(seen.all(), [0, 1, 1]);
     assert!(table.slots.lock().is_empty());
 }
 
-/// The listener and a pasted address can bring the same answer: a code works once.
-#[test]
-fn an_answer_is_given_once_and_a_cancel_does_not_wait_for_it() {
+/// A start of a sign-in whose program holds the answer until the sender says so, and the thread that
+/// gives it one.
+struct Held {
+    table: Arc<Attempts>,
+    seen: Arc<Seen>,
+    id: String,
+    release: std::sync::mpsc::Sender<()>,
+    first: std::thread::JoinHandle<Result<Finished, Failure>>,
+}
+
+fn held() -> Held {
     let table = Arc::new(Attempts::default());
     let (entered, in_it) = channel::<()>();
     let (release, go) = channel::<()>();
     let (entered, go) = (Mutex::new(entered), Mutex::new(go));
     let seen = Arc::new(Seen::default());
-    let offer = table.start(NOTES, &CancelToken::default(), |_| {
+    let offer = table.start(NOTES, false, &CancelToken::default(), |_| {
         begun(&seen, LONG, move || {
             entered.lock().send(()).unwrap();
             go.lock().recv().unwrap();
@@ -300,11 +379,40 @@ fn an_answer_is_given_once_and_a_cancel_does_not_wait_for_it() {
         std::thread::spawn(move || table.finish(&id, &good()))
     };
     in_it.recv().unwrap();
-    assert_eq!(table.finish(&id, &good()), Err(Failure::Busy));
-    table.cancel(&id);
-    release.send(()).unwrap();
-    assert_eq!(first.join().unwrap(), Err(Failure::Over));
-    assert_eq!(seen.all(), [1, 1, 1]);
+    Held {
+        table,
+        seen,
+        id,
+        release,
+        first,
+    }
+}
+
+/// The listener and a pasted address can bring the same answer: a code works once.
+#[test]
+fn an_answer_is_given_once_and_a_cancel_does_not_wait_for_it() {
+    let h = held();
+    assert_eq!(h.table.finish(&h.id, &good()), Err(Failure::Busy));
+    let no = format!("{TO}?error=access_denied&state=s");
+    assert_eq!(h.table.finish(&h.id, &no), Err(Failure::Busy));
+    h.table.cancel(&h.id);
+    h.release.send(()).unwrap();
+    assert_eq!(h.first.join().unwrap(), Err(Failure::Over));
+    assert_eq!(h.seen.all(), [1, 1, 1]);
+}
+
+/// A code is being exchanged: the click of another desktop does not end that in the middle.
+#[test]
+fn a_start_does_not_replace_one_whose_answer_is_looked_at() {
+    let h = held();
+    let second = h.table.start(NOTES, false, &CancelToken::default(), |_| {
+        panic!("its program is not asked")
+    });
+    assert_eq!(second.err(), Some(Failure::Busy.into()));
+    h.release.send(()).unwrap();
+    assert!(h.first.join().unwrap().is_ok());
+    assert_eq!(h.seen.all(), [1, 0, 1]);
+    start(&h.table, NOTES, LONG);
 }
 
 #[test]

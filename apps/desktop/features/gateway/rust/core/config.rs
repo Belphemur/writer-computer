@@ -1,6 +1,7 @@
 //! The `gateway.*` settings as the core reads them (SPECs/server-mode-spec.md §7).
 //! No I/O: the feature glue reads each key through the one host/settings layer and builds this.
 
+use crate::agent::events::AgentPermissionMode;
 use crate::config::ConfigValue;
 use serde::{Deserialize, Serialize};
 
@@ -56,8 +57,8 @@ pub fn permission_mode_option(name: &str) -> Option<&'static str> {
 }
 
 /// What a permission mode does with a file edit, in the few words `/mode` answers with (a test asks
-/// for one per option of the schema). Only edits: no mode decides a shell command of a host chat,
-/// [`GatewayConfig::command_words`] says what does.
+/// for one per option of the schema). Only edits: [`GatewayConfig::command_words`] says what becomes of
+/// a shell command.
 pub fn permission_mode_words(mode: &str) -> Option<&'static str> {
     Some(match mode {
         "manual" => "asks before editing files",
@@ -194,10 +195,13 @@ impl GatewayConfig {
         }
     }
 
-    /// What becomes of a shell command of a host chat, whatever the permission mode: the shell gate
-    /// decides it by `gateway.command-approvals` alone (`ShellPolicy::Gateway`).
-    pub fn command_words(&self) -> &'static str {
-        if self.command_approvals {
+    /// What becomes of a shell command of a host chat in `mode`: in auto it runs unless the shell gate
+    /// refuses it (`ShellPolicy::GatewayAuto`), in every other mode `gateway.command-approvals` alone
+    /// decides (`ShellPolicy::Gateway`).
+    pub fn command_words(&self, mode: &str) -> &'static str {
+        if mode == AgentPermissionMode::Auto.as_cli_arg() {
+            "Shell commands run without asking."
+        } else if self.command_approvals {
             "No shell command runs without your approval."
         } else {
             "Shell commands are refused."
@@ -225,7 +229,6 @@ impl GatewayConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::events::AgentPermissionMode;
     use crate::agent::host_settings::permission_mode;
     use std::collections::HashMap;
 

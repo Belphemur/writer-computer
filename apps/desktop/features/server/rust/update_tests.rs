@@ -112,7 +112,7 @@ case "$1 $2" in
   "start writer-server") gone; : > up; exit 0;;
   "stop -t") gone; rm -f up; exit 0;;
   "rm -f") rm -f image up; exit 0;;
-  "run -d") echo "$label" > label; echo "$image" > image; : > up; exit 0;;
+  "run -d") cat > given; echo "$label" > label; echo "$image" > image; : > up; exit 0;;
   "logs --tail") gone; echo "writer-server: log of $(line image)"; exit 0;;
 esac
 exit 0
@@ -341,9 +341,16 @@ fn an_update_keeps_the_volumes_the_name_and_the_pairing() {
         "-p 0.0.0.0:9443:8443",
         "-v writer-data:/data",
         "--mount type=bind,source=/srv/notes,target=/data/vault",
+        // a server set up before they were passed has them from its next update on
+        "--security-opt seccomp=/dev/stdin",
+        "--security-opt systempaths=unconfined",
     ] {
         assert!(run.contains(part), "{part}: {run}");
     }
+    // the file the first of them names is what the container was given
+    let given = std::fs::read(s.dir.path().join("given")).unwrap();
+    let given: serde_json::Value = serde_json::from_slice(&given).unwrap();
+    assert_eq!(given["defaultAction"], "SCMP_ACT_ERRNO");
     assert!(run.ends_with(&image(&ours())), "{run}");
     assert!(!log.contains("volume rm") && !log.contains("serve pair"));
     let place = |what: &str| log.find(what).unwrap_or_else(|| panic!("{what}: {log}"));

@@ -1589,7 +1589,9 @@ impl Session {
         };
         let denied = switches.denied();
         let port = shared.ports.mcp_servers();
+        // the chat starts without them where that fails: the port says so in the log
         let given = port.launch(&self.backend, &|name| switches.on(name));
+        let given = given.unwrap_or_default();
         if denied.is_empty() && given.is_none() {
             return std::borrow::Cow::Borrowed(launch);
         }

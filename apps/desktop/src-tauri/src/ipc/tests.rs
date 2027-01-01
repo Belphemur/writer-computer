@@ -1106,6 +1106,7 @@ fn the_commands_served_on_the_token_alone_are_the_ones_the_adr_lists() {
             "excalidraw:preview",
             "git:resolve",
             "git:sync",
+            "git:tool",
             "open",
             "reveal",
             "status",
@@ -1841,6 +1842,33 @@ mod unix {
         let text = r.unwrap_err().to_string();
         assert!(!text.contains("restart"), "{text}");
         keep.join().unwrap();
+    }
+
+    /// A client that connected before the stop and sends its request after it gets no command run.
+    #[test]
+    fn a_connection_made_before_the_stop_begins_no_command_after_it() {
+        use std::io::{Read, Write};
+        let data = tempfile::tempdir().unwrap();
+        let f = fixture();
+        let rt = Runtime::new();
+        let handle = serve(data.path(), FakeHost::with_vault(&f.root), &rt);
+        let token = endpoint::read_token(data.path()).unwrap();
+        let socket = endpoint::socket_path(data.path());
+        let frame =
+            client::encode_request(&token, "status", None, &Routing::default(), wire(json!({})))
+                .unwrap();
+        let connect = || std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let ask = |mut s: std::os::unix::net::UnixStream| {
+            s.write_all(&frame).unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).unwrap();
+            decode_response_bytes(&out).0
+        };
+        let early = connect();
+        // connections are taken in order: once this one is answered, the first is taken
+        assert_eq!(ask(connect())["ok"], true);
+        handle.stop();
+        assert_eq!(code_of(&ask(early)), "unavailable");
     }
 
     #[test]

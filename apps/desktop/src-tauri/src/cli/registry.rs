@@ -296,6 +296,10 @@ pub struct CommandSpec {
     /// reason it is not (a setting is off, the OS cannot), `None` when it is. While it gives one the
     /// command reports it instead of running and is not served as a tool.
     pub gate: Option<fn(&super::Env) -> Option<String>>,
+    /// On a server only the host can run it: what it reads is in the host's own folder, which the
+    /// agents' processes do not see. The socket command (`Feature::ipc_commands`) by which a backend's
+    /// `writer mcp` has the host run it ([`super::mcp::InHost`]); a shell is refused.
+    pub in_host: Option<&'static str>,
     /// What the tool's description says in this environment, appended to `summary` in the tool
     /// list (a setting the model should know: whether the network is available). `None`: the
     /// summary alone. Never part of `help`, which is the same everywhere.
@@ -708,6 +712,7 @@ macro_rules! cmd {
             destructive: $crate::cli::registry::destructive!($access),
             asks_when: &[],
             gate: None,
+            in_host: None,
             note: None,
             mcp_default_flags: &[],
             secret_param: None,

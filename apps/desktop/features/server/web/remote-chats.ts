@@ -2,6 +2,7 @@
 // by a configured host resolves to a remote chat target whose follow/read/action/handoff methods
 // run over the persistent control connection. Off or with no matching host configured it returns
 // null (the pane stays local-only).
+import { openSettings } from "@/hooks/editor-api";
 import { logger } from "@/lib/logger";
 import { notifyRemoteHostDisconnected } from "@/lib/features/remote-chats";
 import type {
@@ -20,7 +21,9 @@ import type {
   RemoteReadResult,
   RemoteTakeoverResult,
 } from "@/lib/features/remote-chats";
+import { SERVER_SECTION_ID } from "./index";
 import * as ipc from "./ipc";
+import { askForMcp } from "./stores/asked-step-store";
 
 type ServerRemoteChat = AgentRemoteChat<RemoteFollowEvent>;
 
@@ -153,6 +156,10 @@ const targetFor = (
     ipc.chatPicture(host.id, chatId, path),
   async enterSecret(name: string): Promise<void> {
     await ipc.secretEnter(host.id, name);
+  },
+  signInToMcp(): void {
+    askForMcp(host.id);
+    openSettings(SERVER_SECTION_ID);
   },
   async takeOver(chatId: string, requestId: string): Promise<RemoteTakeoverResult> {
     const reply = await ipc.ownershipTake(host.id, chatId, requestId);

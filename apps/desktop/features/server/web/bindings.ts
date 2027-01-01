@@ -1039,6 +1039,7 @@ export type HostCheck = {
 	gateway?: GatewayStatusData,
 	/**  As [`HostInfo`] has them. */
 	confinement?: string | null,
+	python?: string | null,
 	safeMode: boolean,
 	crashDisabled: string[],
 };
@@ -1152,6 +1153,11 @@ export type HostInfo = {
 	 *  (`agent_confinement::Confinement::label`). `None`: a host of before there was such a thing.
 	 */
 	confinement?: string | null,
+	/**
+	 *  What the agents' Python scripts can do here, and why not more, in words to show
+	 *  (`pysandbox::Mode::label`). `None`: a host of before there was such a thing.
+	 */
+	python?: string | null,
 	/**  Something the user should know about this host, in words to show. */
 	warning?: string | null,
 	/**
@@ -1306,6 +1312,8 @@ export type McpSetup = {
 	unread?: string | null,
 	/**  Why the server could not say how each does. */
 	unchecked?: string | null,
+	/**  Higher in one that is newer: two that were asked for can arrive in the other order. */
+	revision: number,
 };
 
 export type McpSetupServer = {
@@ -1332,10 +1340,10 @@ export type McpSignIn = { step: "offer" } |
 /**  It works: one can be made in place of what it has. */
 { step: "again" } | { step: "starting" } | 
 /**
- *  For the page in the browser. `url`: it could not be opened, or where it ends could not be
- *  listened on: the person opens it, and pastes the address the browser ends on.
+ *  For the page in the browser, which is on `page`. `url`: it could not be opened, or where it ends
+ *  could not be listened on: the person opens it, and pastes the address the browser ends on.
  */
-{ step: "waiting"; url?: string | null } | { step: "checking" };
+{ step: "waiting"; page: string; url?: string | null } | { step: "checking" };
 
 export type McpSignInChanged = {
 	id: string,

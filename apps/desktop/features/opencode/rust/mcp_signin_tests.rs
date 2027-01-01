@@ -22,6 +22,7 @@ pub(in crate::features::opencode) fn replay(server: &FakeServer) {
         Mutex::new(false),
         Mutex::new(HashMap::<String, usize>::new()),
     );
+    let polled = Mutex::new(false);
     *server.shared.handler.lock() = Some(Box::new(move |req: &Req| {
         if !req.path.starts_with("/api/mcp") && !req.path.starts_with("/api/integration") {
             return None;
@@ -50,9 +51,13 @@ pub(in crate::features::opencode) fn replay(server: &FakeServer) {
             *taken.lock() = true;
         }
         let mut answer = found["answer"].clone();
-        // it was not asked again once it was done
+        // the first look found it still at work; it was not asked again once it was done
         if req.method == "GET" && req.path.ends_with("con_attempt1") && *taken.lock() {
-            answer["data"]["status"] = json!("complete");
+            if std::mem::replace(&mut *polled.lock(), true) {
+                answer["data"]["status"] = json!("complete");
+            } else {
+                assert_eq!(answer["data"]["status"], "pending", "as it was recorded");
+            }
         }
         let status = found["status"].as_u64().unwrap();
         Some((status.try_into().unwrap(), answer))

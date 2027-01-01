@@ -196,13 +196,14 @@ fn listed(names: &[&str]) -> String {
 }
 
 /// The MCP servers `names` of `agent` that go to the paired server `(its name, its address)`, with
-/// `values` values, in place of those it `had`. Always asked: they carry keys.
+/// `values` values, in place of those it `had`. `signed_in`: those there that may lose their sign-in,
+/// which their agent keeps by their headers too. Always asked: they carry keys.
 pub fn send_mcp_servers(
     confirm: &dyn Confirm,
     (server, address): (&str, &str),
     agent: &str,
     (names, values): (&[&str], usize),
-    had: &[&str],
+    (had, signed_in): (&[&str], &[&str]),
 ) -> bool {
     let some = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
     let to = format!("{} at {address}", quoted(server));
@@ -232,11 +233,18 @@ pub fn send_mcp_servers(
             } else {
                 format!(" {can}")
             };
+            let again = match signed_in {
+                [] => String::new(),
+                _ => format!(
+                    " After a changed header, sign in again to: {}.",
+                    listed(signed_in)
+                ),
+            };
             let servers = some(names.len(), "MCP server");
             (
                 "Send",
                 format!(
-                    "Send {servers} of {agent}{with} to {to}?{over}{can} Servers: {}",
+                    "Send {servers} of {agent}{with} to {to}?{over}{can}{again} Servers: {}",
                     listed(names)
                 ),
             )
@@ -254,7 +262,7 @@ pub fn sign_in_again(
     name: &str,
 ) -> bool {
     let message = format!(
-        "{} is connected for {agent} on {} at {address}. Its sign-in is lost now, also when you do not finish the new one.",
+        "{} is connected for {agent} on {} at {address}. Any sign-in it has is lost now, also when you do not finish the new one.",
         listed(&[name]),
         quoted(server)
     );
@@ -664,7 +672,13 @@ mod tests {
         let yes = fake(true);
         let to = ("Box", "box:8443");
         let ask = |agent: &str, names: &[&str], values: usize, had: &[&str]| {
-            assert!(send_mcp_servers(&yes, to, agent, (names, values), had));
+            assert!(send_mcp_servers(
+                &yes,
+                to,
+                agent,
+                (names, values),
+                (had, &[])
+            ));
             yes.asked.lock().pop().unwrap()
         };
         assert_eq!(
@@ -683,8 +697,24 @@ mod tests {
         let many = ask("Claude Code", &[long.as_str(); LISTED + 3], 0, &[]);
         assert!(many.ends_with(", and 3 more"), "{many}");
         assert!(!many.contains(&long));
+        assert!(send_mcp_servers(
+            &yes,
+            to,
+            "Claude Code",
+            (&["a", "b"], 2),
+            (&["a", "b"], &["b"])
+        ));
+        assert!(yes.asked.lock()[0].contains(
+            r#"can read the values. After a changed header, sign in again to: "b". Servers: "a", "b""#
+        ));
         let no = fake(false);
-        assert!(!send_mcp_servers(&no, to, "OpenCode", (&["a"], 0), &[]));
+        assert!(!send_mcp_servers(
+            &no,
+            to,
+            "OpenCode",
+            (&["a"], 0),
+            (&[], &[])
+        ));
     }
 
     #[test]
@@ -694,7 +724,7 @@ mod tests {
         assert!(sign_in_again(&yes, to, "Claude Code", "a\n\"b"));
         assert_eq!(
             yes.asked.lock()[0],
-            r#""a \"b" is connected for Claude Code on "Box" at box:8443. Its sign-in is lost now, also when you do not finish the new one."#
+            r#""a \"b" is connected for Claude Code on "Box" at box:8443. Any sign-in it has is lost now, also when you do not finish the new one."#
         );
         assert!(!sign_in_again(&no, to, "Claude Code", "a"));
     }

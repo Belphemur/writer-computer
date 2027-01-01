@@ -16,11 +16,11 @@
 
 use super::events::McpState;
 use super::mcp_servers::McpServerDef;
-use super::mcp_wiring::{server_key, Launch};
+use super::mcp_wiring::server_key;
+use super::ports::{GivenServers, NotGiven};
 use crate::features::scope::CancelToken;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use url::Url;
@@ -39,12 +39,20 @@ pub enum Failure {
     NoSignIn,
     /// The server has no way to register a client, and the definition names none.
     NeedsClient,
+    /// Its page would come back to a port of the desktop, which has none.
+    NoPort,
     /// The program says no, and not why.
     NotStarted,
     /// It works now, and starting would end that.
     Connected,
+    /// How it does is not known, and starting would end a sign-in it may have.
+    Unreachable,
     /// The program did not answer.
     NoAnswer,
+    /// The program cannot be handed its servers.
+    NotGiven,
+    /// Its page is no address to open in a browser.
+    BadPage,
     /// Its page does not come back to the computer the browser is on.
     NotLoopback,
     /// The address is not the one this sign-in ends on. It waits on.
@@ -66,11 +74,15 @@ impl Failure {
             Self::NotThere => "this server is not there, or cannot run on the server",
             Self::NoSignIn => "this server takes no sign-in",
             Self::NeedsClient => "this server needs a client id",
+            Self::NoPort => "this computer has no free port for the sign-in page",
             Self::NotStarted => {
                 "the sign-in did not start: a client id is missing, or its port is in use on the server"
             }
             Self::Connected => "the server is connected: its sign-in would be lost",
+            Self::Unreachable => "the server could not be reached: nothing was changed",
             Self::NoAnswer => "the agent did not answer",
+            Self::NotGiven => "the agent could not be given its servers",
+            Self::BadPage => "its sign-in page has an address that is not safe to open",
             Self::NotLoopback => "its sign-in page does not come back to this computer",
             Self::OtherAddress => "this is not the address the sign-in ends on",
             Self::Busy => "the sign-in is being checked",
@@ -86,9 +98,44 @@ impl Failure {
     }
 }
 
+/// Between two looks of [`settle`].
+pub const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 250 });
+
+/// What `look` sees once it is `settled`, or last when there is no time for another look: one that never
+/// settles is for the caller to judge by what it says. Blocking.
+pub fn settle<T>(
+    cancel: &CancelToken,
+    until: Instant,
+    settled: impl Fn(&T) -> bool,
+    mut look: impl FnMut() -> Result<T, Failure>,
+) -> Result<T, Failure> {
+    loop {
+        let seen = look()?;
+        if settled(&seen) || Instant::now() + LOOK >= until {
+            return Ok(seen);
+        }
+        if !cancel.sleep(LOOK) {
+            return Err(Failure::Over);
+        }
+    }
+}
+
+fn is_loopback(host: &str) -> bool {
+    ["localhost", "127.0.0.1", "[::1]"].contains(&host)
+}
+
+/// May the sign-in page of a server at `address` be one without encryption? Only where the way to the
+/// server itself has none, or stays on its computer.
+pub fn may_be_plain(address: Option<&str>) -> bool {
+    let url = address.and_then(|a| Url::parse(a).ok());
+    url.is_some_and(|u| u.scheme() == "http" || u.host_str().is_some_and(is_loopback))
+}
+
 /// Where the browser goes at the end: a loopback address, and the state only this sign-in has.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Redirect {
+    /// The host of the page that sends it there, which the person is told.
+    pub page: String,
     /// As it is written: `localhost`, `127.0.0.1` or `[::1]`.
     pub host: String,
     pub port: u16,
@@ -109,27 +156,39 @@ fn only(url: &Url, name: &str) -> Option<String> {
     (values.next().is_none() && !value.is_empty()).then_some(value)
 }
 
+fn no_user(url: &Url) -> bool {
+    url.username().is_empty() && url.password().is_none()
+}
+
 impl Redirect {
-    /// The one `auth_url` names. `None`: it is no address to open in a browser, or it does not end on
-    /// the computer the browser is on.
-    pub fn of(auth_url: &str) -> Option<Self> {
-        let url = Url::parse(auth_url).ok()?;
-        if !["https", "http"].contains(&url.scheme()) || url.host_str().is_none() {
-            return None;
-        }
-        let to = Url::parse(&only(&url, "redirect_uri")?).ok()?;
+    /// The one `auth_url` names. [`Failure::BadPage`]: it is no address to open in a browser. A name
+    /// before the host makes it look like another site, and one without encryption is only for a server
+    /// that has none (`plain`, [`may_be_plain`]). [`Failure::NotLoopback`]: it does not end on the
+    /// computer the browser is on.
+    pub fn of(auth_url: &str, plain: bool) -> Result<Self, Failure> {
+        let url = Url::parse(auth_url).map_err(|_| Failure::BadPage)?;
+        let scheme = url.scheme() == "https" || (plain && url.scheme() == "http");
+        let page = url.host_str().filter(|_| scheme && no_user(&url));
+        let page = page.ok_or(Failure::BadPage)?.to_string();
+        Self::to_here(&url, page).ok_or(Failure::NotLoopback)
+    }
+
+    fn to_here(url: &Url, page: String) -> Option<Self> {
+        let to = Url::parse(&only(url, "redirect_uri")?).ok()?;
         let host = to.host_str()?;
-        let plain = to.scheme() == "http"
-            && ["localhost", "127.0.0.1", "[::1]"].contains(&host)
+        let good = to.scheme() == "http"
+            && is_loopback(host)
             && to.query().is_none()
             && to.fragment().is_none()
-            && to.username().is_empty()
-            && to.password().is_none();
+            && no_user(&to);
+        // (nobody can be at port 0)
+        let port = to.port_or_known_default().filter(|p| good && *p != 0)?;
         Some(Self {
+            page,
             host: host.to_string(),
-            port: to.port_or_known_default().filter(|_| plain)?,
+            port,
             path: to.path().to_string(),
-            state: only(&url, "state")?,
+            state: only(url, "state")?,
         })
     }
 
@@ -149,8 +208,7 @@ impl Redirect {
             && url.host_str() == Some(&self.host)
             && url.port_or_known_default() == Some(self.port)
             && url.path() == self.path
-            && url.username().is_empty()
-            && url.password().is_none()
+            && no_user(&url)
             && only(&url, "state").as_ref() == Some(&self.state);
         if !here {
             return Err(Failure::OtherAddress);
@@ -164,7 +222,7 @@ impl Redirect {
 
 /// How a process of the backend is handed this server's list: what a chat that starts now gets
 /// (`McpServersPort::launch`), read when it is called.
-pub type GivenNow<'a> = &'a dyn Fn() -> Option<(Launch, Vec<(String, String)>)>;
+pub type GivenNow<'a> = &'a dyn Fn() -> Result<Option<GivenServers>, NotGiven>;
 
 /// What a backend is asked to start.
 pub struct SignInAsk<'a> {
@@ -194,7 +252,23 @@ pub struct Begun {
     pub url: String,
     /// How long its program waits.
     pub lives: Duration,
+    /// The sign-in the server worked with is gone: its program gives that up first.
+    pub lost: bool,
     pub sign_in: Box<dyn SignIn>,
+}
+
+/// One that did not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotBegun {
+    pub why: Failure,
+    /// As [`Begun::lost`], and it is not known whether it is.
+    pub lost: bool,
+}
+
+impl From<Failure> for NotBegun {
+    fn from(why: Failure) -> Self {
+        Self { why, lost: false }
+    }
 }
 
 /// What the desktop gets of one.
@@ -203,6 +277,8 @@ pub struct Offer {
     pub url: String,
     pub redirect: Redirect,
     pub lives: Duration,
+    /// [`Begun::lost`].
+    pub lost: bool,
 }
 
 /// What came of one: of which server, and how that does now.
@@ -220,8 +296,6 @@ type Key = (String, String);
 struct Waiting {
     redirect: Redirect,
     until: Instant,
-    /// An answer of it is with the program.
-    finishing: AtomicBool,
     sign_in: Box<dyn SignIn>,
 }
 
@@ -231,6 +305,8 @@ struct Slot {
     cancel: CancelToken,
     /// `None` while its program is asked for the address.
     waiting: Option<Arc<Waiting>>,
+    /// An answer of it is with the program, until that is done with it.
+    finishing: bool,
 }
 
 impl Slot {
@@ -250,14 +326,16 @@ pub struct Attempts {
 }
 
 impl Attempts {
-    /// Starts one for `server` of `backend` with `begin`, in place of one that waits: who
-    /// starts again has lost the page of the first. `scope` ends it with the agent. Blocking.
+    /// Starts one for `server` of `backend` with `begin`, in place of one that waits: who starts again
+    /// has lost the page of the first. One whose answer is being looked at goes on
+    /// ([`Failure::Busy`]). `plain`: [`may_be_plain`]. `scope` ends it with the agent. Blocking.
     pub fn start(
         &self,
         (backend, server): (&str, &str),
+        plain: bool,
         scope: &CancelToken,
-        begin: impl FnOnce(&CancelToken) -> Result<Begun, Failure>,
-    ) -> Result<Offer, Failure> {
+        begin: impl FnOnce(&CancelToken) -> Result<Begun, NotBegun>,
+    ) -> Result<Offer, NotBegun> {
         let key: Key = (backend.to_string(), server_key(server));
         let attempt = uuid::Uuid::new_v4().to_string();
         let cancel = scope.child();
@@ -266,16 +344,24 @@ impl Attempts {
             server: server.to_string(),
             cancel: cancel.clone(),
             waiting: None,
+            finishing: false,
         };
-        let before = self.slots.lock().insert(key.clone(), slot);
+        let before = {
+            let mut slots = self.slots.lock();
+            if slots.get(&key).is_some_and(|s| s.finishing) {
+                return Err(Failure::Busy.into());
+            }
+            slots.insert(key.clone(), slot)
+        };
         if let Some(before) = before {
             before.end(true);
         }
-        let begun = begin(&cancel).and_then(|begun| match Redirect::of(&begun.url) {
-            Some(redirect) => Ok((begun, redirect)),
-            None => {
+        let begun = begin(&cancel).and_then(|begun| match Redirect::of(&begun.url, plain) {
+            Ok(redirect) => Ok((begun, redirect)),
+            Err(why) => {
                 begun.sign_in.cancel();
-                Err(Failure::NotLoopback)
+                let lost = begun.lost;
+                Err(NotBegun { why, lost })
             }
         });
         let mut slots = self.slots.lock();
@@ -286,7 +372,6 @@ impl Attempts {
                 slot.waiting = Some(Arc::new(Waiting {
                     redirect: redirect.clone(),
                     until: Instant::now() + begun.lives,
-                    finishing: AtomicBool::new(false),
                     sign_in: begun.sign_in,
                 }));
                 Ok(Offer {
@@ -294,6 +379,7 @@ impl Attempts {
                     url: begun.url,
                     redirect,
                     lives: begun.lives,
+                    lost: begun.lost,
                 })
             }
             (Some(_), Err(why)) => {
@@ -302,10 +388,15 @@ impl Attempts {
             }
             (None, begun) => {
                 drop(slots);
-                if let Ok((begun, _)) = begun {
-                    begun.sign_in.cancel();
-                }
-                Err(Failure::Over)
+                let lost = match begun {
+                    Ok((begun, _)) => {
+                        begun.sign_in.cancel();
+                        begun.lost
+                    }
+                    Err(none) => none.lost,
+                };
+                let why = Failure::Over;
+                Err(NotBegun { why, lost })
             }
         }
     }
@@ -313,25 +404,20 @@ impl Attempts {
     /// Hands `callback` to the sign-in `attempt`. It is over after that, unless the address is not its
     /// own. Blocking.
     pub fn finish(&self, attempt: &str, callback: &str) -> Result<Finished, Failure> {
-        let waiting = {
-            let slots = self.slots.lock();
-            let mut of_it = slots.values().filter(|s| s.attempt == attempt);
-            of_it.next().and_then(|s| s.waiting.clone())
-        };
-        let waiting = waiting.ok_or(Failure::Over)?;
-        let out = if Instant::now() >= waiting.until {
-            Err(Failure::Over)
-        } else if let Err(why) = waiting.redirect.check(callback) {
-            Err(why)
-        } else if waiting.finishing.swap(true, Ordering::SeqCst) {
-            Err(Failure::Busy)
-        } else {
-            let out = waiting.sign_in.finish(callback);
-            waiting.finishing.store(false, Ordering::SeqCst);
-            out
+        let out = match self.take_up(attempt, callback) {
+            Err(why) if why.waits_on() => return Err(why),
+            Err(why) => Err(why),
+            Ok(waiting) => waiting.sign_in.finish(callback),
         };
         match out {
-            Err(why) if why.waits_on() => Err(why),
+            Err(why) if why.waits_on() => {
+                let mut slots = self.slots.lock();
+                if let Some(slot) = slots.values_mut().find(|s| s.attempt == attempt) {
+                    slot.finishing = false;
+                }
+                Err(why)
+            }
+            // nobody else brought an answer until it is gone from the table
             out => {
                 let ((backend, _), slot) = self.take(attempt).ok_or(Failure::Over)?;
                 let server = slot.server.clone();
@@ -341,6 +427,26 @@ impl Attempts {
                     server,
                     state,
                 })
+            }
+        }
+    }
+
+    /// The one `callback` is the answer of, which looks at no other until this is done with.
+    fn take_up(&self, attempt: &str, callback: &str) -> Result<Arc<Waiting>, Failure> {
+        let mut slots = self.slots.lock();
+        let slot = slots.values_mut().find(|s| s.attempt == attempt);
+        let slot = slot.ok_or(Failure::Over)?;
+        let waiting = slot.waiting.clone().ok_or(Failure::Over)?;
+        if !slot.finishing && Instant::now() >= waiting.until {
+            return Err(Failure::Over);
+        }
+        match waiting.redirect.check(callback) {
+            Err(Failure::OtherAddress) => Err(Failure::OtherAddress),
+            _ if slot.finishing => Err(Failure::Busy),
+            Err(why) => Err(why),
+            Ok(()) => {
+                slot.finishing = true;
+                Ok(waiting)
             }
         }
     }
@@ -367,8 +473,8 @@ impl Attempts {
     /// Ends those nobody answered in time: their programs gave them up too.
     pub fn reap(&self) {
         let now = Instant::now();
-        let late = |w: &Arc<Waiting>| now >= w.until && !w.finishing.load(Ordering::SeqCst);
-        self.end_where(|_, slot| slot.waiting.as_ref().is_some_and(late));
+        let late = |w: &Arc<Waiting>| now >= w.until;
+        self.end_where(|_, slot| !slot.finishing && slot.waiting.as_ref().is_some_and(late));
     }
 
     fn end_where(&self, over: impl Fn(&Key, &Slot) -> bool) {

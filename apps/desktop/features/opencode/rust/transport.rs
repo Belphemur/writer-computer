@@ -568,7 +568,8 @@ impl Transport for OpencodeTransport {
     }
 
     /// UNMEASURED (the probe of the real server has not been run): the plugin's `writer tool` may
-    /// sit under an extra plugin-host level, so a few are allowed. For OpenCode the process tree is
+    /// sit under an extra plugin-host level, so a few are allowed (the levels of a server's
+    /// confinement are added by the route, not here). For OpenCode the process tree is
     /// only a coarse filter: the one server runs every chat and its shell can run Writer's binary
     /// too, so what really decides is the call bound to a running tool part, its tool and its
     /// input (`plugin_calls`, ADR note D6).
@@ -2136,20 +2137,22 @@ impl TInner {
         let covered = (kept && about.is_none()) || self.policy.auto_allow(&ask);
         let shell_call = self.policy.shell_call(&ask);
         if let Some(gate) = &st.gate {
-            // A gateway policy asks or refuses every shell call itself: a request whose command
-            // the app has not seen still goes through the gate (approvals off: refused with no
-            // process or card; on: carded).
-            let gateway = ask.unattended;
+            // Outside auto a gateway policy asks or refuses every shell call itself: a request whose
+            // command the app has not seen still goes through the gate (approvals off: refused with
+            // no process or card; on: carded). In auto the gate alone decides, over what will run.
+            let auto = mode == AgentPermissionMode::Auto;
+            let gateway = ask.unattended && !auto;
             let typed = match shell_call {
                 ShellCall::Typed(typed) => Some(typed),
                 ShellCall::Unseen if gateway => Some(String::new()),
+                ShellCall::Unseen if ask.unattended => Some(resources.join("\n")),
                 _ => None,
             };
             if let Some(typed) = typed {
                 return Step::Gate(Box::new(GateStep {
                     id: id.to_string(),
                     call: call.map(String::from),
-                    gate: gate.clone(),
+                    gate: gate.clone().in_auto(auto),
                     typed,
                     resources,
                     covered,

@@ -87,7 +87,7 @@ impl SecretRef {
         &self.0
     }
 
-    fn of_header(&self) -> Option<&str> {
+    pub fn of_header(&self) -> Option<&str> {
         self.0.strip_prefix(HEADER)
     }
 
@@ -219,6 +219,11 @@ impl McpServerDef {
             protocol: None,
             enabled: true,
         }
+    }
+
+    /// Can its agent sign in to it at all?
+    pub fn takes_sign_in(&self) -> bool {
+        self.transport != McpTransport::Stdio && !self.oauth.as_ref().is_some_and(|o| o.off)
     }
 
     /// What it is, for a person: the host, or the command.
@@ -773,6 +778,11 @@ fn var_of(def: &McpServerDef, value: &SecretRef) -> String {
     format!("{VAR_PREFIX}{}", hash[..16].to_ascii_uppercase())
 }
 
+/// Does the path of an address look like one with a key in it: a query, or a part as long as a key?
+fn has_key(path: &str) -> bool {
+    path.contains('?') || path.split('/').any(|part| part.len() >= 20)
+}
+
 /// Where a server's list and values are.
 pub struct Store<'a> {
     pub data_dir: PathBuf,
@@ -809,6 +819,25 @@ impl<'a> Store<'a> {
                 Some(format!("Missing {}", missing.label()))
             }
         }
+    }
+
+    /// Is the way into `def` a sign-in, as far as is known here? No agent program says it. A server that
+    /// names a client has one; one with a key of its own, in a header or in its address, is taken to have
+    /// none.
+    pub fn has_sign_in(&self, backend: &str, def: &McpServerDef) -> bool {
+        let client = [SecretRef::client_id(), SecretRef::client_secret()];
+        let named = def.oauth.as_ref().is_some_and(|o| o.client_id.is_some());
+        if !def.takes_sign_in() {
+            return false;
+        }
+        if named || def.values.iter().any(|v| client.contains(v)) {
+            return true;
+        }
+        let path = self
+            .secrets
+            .feature_get(&store_key(backend, def, &SecretRef::path()));
+        let path = path.ok().flatten().unwrap_or_default();
+        !def.values.iter().any(|v| v.of_header().is_some()) && !has_key(&path)
     }
 
     /// What a start of `backend` gets now: the servers that are `on` and can run here. One that is off

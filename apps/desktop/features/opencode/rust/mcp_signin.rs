@@ -13,7 +13,7 @@ use super::opencode_api::{
 };
 use super::server::OpencodeServer;
 use crate::agent::events::McpState;
-use crate::agent::mcp_auth::{Begun, Failure, SignIn, SignInAsk};
+use crate::agent::mcp_auth::{settle, Begun, Failure, SignIn, SignInAsk};
 use crate::agent::mcp_wiring::server_key;
 use crate::features::scope::CancelToken;
 use serde_json::Value;
@@ -28,8 +28,6 @@ const CANCEL_WAIT: Duration = Duration::from_secs(5);
 const SETTLES: Duration = Duration::from_secs(5);
 /// How long one waits whose times are not numbers.
 const UNSAID_MS: f64 = 300_000.0;
-/// Between two looks at what it works on.
-const LOOK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 250 });
 
 /// The server, until this sign-in is over or its time is.
 struct Asked<'a> {
@@ -73,7 +71,7 @@ impl Asked<'_> {
 
     /// The row of `name`, once it is in none of the states `passing` or when the time is over.
     fn row(&self, name: &str, passing: &[McpState]) -> Result<(McpState, Option<String>), Failure> {
-        loop {
+        let look = || {
             let reply = self.get(&api::MCP, &[]);
             let reply = reply.map_err(|no| no.or(|_| Failure::NoAnswer))?;
             let mut rows = reply["data"].as_array().into_iter().flatten();
@@ -83,18 +81,10 @@ impl Asked<'_> {
             };
             let row = rows.find(of_it).ok_or(Failure::NoSignIn)?;
             let state = McpState::parse(row["status"]["status"].as_str().unwrap_or_default());
-            if !passing.contains(&state) || !self.wait()? {
-                return Ok((state, row["integrationID"].as_str().map(String::from)));
-            }
-        }
-    }
-
-    /// `false`: there is no time for another look.
-    fn wait(&self) -> Result<bool, Failure> {
-        if !self.cancel.sleep(LOOK) {
-            return Err(Failure::Over);
-        }
-        Ok(Instant::now() < self.until)
+            Ok((state, row["integrationID"].as_str().map(String::from)))
+        };
+        let passed = |(state, _): &(McpState, _)| !passing.contains(state);
+        settle(self.cancel, self.until, passed, look)
     }
 }
 
@@ -156,6 +146,7 @@ pub fn start(server: Arc<OpencodeServer>, ask: &SignInAsk<'_>) -> Result<Begun, 
     Ok(Begun {
         url: url.to_string(),
         lives,
+        lost: false,
         sign_in: Box::new(OpencodeSignIn {
             name: ask.def.name.clone(),
             cancel: ask.cancel.clone(),
@@ -202,15 +193,17 @@ impl SignIn for OpencodeSignIn {
                 _ => Failure::NotTaken,
             })
         })?;
-        loop {
+        let look = || {
             let reply = asked.get(&api::OAUTH_STATUS, &self.of_it());
             let reply = reply.map_err(|no| no.or(|_| Failure::Over))?;
-            match reply["data"]["status"].as_str() {
-                Some("complete") => break,
-                Some("pending") if asked.wait()? => {}
-                Some("expired") => return Err(Failure::Over),
-                _ => return Err(Failure::NotTaken),
-            }
+            Ok(reply["data"]["status"].as_str().map(String::from))
+        };
+        let pending = |status: &Option<String>| status.as_deref() == Some("pending");
+        let status = settle(asked.cancel, asked.until, |s| !pending(s), look)?;
+        match status.as_deref() {
+            Some("complete") => {}
+            Some("expired") => return Err(Failure::Over),
+            _ => return Err(Failure::NotTaken),
         }
         // it is signed in: how the server does after it is another matter
         let asked = Asked {

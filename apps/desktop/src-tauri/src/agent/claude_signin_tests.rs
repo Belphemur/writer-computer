@@ -2,6 +2,7 @@
 //! whole of it on a host, with a chat beside it: `serve/mcp_auth_tests.rs`.
 
 use super::super::mcp_servers::{McpServerDef, McpTransport};
+use super::super::ports::NotGiven;
 use super::*;
 use crate::features::scope::Spawner;
 use crate::test_script::{write_program, HANG, PATIENCE};
@@ -125,15 +126,20 @@ fn with<T>(answers: &[Value], work: impl FnOnce(&HelperCtx<'_>, GivenNow<'_>, &P
         injected_env: &[],
     };
     let given = || {
-        Some((
-            Launch::Argv(vec!["--mcp-config".into(), "x".into()]),
-            Vec::new(),
-        ))
+        let args = vec!["--mcp-config".into(), "x".into()];
+        Ok(Some((Launch::Argv(args), Vec::new())))
     };
     work(&ctx, &given, dir.path())
 }
 
-fn start_with(answers: &[Value], again: bool) -> Result<(String, Vec<Value>), Failure> {
+/// What the program was asked.
+fn asked(dir: &Path) -> Vec<Value> {
+    let asked = std::fs::read_to_string(dir.join("asked")).unwrap();
+    let asked = asked.lines().map(|l| serde_json::from_str(l).unwrap());
+    asked.collect()
+}
+
+fn start_with(answers: &[Value], again: bool) -> Result<(Begun, Vec<Value>), NotBegun> {
     with(answers, |ctx, given, dir| {
         let ask = SignInAsk {
             def: &notes(),
@@ -143,23 +149,29 @@ fn start_with(answers: &[Value], again: bool) -> Result<(String, Vec<Value>), Fa
             cancel: &CancelToken::default(),
         };
         let begun = start(ctx, &ask)?;
-        let asked = std::fs::read_to_string(dir.join("asked")).unwrap();
-        let asked = asked.lines().map(|l| serde_json::from_str(l).unwrap());
-        Ok((begun.url, asked.collect()))
+        Ok((begun, asked(dir)))
     })
+}
+
+fn page() -> Value {
+    json!({"authUrl": "https://login.example.test/", "state": "s"})
+}
+
+fn why(none: NotBegun) -> Failure {
+    none.why
 }
 
 #[test]
 fn a_start_waits_for_the_server_and_asks_for_the_desktops_port() {
-    let url = json!({"authUrl": "https://login.example.test/", "state": "s"});
     let answers = [
         said(1, json!({})),
         state(2, "pending"),
         state(3, "needs-auth"),
-        said(4, url),
+        said(4, page()),
     ];
-    let (url, asked) = start_with(&answers, false).unwrap();
-    assert_eq!(url, "https://login.example.test/");
+    let (begun, asked) = start_with(&answers, false).ok().unwrap();
+    assert_eq!(begun.url, "https://login.example.test/");
+    assert!(!begun.lost, "it had none");
     assert_eq!(
         asked[3]["request"]["redirectUri"],
         "http://localhost:41999/callback"
@@ -169,17 +181,106 @@ fn a_start_waits_for_the_server_and_asks_for_the_desktops_port() {
 /// Claude drops the sign-in a server has as soon as it is asked for another.
 #[test]
 fn a_server_that_works_is_left_alone_unless_the_person_agreed() {
-    let url = json!({"authUrl": "https://login.example.test/", "state": "s"});
-    let answers = [said(1, json!({})), state(2, "connected"), said(3, url)];
-    assert_eq!(start_with(&answers, false).err(), Some(Failure::Connected));
-    assert!(start_with(&answers, true).is_ok());
+    let first = [said(1, json!({})), state(2, "connected")];
+    let and = |last: Value| [first[0].clone(), first[1].clone(), last];
+    let refused = start_with(&and(said(3, page())), false).err();
+    assert_eq!(refused, Some(Failure::Connected.into()));
+    let (begun, _) = start_with(&and(said(3, page())), true).ok().unwrap();
+    assert!(begun.lost);
+    // it can be gone though none began
+    let none = start_with(&and(no(3, "something new")), true).err();
+    let (why, lost) = (Failure::NotStarted, true);
+    assert_eq!(none, Some(NotBegun { why, lost }));
+}
+
+/// Only a server that says it needs a sign-in, or works, is asked for one: any other may have one that
+/// is good, and would lose it to a start that cannot end well. Not even a yes of the person changes that:
+/// they agreed about a server that works.
+#[test]
+fn a_server_that_is_not_known_to_need_one_keeps_what_it_has() {
+    let missing = said(
+        2,
+        json!({"mcpServers": [{"name": "other", "status": "needs-auth"}]}),
+    );
+    let states = ["failed", "disconnected", "disabled", "a new word"].map(|s| state(2, s));
+    for seen in states.into_iter().chain([missing]) {
+        for again in [false, true] {
+            with(
+                &[said(1, json!({})), seen.clone(), said(3, page())],
+                |ctx, given, dir| {
+                    let def = notes();
+                    let ask = SignInAsk {
+                        def: &def,
+                        port: Some(41999),
+                        again,
+                        given,
+                        cancel: &CancelToken::default(),
+                    };
+                    let refused = start(ctx, &ask).err();
+                    assert_eq!(refused, Some(Failure::Unreachable.into()), "{seen}");
+                    never_started(dir);
+                },
+            );
+        }
+    }
+}
+
+fn never_started(dir: &Path) {
+    let asked = asked(dir);
+    let kinds: Vec<_> = asked.iter().map(|a| &a["request"]["subtype"]).collect();
+    assert!(kinds.len() >= 2, "{kinds:?}");
+    assert!(!kinds.contains(&&json!("mcp_authenticate")), "{kinds:?}");
+}
+
+#[test]
+fn a_server_that_never_says_how_it_does_keeps_what_it_has() {
+    let pending = (2..2000).map(|n| state(n, "pending"));
+    let answers: Vec<Value> = [said(1, json!({}))].into_iter().chain(pending).collect();
+    with(&answers, |ctx, given, dir| {
+        let def = notes();
+        let ask = SignInAsk {
+            def: &def,
+            port: Some(41999),
+            again: false,
+            given,
+            cancel: &CancelToken::default(),
+        };
+        let known_by = Instant::now() + Duration::from_secs(5);
+        let refused = start_by(ctx, &ask, known_by).err();
+        assert_eq!(refused, Some(Failure::Unreachable.into()));
+        never_started(dir);
+        // and nothing is asked of it once the time is over
+        let late = start_by(ctx, &ask, Instant::now()).err();
+        assert_eq!(late, Some(Failure::NoAnswer.into()));
+    });
+}
+
+#[test]
+fn what_keeps_a_start_from_the_program_is_said() {
+    with(&[], |ctx, given, _| {
+        let (def, cancel) = (notes(), CancelToken::default());
+        let ask = |port, given| SignInAsk {
+            def: &def,
+            port,
+            again: false,
+            given,
+            cancel: &cancel,
+        };
+        let none = start(ctx, &ask(None, given)).err();
+        assert_eq!(none, Some(Failure::NoPort.into()));
+        let none = start(ctx, &ask(Some(1), &|| Err(NotGiven))).err();
+        assert_eq!(none, Some(Failure::NotGiven.into()));
+        // no list of nothing: there are servers, and nobody looked at them
+        let unread = check(ctx, &|| Err(NotGiven));
+        assert_eq!(unread, Err(Failure::NotGiven.text().into()));
+    });
 }
 
 #[test]
 fn what_claude_cannot_do_is_said_in_writers_words() {
     let start = |code: &str| {
         let answers = [said(1, json!({})), state(2, "needs-auth"), no(3, code)];
-        start_with(&answers, false).err()
+        start_with(&answers, false).err().map(why)
     };
     assert_eq!(start("unsupported_request"), Some(Failure::Unsupported));
     assert_eq!(
@@ -188,8 +289,8 @@ fn what_claude_cannot_do_is_said_in_writers_words() {
     );
     assert_eq!(start("something new"), Some(Failure::NotStarted));
     let old = [said(1, json!({})), no(2, "unsupported_request")];
-    let why = with(&old, |ctx, given, _| check(ctx, given)).unwrap_err();
-    assert_eq!(why, "this version of Claude does not say it");
+    let old = with(&old, |ctx, given, _| check(ctx, given)).unwrap_err();
+    assert_eq!(old, "this version of Claude does not say it");
 }
 
 #[test]
@@ -202,7 +303,7 @@ fn a_check_is_over_when_no_server_connects_any_more() {
     let servers = with(&answers, |ctx, given, _| check(ctx, given)).unwrap();
     assert_eq!(servers.len(), 1);
     assert_eq!(servers[0].status, McpState::NeedsAuth);
-    let none = with(&[], |ctx, _, _| check(ctx, &|| None));
+    let none = with(&[], |ctx, _, _| check(ctx, &|| Ok(None)));
     assert_eq!(none, Ok(Vec::new()), "no program for a list of nothing");
 }
 
@@ -227,7 +328,7 @@ fn a_cancel_ends_a_program_that_does_not_answer() {
             given,
             cancel: &cancel,
         };
-        assert_eq!(start(ctx, &ask).err(), Some(Failure::Over));
+        assert_eq!(start(ctx, &ask).err(), Some(Failure::Over.into()));
         waiter.join().unwrap();
         let pid = std::fs::read_to_string(dir.join("pid")).unwrap();
         let pid: i32 = pid.trim().parse().unwrap();
