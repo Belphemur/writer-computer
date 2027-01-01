@@ -82,7 +82,17 @@ impl SecretsImportReply {
 /// Why an import that `device` asked for at `began` must not go on, if it must not. Its session ends
 /// with a timeout or a revoke, but not the work it began.
 pub(super) fn over(began: Instant, data_dir: &Path, device: &str) -> Option<IpcError> {
-    if began.elapsed() >= TIMEOUT {
+    over_after(began, TIMEOUT, data_dir, device)
+}
+
+/// [`over`] for a command that has `limit`.
+pub(super) fn over_after(
+    began: Instant,
+    limit: Duration,
+    data_dir: &Path,
+    device: &str,
+) -> Option<IpcError> {
+    if began.elapsed() >= limit {
         return Some(IpcError::new(ErrorCode::Timeout, "the command timed out"));
     }
     match devices::is_paired(data_dir, device) {

@@ -6,6 +6,7 @@
 //! test (`boundary_tests.rs`) exempts exactly these three. Tauri-free, pure. The tier helpers
 //! (`tier_model`) and the launch resolution stay in `subagents.rs`, which names no tool.
 
+use super::mcp_servers::{GivenServer, McpTransport, ServersLaunch};
 use super::mcp_wiring::{Launch, ToolsAdapter, WriterServer};
 use super::roles::{
     backend_name, delegation_sentence, leak_read_tools, offered_roles, role_prompt_on,
@@ -19,6 +20,7 @@ use super::tool_table::{Role, ToolTable};
 use crate::cli::mcp::ToolSpec;
 use crate::managed_skills::{Bundle, UserSkills, PLUGIN_NAME, USER_PLUGIN_NAME};
 use serde_json::{json, Map, Value};
+use std::path::Path;
 use std::sync::OnceLock;
 
 /// The adapter for the `claude` CLI.
@@ -88,6 +90,19 @@ impl ToolsAdapter for ClaudeAdapter {
         Launch::InBand
     }
 
+    /// `--mcp-config <file>`: the servers are added to those the CLI has (probed with 2.1.358,
+    /// `fixtures/k-k08-mcp-config-env.json`, as is where it fills `${NAME}` in).
+    fn launch_servers(&self, servers: &[GivenServer], file: &Path) -> Option<ServersLaunch> {
+        let entries: Map<String, Value> = servers
+            .iter()
+            .map(|s| (s.def.name.clone(), server_entry(s)))
+            .collect();
+        Some(ServersLaunch {
+            text: serde_json::to_string_pretty(&json!({ "mcpServers": entries })).ok()? + "\n",
+            args: vec!["--mcp-config".into(), file.to_str()?.into()],
+        })
+    }
+
     fn read_rules(&self, tools: &[ToolSpec]) -> Vec<String> {
         tools
             .iter()
@@ -95,6 +110,55 @@ impl ToolsAdapter for ClaudeAdapter {
             .map(|t| self.tool_name(t))
             .collect()
     }
+}
+
+/// A server as `--mcp-config` takes it, its values as `${NAME}`.
+fn server_entry(server: &GivenServer) -> Value {
+    let reference = |var: &str| format!("${{{var}}}");
+    let def = &server.def;
+    let kind = match def.transport {
+        McpTransport::Stdio => {
+            return json!({
+                "type": "stdio",
+                "command": def.command,
+                "args": server.args(reference),
+                "env": server.env(reference),
+            })
+        }
+        McpTransport::Http => "http",
+        McpTransport::Sse => "sse",
+    };
+    let mut entry = json!({
+        "type": kind,
+        "url": server.url(reference),
+        "headers": server.headers(reference),
+    });
+    let options = def.oauth.as_ref();
+    let oauth: Map<String, Value> = [
+        (
+            "clientId",
+            options.and_then(|o| o.client_id.clone().map(Value::from)),
+        ),
+        (
+            "callbackPort",
+            options.and_then(|o| o.callback_port.map(Value::from)),
+        ),
+        (
+            "scopes",
+            options.and_then(|o| o.scope.clone().map(Value::from)),
+        ),
+        (
+            "authServerMetadataUrl",
+            options.and_then(|o| o.metadata_url.clone().map(Value::from)),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some((key.to_string(), value?)))
+    .collect();
+    if !oauth.is_empty() {
+        entry["oauth"] = Value::Object(oauth);
+    }
+    entry
 }
 
 /// The `mcp__writer__*` names of every command the registry marks as a read (the same rules that

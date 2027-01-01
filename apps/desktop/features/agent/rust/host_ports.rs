@@ -2,13 +2,19 @@
 //! webview has (the native confirmation of an "Always allow", the socket dispatcher of a window) is
 //! the desktop's own and installed by `mod.rs` after these.
 
+use crate::agent::backend::Backend;
 use crate::agent::gate_source::DiskGateSource;
-use crate::agent::ports::{ApprovalsPort, CredentialsPort, GuidancePort, SettingsPort};
+use crate::agent::mcp_servers;
+use crate::agent::mcp_wiring::Launch;
+use crate::agent::ports::{
+    ApprovalsPort, CredentialsPort, GuidancePort, McpServersPort, SettingsPort,
+};
 use crate::agent::shell_gate::{GateData, GateSource};
 use crate::features::{self, Host, HostKind};
 use crate::plugin_secrets::PluginSecrets;
 use crate::secret_confirm::{self, AnsweredByUser, Confirm};
 use crate::secret_consumers::Consumer;
+use crate::spawn_identity::ChildFiles;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -80,6 +86,42 @@ pub(super) struct Credentials(pub Arc<dyn Host>);
 impl CredentialsPort for Credentials {
     fn injected_env_for(&self, backend: &str) -> Vec<(String, String)> {
         crate::serve::agents::injected_env_for(self.0.secrets(), backend)
+    }
+}
+
+/// [`McpServersPort`] of a headless host: the list and the values a paired desktop sent
+/// (`agent::mcp_servers`), for a backend that takes them at the start of each process.
+pub(super) struct McpServers(pub Arc<dyn Host>);
+
+impl McpServersPort for McpServers {
+    fn launch(
+        &self,
+        backend: &Backend,
+        on: &dyn Fn(&str) -> bool,
+    ) -> Option<(Launch, Vec<(String, String)>)> {
+        let store = mcp_servers::Store::of(&*self.0)?;
+        let failed = || {
+            log::warn!(target: "agent", "agent: a chat starts without its MCP servers: their file could not be written");
+        };
+        let files = ChildFiles::new(store.identity.as_ref(), &store.data_dir)
+            .inspect_err(|_| failed())
+            .ok()?;
+        let name = format!("agent-mcp-{}.json", backend.id);
+        // asked first with none: nothing is read for a backend that has them in its own config
+        backend
+            .mcp()
+            .launch_servers(&[], &files.dir().join(&name))?;
+        let given = store.given(backend.id, on);
+        if given.servers.is_empty() {
+            return None;
+        }
+        let launch = backend
+            .mcp()
+            .launch_servers(&given.servers, &files.dir().join(&name))?;
+        crate::plugins::write_atomic_private(files.dir(), &name, launch.text.as_bytes(), 0o600)
+            .inspect_err(|_| failed())
+            .ok()?;
+        Some((Launch::Argv(launch.args), given.env))
     }
 }
 

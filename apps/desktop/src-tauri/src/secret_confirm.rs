@@ -175,6 +175,42 @@ pub fn send_to_server(
     ask_to(confirm, "Send", message)
 }
 
+/// The MCP servers that go to the paired server `(its name, its address)`, in place of those it has:
+/// `(how many, how many values with them, how many it has)`. Always asked: they carry keys.
+pub fn send_mcp_servers(
+    confirm: &dyn Confirm,
+    (server, address): (&str, &str),
+    (count, values, had): (usize, usize, usize),
+) -> bool {
+    let some = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    let to = format!("{} at {address}", quoted(server));
+    let (yes, message) = match count {
+        0 => (
+            "Remove",
+            format!("Remove every MCP server of this agent from {to}?"),
+        ),
+        _ => {
+            let with = match values {
+                0 => String::new(),
+                n => format!(" with {}", some(n, "value")),
+            };
+            let over = match had {
+                0 => "",
+                _ => " They replace the ones it has.",
+            };
+            let can = "The agent there can read the values.";
+            let can = if values == 0 {
+                String::new()
+            } else {
+                format!(" {can}")
+            };
+            let servers = some(count, "MCP server");
+            ("Send", format!("Send {servers}{with} to {to}?{over}{can}"))
+        }
+    };
+    confirm.confirm("Writer servers", &message, yes)
+}
+
 /// The "Grant" of a request card for a secret that already exists, for the chat's `project`.
 pub fn grant_from_card(
     store: &PluginSecrets,

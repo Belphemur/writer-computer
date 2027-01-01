@@ -629,6 +629,16 @@ mod tests {
                 ]
             );
         }
+        // those of a server's MCP servers take the names of things, and answer none of their values
+        let setup =
+            std::fs::read_to_string(manifest.join("../features/server/rust/mcp_setup.rs")).unwrap();
+        for command in setup.split("#[tauri::command]").skip(1) {
+            let signature = &command[..command.find(" {\n").unwrap()];
+            assert!(!signature.contains("value"), "{signature}");
+        }
+        let shown =
+            &setup[setup.find("pub struct McpAsk").unwrap()..setup.find("struct Key").unwrap()];
+        assert!(!shown.contains("value:") && !shown.contains("args"));
         // the skills cards and form, and a feature's secret in Settings, open the window too
         let skills =
             std::fs::read_to_string(manifest.join("../features/skills/rust/commands.rs")).unwrap();
@@ -714,6 +724,7 @@ mod tests {
             feature: None,
             server: None,
             server_address: None,
+            held: false,
             replaces: false,
         };
         assert_eq!(

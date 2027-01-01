@@ -1377,6 +1377,44 @@ impl PluginSecrets {
         self.remove(key, Who::Feature)
     }
 
+    /// Makes `values` the feature secrets whose key starts with `prefix`, in one write: each is
+    /// stored, and any other is removed. `wanted` is asked last, right before the write (`false`: it
+    /// was not, and nothing is written).
+    pub fn feature_replace(
+        &self,
+        prefix: &str,
+        values: &SecretValues,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<bool, String> {
+        check_feature_key(prefix)?;
+        for (key, value) in &values.0 {
+            if !key.starts_with(prefix) {
+                return Err("EINVAL: a secret of another feature".into());
+            }
+            check_id(key)?;
+            check_value(value)?;
+        }
+        let mut g = self.cache.lock();
+        let mut next = self.loaded(&mut g)?.clone();
+        let before = next.secrets.clone();
+        for key in before.keys().filter(|k| k.starts_with(prefix)) {
+            if !values.0.contains_key(key) {
+                next.forget(key);
+            }
+        }
+        next.secrets.extend(values.0.clone());
+        if next.secrets.len() > MAX_SECRETS && next.secrets.len() > before.len() {
+            return Err(too_many_secrets());
+        }
+        if !wanted() {
+            return Ok(false);
+        }
+        if next.secrets != before {
+            self.commit(&mut g, next)?;
+        }
+        Ok(true)
+    }
+
     /// A secret a server has for itself (`host_secret.rs`): an entry of the store of its own, beside
     /// the document of the user's secrets, so neither the limits of that document nor a write of it
     /// ever touches this one.
@@ -2550,6 +2588,44 @@ mod tests {
         assert_eq!(refused.unwrap_err(), "keychain locked");
         assert_eq!(doc(&f), before);
         assert_eq!(s.load_granted("plugins").unwrap().len(), 0);
+    }
+
+    /// A list of a feature's secrets replaces the one before it in one write, and touches no other
+    /// secret; what cannot be whole, or is no longer wanted, changes nothing.
+    #[test]
+    fn a_features_list_is_replaced_in_one_write_or_not_at_all() {
+        let (s, f) = secrets();
+        s.set("plug", "p").unwrap();
+        for key in ["features.x.a.old", "features.x.a.kept", "features.x.ab.k"] {
+            s.feature_set(key, "before").unwrap();
+        }
+        let before = doc(&f);
+        let list = to_import(&[("features.x.a.kept", "now"), ("features.x.a.new", "n")]);
+        let replace = |values: &SecretValues| s.feature_replace("features.x.a.", values, &|| true);
+
+        assert!(!s
+            .feature_replace("features.x.a.", &list, &|| false)
+            .unwrap());
+        for bad in ["features.x.ab.k", "plug"] {
+            assert!(replace(&to_import(&[("features.x.a.new", "n"), (bad, "evil")])).is_err());
+        }
+        assert!(s.feature_replace("plug", &list, &|| true).is_err());
+        *f.fail_set.lock() = Some("the store is locked".into());
+        assert_eq!(replace(&list).unwrap_err(), "the store is locked");
+        *f.fail_set.lock() = None;
+        assert_eq!(doc(&f), before);
+        assert_eq!(s.feature_get("features.x.a.new").unwrap(), None);
+
+        let writes = *f.sets.lock();
+        assert!(replace(&list).unwrap());
+        assert!(replace(&list).unwrap(), "the same list again");
+        assert_eq!(*f.sets.lock(), writes + 1, "one write");
+        let mut want = before;
+        let secrets = want["secrets"].as_object_mut().unwrap();
+        secrets.remove("features.x.a.old");
+        secrets.insert("features.x.a.kept".into(), "now".into());
+        secrets.insert("features.x.a.new".into(), "n".into());
+        assert_eq!(doc(&f), want, "nothing else changed");
     }
 
     /// What the person saw covers a plan that replaces the same secrets for the same readers, or

@@ -29,6 +29,8 @@ export interface EntryInfo {
   serverAddress: string | null;
   /** A secret of this name is stored: saving replaces it. */
   replaces: boolean;
+  /** Writer keeps the value in memory until the person sends it to that server. */
+  held: boolean;
 }
 
 /** What an import does, by name (Rust `ImportPlan`). */

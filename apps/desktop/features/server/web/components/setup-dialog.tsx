@@ -1,5 +1,5 @@
 // The setup dialog (SPECs/server-mode-spec.md §5.2): Docker target → start and pair → agents →
-// logins → Matrix gateway → done, and for a server that already exists the same steps from Agents
+// logins → MCP servers → Matrix gateway → done, and for a server that already exists the same steps from Agents
 // on. One pending state at a time (a repeated click does nothing), failures show a reason and "Show
 // logs", and closing never waits on an unreachable host.
 import { useCallback, useEffect, useRef, useState } from "react";
@@ -26,6 +26,7 @@ import { ANOTHER_ACTION, BUTTON, INPUT, MUTED } from "../lib/ui";
 import { useUnusedContexts } from "../hooks/use-server-work";
 import { contextMade, contextSettled } from "../stores/server-work-store";
 import { GatewayStep } from "./gateway-step";
+import { McpStep } from "./mcp-step";
 import { RemoteTarget } from "./remote-target";
 import { StartFailure } from "./start-failure";
 import { DataPlace, TargetChoice, UnusedContext, VaultPlace } from "./target-facts";
@@ -35,12 +36,16 @@ const STEPS = [
   "Start and pair",
   "Agents",
   "Logins",
+  "MCP servers",
   "Matrix gateway",
   "Done",
 ] as const;
 /** Where a server that already exists enters the dialog. */
 export const AGENTS_STEP = 2;
-export const GATEWAY_STEP = 4;
+const LOGINS_STEP = 3;
+export const MCP_STEP = 4;
+export const GATEWAY_STEP = 5;
+const DONE_STEP = 6;
 
 type LoginJob = "send" | "token" | `sign-out:${string}`;
 
@@ -843,7 +848,7 @@ export function ServerSetupDialog({
               type="button"
               className={BUTTON}
               data-test="server-agents-next"
-              onClick={() => setStep(3)}
+              onClick={() => setStep(LOGINS_STEP)}
             >
               Next
             </button>
@@ -851,7 +856,7 @@ export function ServerSetupDialog({
         </div>
       )}
 
-      {step === 3 && host && (
+      {step === LOGINS_STEP && host && (
         <div className="space-y-3" data-test="server-step-logins">
           {backends
             .filter((id) => !skipped[id])
@@ -976,7 +981,7 @@ export function ServerSetupDialog({
               type="button"
               className={BUTTON}
               data-test="server-logins-next"
-              onClick={() => setStep(GATEWAY_STEP)}
+              onClick={() => setStep(MCP_STEP)}
             >
               Next
             </button>
@@ -984,21 +989,30 @@ export function ServerSetupDialog({
         </div>
       )}
 
+      {step === MCP_STEP && host && (
+        <McpStep
+          host={host}
+          backends={backends.filter((id) => !skipped[id])}
+          onBack={() => setStep(LOGINS_STEP)}
+          onNext={() => setStep(GATEWAY_STEP)}
+        />
+      )}
+
       {step === GATEWAY_STEP && host && (
         <GatewayStep
           host={host}
           info={info}
-          onBack={() => setStep(3)}
+          onBack={() => setStep(MCP_STEP)}
           onNext={() => {
             // what was read before this step does not know what it changed
             setInfo(null);
             void refreshInfo(host.id);
-            setStep(5);
+            setStep(DONE_STEP);
           }}
         />
       )}
 
-      {step === 5 && host && (
+      {step === DONE_STEP && host && (
         <div className="space-y-3" data-test="server-step-done">
           <p className="text-[13px] text-[var(--text-primary)]">
             {host.name} · {infoError ? "Not connected" : info ? "Connected" : "Connecting…"}

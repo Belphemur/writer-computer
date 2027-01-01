@@ -1386,7 +1386,7 @@ impl Session {
                 gen,
                 session_id,
                 resume: used_resume,
-                launch: &self.with_mcp_denies(launch, &shared),
+                launch: &self.with_mcp_servers(launch, &shared),
             })
         };
         let mut res = start();
@@ -1569,8 +1569,11 @@ impl Session {
 
     /// `launch` with the MCP servers the user switched off denied: read from the settings at each
     /// spawn (a restart included), appended after the user's own `agent.disallowed-tools`. Nothing
-    /// is added while the list is empty, so the argv stays what it was.
-    fn with_mcp_denies<'a>(
+    /// is added while the list is empty, so the argv stays what it was. On a Writer server, the ones a
+    /// desktop gave it are added, less those that are off: a denied server would still start. Their
+    /// values are in this start's environment and in no other child's (`Session::injected_env` is the
+    /// login alone).
+    fn with_mcp_servers<'a>(
         &self,
         launch: &'a LaunchConfig,
         shared: &Shared,
@@ -1579,11 +1582,18 @@ impl Session {
             return std::borrow::Cow::Borrowed(launch);
         };
         let switched = shared.ports.settings().list(&self.label, spec.setting);
-        let denied = Switches::new(&spec, switched).denied();
-        if denied.is_empty() {
+        let switches = Switches::new(&spec, switched);
+        let denied = switches.denied();
+        let port = shared.ports.mcp_servers();
+        let given = port.launch(&self.backend, &|name| switches.on(name));
+        if denied.is_empty() && given.is_none() {
             return std::borrow::Cow::Borrowed(launch);
         }
         let mut with = launch.clone();
+        if let Some((servers, env)) = given {
+            with.mcp_servers = Some(servers);
+            with.injected_env.extend(env);
+        }
         with.settings
             .disallowed_tools
             .extend(denied.iter().map(|k| self.backend.mcp().deny_server(k)));

@@ -12,6 +12,8 @@ import { SecretField } from "./secret-field";
 
 /** Where the value goes, in one line. */
 function where(info: EntryInfo): string {
+  if (info.held)
+    return `Kept until you press Send, then stored on ${info.server} (${info.serverAddress}), for its agent.`;
   if (info.server)
     return `Stored on ${info.server} (${info.serverAddress}), for its agent. Values are never shown.`;
   if (info.agent) {

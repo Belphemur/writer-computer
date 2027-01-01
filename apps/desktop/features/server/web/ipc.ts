@@ -42,6 +42,10 @@ export type GatewayPairingReply = wire.GatewayPairingReply;
 export type GatewayOkReply = wire.GatewayOkReply;
 export type AgentEvent = wire.AgentEvent;
 export type ListedSecret = wire.ListedSecret;
+export type McpSetup = wire.McpSetup;
+export type McpSetupServer = wire.McpSetupServer;
+export type McpAsk = wire.McpAsk;
+export type McpThere = wire.McpThere;
 
 export const hostsList = () => commands.serverHostsList();
 /** The Docker contexts a new server is being set up in, which has no row in `hostsList` yet. */
@@ -81,6 +85,19 @@ export const secretsSendOpen = (id: string) => commands.serverSecretsSendOpen(id
 /** Opens it to import an exported file on the host. */
 export const secretsImportOpen = (id: string) => commands.serverSecretsImportOpen(id);
 export const secretsDelete = (id: string, name: string) => commands.serverSecretsDelete(id, name);
+/** Reads this computer's MCP servers of an agent, and the host's. What was read, and what is typed
+ *  for it, is kept in Rust until `mcpClose`; the answers of these have names and states only. */
+export const mcpRead = (id: string, backend: string) => commands.serverMcpRead(id, backend);
+export const mcpView = (id: string, backend: string) => commands.serverMcpView(id, backend);
+/** Asks the host how each does now. */
+export const mcpCheck = (id: string, backend: string) => commands.serverMcpCheck(id, backend);
+/** Opens the secret-entry window for a value the agent hides. */
+export const mcpEnter = (id: string, backend: string, server: string, name: string) =>
+  commands.serverMcpEnter(id, backend, server, name);
+/** Replaces the host's list. The app asks first; null: the user said no. */
+export const mcpSend = (id: string, backend: string, servers: string[]) =>
+  commands.serverMcpSend(id, backend, servers);
+export const mcpClose = (id: string) => commands.serverMcpClose(id);
 export const forwardLogin = (id: string, backend: string) =>
   commands.serverForwardLogin(id, backend);
 export const loginStart = (id: string, backend: string) => commands.serverLoginStart(id, backend);

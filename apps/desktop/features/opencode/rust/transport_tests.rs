@@ -51,6 +51,7 @@ pub(super) fn launch(mode: AgentPermissionMode) -> LaunchConfig {
         skills: Vec::new(),
         user_skills: None,
         denied_skills: Vec::new(),
+        mcp_servers: None,
         shell_gate: None,
         origin: Default::default(),
         settings: settings(mode),
@@ -3555,6 +3556,7 @@ fn a_switched_on_server_and_a_disabled_one_pass_the_gate() {
     r.h.server.on_switches(Arc::new(|| super::server::Stored {
         mcp_on: vec!["g-a".to_string()],
         providers_off: Vec::new(),
+        ..Default::default()
     }));
     r.start(1, false, "chat").unwrap();
     *r.fake().shared.mcp_reply.lock() = Some(json!({"data": [

@@ -15,6 +15,7 @@
 
 use super::client::{Client, Io, SHORT};
 use super::config::{self, ConfigInput};
+use super::mcp_servers;
 use super::models::OpencodeModel;
 use super::opencode_api as api;
 use super::server::{
@@ -22,6 +23,8 @@ use super::server::{
     CONFIG_HOME_NAME, FOLDER, SHELL_WRAPPER_NAME,
 };
 use crate::agent::binary::{self, Program};
+use crate::agent::mcp_menu::Switches;
+use crate::agent::mcp_servers::{Given, Store};
 use crate::agent::pending_delete::PendingDeletes;
 use crate::agent::{cli_launcher, env};
 use crate::cli::mcp;
@@ -257,17 +260,28 @@ impl Servers {
         let launcher = cli_launcher::dir_for(identity.as_deref(), &app_data);
         let inherit = Arc::clone(&self.env);
         let vault_root = root.to_path_buf();
+        let given = self.given(label);
+        let of_env = Arc::clone(&given);
         let server = OpencodeServer::new(
             io,
             Arc::clone(&self.launcher),
             settings,
-            Box::new(move || inherit(launcher.as_deref(), &vault_root)),
+            Box::new(move || {
+                let mut env = inherit(launcher.as_deref(), &vault_root);
+                env.extend(of_env().env);
+                env
+            }),
         );
         // the user's switches, read at every write of the config (a switch applies at the next one)
         let (host, label) = (Arc::clone(&self.host), label.to_string());
         server.on_switches(Arc::new(move || Stored {
             mcp_on: host_list(&*host, &label, config::MCP_SWITCHES.setting),
             providers_off: host_list(&*host, &label, config::PROVIDERS_OFF_SETTING),
+            mcp_given: given()
+                .servers
+                .iter()
+                .map(|s| (s.def.name.clone(), mcp_servers::entry(s)))
+                .collect(),
         }));
         // the settings page reads the models again when the server says they changed
         let host = Arc::clone(&self.host);
@@ -292,6 +306,33 @@ impl Servers {
             });
         }));
         Ok(server)
+    }
+
+    /// What a desktop gave this server for OpenCode, read at each call; nothing on the desktop.
+    fn given(&self, label: &str) -> Arc<dyn Fn() -> Given + Send + Sync> {
+        if self.kind != HostKind::Host {
+            return Arc::new(Given::default);
+        }
+        let (host, label) = (Arc::clone(&self.host), label.to_string());
+        Arc::new(move || {
+            let Some(store) = Store::of(&*host) else {
+                return Given::default();
+            };
+            let on = host_list(&*host, &label, config::MCP_SWITCHES.setting);
+            let on = Switches::new(&config::MCP_SWITCHES, on);
+            store.given(super::driver::ID, &|name| on.on(name))
+        })
+    }
+
+    /// The MCP servers a desktop gave this server were replaced: the process that has the old values
+    /// ends. Blocking.
+    pub fn mcp_replaced(&self, label: &str) {
+        let entries = self.entries.lock();
+        let server = entries.get(label).map(|e| Arc::clone(&e.server));
+        drop(entries);
+        if let Some(server) = server {
+            server.end_process();
+        }
     }
 
     /// A deleted chat's session: deleted now when this window's server for `root` is up, else

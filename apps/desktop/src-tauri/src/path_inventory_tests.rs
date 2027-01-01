@@ -22,6 +22,7 @@ const CONTENT: Table = &[
         "Writer's own folders (app data, logs, the agents' programs), which a server's agent cannot write (its confinement), or a new private entry of the temporary folder",
         &[
             ("agent/cli_launcher.rs", 3),
+            ("agent/mcp_servers.rs", 2),
             ("agent/mcp_wiring.rs", 1),
             ("agent/model_cache.rs", 4),
             ("agent/pending_delete.rs", 4),
@@ -36,6 +37,7 @@ const CONTENT: Table = &[
             ("control/identity.rs", 5),
             ("control/pairing.rs", 12),
             ("device.rs", 3),
+            ("features/agent/rust/host_ports.rs", 1),
             ("features/gateway/rust/core/store.rs", 6),
             ("host_secret.rs", 3),
             ("features/gateway/rust/matrix/matrix_transport.rs", 18),

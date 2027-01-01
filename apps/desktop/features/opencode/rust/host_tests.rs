@@ -257,6 +257,49 @@ fn a_model_list_starts_it_as_an_agent_of_the_host_and_the_vaults_close_ends_it()
     }
 }
 
+/// The servers a desktop gave the host: in Writer's config by reference, their values in the process's
+/// environment and not in a shell of it; a new list ends the process, so none goes on with the old ones.
+#[test]
+fn it_starts_with_the_servers_a_desktop_gave_the_host() {
+    const SENTINEL: &str = "sentinel-Oc27-header";
+    let (s, program) = served(true);
+    crate::control::devices::add(&s.data, "desk-1", "Desk", "a-token", 1).unwrap();
+    let given = |servers: Value, values: Value| {
+        let args = json!({"backend": "opencode", "servers": servers, "values": values});
+        s.control("mcp.set", args).unwrap()
+    };
+    let notes = json!({
+        "name": "notes", "transport": "http", "address": "https://mcp.example.test",
+        "values": ["header.Authorization"], "enabled": true,
+    });
+    let off = json!({
+        "name": "off one", "transport": "http", "address": "https://off.example.test", "enabled": false,
+    });
+    let value = json!({"server": "notes", "name": "header.Authorization", "value": SENTINEL});
+    given(json!([notes, off]), json!([value]));
+    assert!(!program.was_started(), "a list starts nothing");
+    let (env, _server) = started(&s, &program);
+    let held: Vec<&String> = env
+        .iter()
+        .filter(|(_, v)| v == SENTINEL)
+        .map(|(k, _)| k)
+        .collect();
+    let [name] = held[..] else {
+        panic!("one variable has it: {held:?}");
+    };
+    let text = std::fs::read_to_string(var(&env, "OPENCODE_CONFIG").unwrap()).unwrap();
+    assert!(!text.contains(SENTINEL));
+    let config: Value = serde_json::from_str(&text).unwrap();
+    let servers = &config["mcp"]["servers"];
+    let reference = json!(format!("{{env:{name}}}"));
+    assert_eq!(servers["notes"]["headers"]["Authorization"], reference);
+    assert!(servers.get("off one").is_none() && servers["writer"].is_object());
+    let wrapper = std::fs::read_to_string(var(&env, "SHELL").unwrap()).unwrap();
+    assert!(wrapper.contains(name.as_str()) && !wrapper.contains(SENTINEL));
+    given(json!([]), json!([]));
+    wait_for("the process with the old values ends", || !program.runs());
+}
+
 /// Opens a chat of the gateway on OpenCode; what it says ends in the list.
 fn open_chat(s: &Served, gateway: &HostAgent, model: Option<&str>) -> (String, Said) {
     let (chat, said) = (uuid::Uuid::new_v4().to_string(), Said::default());

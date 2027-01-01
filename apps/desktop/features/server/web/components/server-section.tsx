@@ -1,6 +1,6 @@
 // Settings > Server (SPECs/server-mode-spec.md §5.2): one row per configured host (name, address,
 // status Connected/Offline/Not paired, version, what is wrong with it), "Set up server" and "Connect
-// to a server". Row actions: Configure, Matrix and Secrets (a connected host), Update, Show logs,
+// to a server". Row actions: Configure, MCP servers, Matrix and Secrets (a connected host), Update, Show logs,
 // Stop or Start, Remove (volumes kept unless "Delete volumes" is ticked).
 import { useEffect, useRef, useState } from "react";
 import { errorMessage } from "@/lib/error-message";
@@ -22,7 +22,7 @@ import { useUnusedContexts } from "../hooks/use-server-work";
 import { contextSettled, serverFailures, serverPhases } from "../stores/server-work-store";
 import { ConnectServerDialog } from "./connect-dialog";
 import { HostSecrets } from "./host-secrets";
-import { AGENTS_STEP, GATEWAY_STEP, ServerSetupDialog } from "./setup-dialog";
+import { AGENTS_STEP, GATEWAY_STEP, MCP_STEP, ServerSetupDialog } from "./setup-dialog";
 import { StartFailure } from "./start-failure";
 import { UnusedContext } from "./target-facts";
 import { UpdateRow } from "./update-row";
@@ -363,6 +363,14 @@ export function ServerSection() {
                           onClick={() => setDialog({ kind: "setup", host: h, step: AGENTS_STEP })}
                         >
                           Configure
+                        </button>
+                        <button
+                          type="button"
+                          className={LINK}
+                          data-server-mcp={h.id}
+                          onClick={() => setDialog({ kind: "setup", host: h, step: MCP_STEP })}
+                        >
+                          MCP servers…
                         </button>
                         <button
                           type="button"

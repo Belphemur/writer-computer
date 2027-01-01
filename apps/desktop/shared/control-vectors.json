@@ -141,6 +141,81 @@
       }
     },
     {
+      "name": "call mcp.set",
+      "frame": {
+        "frame": "call",
+        "id": 14,
+        "cmd": "mcp.set",
+        "args": {
+          "backend": "claude",
+          "servers": [
+            {
+              "name": "notes",
+              "transport": "http",
+              "address": "https://mcp.example.test",
+              "values": ["header.Authorization", "path"],
+              "oauth": { "callback_port": 3118 },
+              "enabled": true
+            },
+            {
+              "name": "files",
+              "transport": "stdio",
+              "command": "npx",
+              "values": ["args", "env.FILES_TOKEN"],
+              "enabled": false
+            }
+          ],
+          "values": [
+            { "server": "notes", "name": "header.Authorization", "value": "a header" },
+            { "server": "notes", "name": "path", "value": "/mcp" },
+            { "server": "files", "name": "args", "value": "[\"-y\",\"files-mcp\"]" },
+            { "server": "files", "name": "env.FILES_TOKEN", "value": "a variable" }
+          ]
+        }
+      }
+    },
+    {
+      "name": "call mcp.list",
+      "frame": {
+        "frame": "call",
+        "id": 15,
+        "cmd": "mcp.list",
+        "args": {
+          "backend": "claude",
+          "refresh": true
+        }
+      }
+    },
+    {
+      "name": "reply to mcp.list",
+      "frame": {
+        "frame": "reply",
+        "id": 15,
+        "to": "call",
+        "outcome": {
+          "Ok": {
+            "servers": [
+              {
+                "name": "notes",
+                "transport": "http",
+                "target": "mcp.example.test",
+                "state": "needs-auth",
+                "stored": ["header.Authorization", "path"]
+              },
+              {
+                "name": "files",
+                "transport": "stdio",
+                "target": "npx",
+                "state": "unavailable",
+                "reason": "Not on this server",
+                "stored": ["args", "env.FILES_TOKEN"]
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
       "name": "reply to ask",
       "frame": {
         "frame": "reply",

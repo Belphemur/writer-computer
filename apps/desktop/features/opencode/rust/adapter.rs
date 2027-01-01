@@ -119,6 +119,10 @@ impl ToolsAdapter for OpencodeAdapter {
         )
     }
 
+    fn takes_value(&self, value: &str) -> bool {
+        super::mcp_servers::takes_value(value)
+    }
+
     fn read_rules(&self, tools: &[ToolSpec]) -> Vec<String> {
         tools
             .iter()

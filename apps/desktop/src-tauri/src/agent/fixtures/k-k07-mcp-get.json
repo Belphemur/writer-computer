@@ -1,0 +1,55 @@
+{
+ "question": "K7: claude mcp get",
+ "claude_version": "2.1.358 (Claude Code)",
+ "servers": {
+  "remote": {
+   "exit": 0,
+   "stdout": "remote:\n  Scope: User config (available in all your projects)\n  Status: \u2718 Failed to connect\n  Issue: ECONNREFUSED: Unable to connect. Is the computer able to access the url?\n  Type: http\n  URL: http://127.0.0.1:0/mcp\n  Headers:\n    Auth: [REDACTED]\n    X-Region: eu-west\n    X-Api-Key: ${PROBE_KEY}\n\nTo remove this server, run: claude mcp remove remote -s user\n",
+   "stderr": ""
+  },
+  "events": {
+   "exit": 0,
+   "stdout": "events:\n  Scope: User config (available in all your projects)\n  Status: \u2718 Failed to connect\n  Issue: SSE error: ECONNREFUSED: Unable to connect. Is the computer able to access the url?\n  Type: sse\n  URL: http://127.0.0.1:0/sse\n\nTo remove this server, run: claude mcp remove events -s user\n",
+   "stderr": ""
+  },
+  "query": {
+   "exit": 0,
+   "stdout": "query:\n  Scope: User config (available in all your projects)\n  Status: \u2718 Failed to connect\n  Issue: ECONNREFUSED: TypeError dialing http://127.0.0.1:0[redacted]?api_key=REDACTED&[redacted]=REDACTED (ECONNREFUSED)\n  Type: http\n  URL: http://127.0.0.1:0/mcp?api_key=sentinel-query&team=a\n\nTo remove this server, run: claude mcp remove query -s user\n",
+   "stderr": ""
+  },
+  "signed": {
+   "exit": 0,
+   "stdout": "signed:\n  Scope: User config (available in all your projects)\n  Status: \u2718 Failed to connect\n  Issue: ECONNREFUSED: Unable to connect. Is the computer able to access the url?\n  Type: http\n  URL: http://127.0.0.1:0/mcp\n  OAuth: client_id configured, callback_port 3118\n\nTo remove this server, run: claude mcp remove signed -s user\n",
+   "stderr": ""
+  },
+  "local": {
+   "exit": 0,
+   "stdout": "local:\n  Scope: User config (available in all your projects)\n  Status: - Not checked (folder not trusted; run `claude` here)\n  Type: stdio\n  Command: /usr/bin/node\n  Args: -e process.exit(1) --flag=a b two words --api-key sentinel-arg\n  Environment:\n    API_TOKEN=[REDACTED]\n    LOG_LEVEL=info\n    FROM_ENV=${PROBE_KEY}\n\nTo remove this server, run: claude mcp remove local -s user\n",
+   "stderr": ""
+  },
+  "bare": {
+   "exit": 0,
+   "stdout": "bare:\n  Scope: User config (available in all your projects)\n  Status: - Not checked (folder not trusted; run `claude` here)\n  Type: stdio\n  Command: /usr/bin/node\n\nTo remove this server, run: claude mcp remove bare -s user\n",
+   "stderr": ""
+  },
+  "helper": {
+   "exit": 0,
+   "stdout": "helper:\n  Scope: User config (available in all your projects)\n  Status: \u2718 Failed to connect\n  Issue: ECONNREFUSED: Unable to connect. Is the computer able to access the url?\n  Type: http\n  URL: http://127.0.0.1:0/mcp\n\nTo remove this server, run: claude mcp remove helper -s user\n",
+   "stderr": ""
+  },
+  "off": {
+   "exit": 0,
+   "stdout": "off:\n  Scope: User config (available in all your projects)\n  Status: \u2718 Failed to connect\n  Issue: ECONNREFUSED: Unable to connect. Is the computer able to access the url?\n  Type: http\n  URL: http://127.0.0.1:0/mcp\n  Headers:\n    X-Region: eu-west\n\nTo remove this server, run: claude mcp remove off -s user\n",
+   "stderr": ""
+  },
+  "no-such-server": {
+   "exit": 1,
+   "stdout": "",
+   "stderr": "No MCP server named \"no-such-server\". Configured servers: bare, events, helper, local, off, query, remote, signed\n"
+  }
+ },
+ "list": {
+  "exit": 0,
+  "stdout": "Checking MCP server health\u2026\n\nremote: http://127.0.0.1:0/mcp (HTTP) - \u2718 Failed to connect \u2014 ECONNREFUSED: Unable to connect. Is the computer able to access the url?\nevents: http://127.0.0.1:0/sse (SSE) - \u2718 Failed to connect \u2014 SSE error: ECONNREFUSED: Unable to connect. Is the computer able to access the url?\nquery: http://127.0.0.1:0/mcp?api_key=sentinel-query&team=a (HTTP) - \u2718 Failed to connect \u2014 ECONNREFUSED: TypeError dialing http://127.0.0.1:0[redacted]?api_key=REDACTED&[redacted]=REDACTED (ECONNREFUSED)\nsigned: http://127.0.0.1:0/mcp (HTTP) - \u2718 Failed to connect \u2014 ECONNREFUSED: Unable to connect. Is the computer able to access the url?\nlocal: /usr/bin/node -e process.exit(1) --flag=a b two words --api-key sentinel-arg - - Not checked (folder not trusted; run `claude` here)\nbare: /usr/bin/node - - Not checked (folder not trusted; run `claude` here)\nhelper: http://127.0.0.1:0/mcp (HTTP) - \u2718 Failed to connect \u2014 ECONNREFUSED: Unable to connect. Is the computer able to access the url?\noff: http://127.0.0.1:0/mcp (HTTP) - \u2718 Failed to connect \u2014 ECONNREFUSED: Unable to connect. Is the computer able to access the url?\n\nMCP config diagnostics \u26a0\n\nFor help configuring MCP servers, see: https://code.claude.com/docs/en/mcp\n\n[Has warnings] User config (available in all your projects)\nLocation: <work>/k7/cfg/.claude.json\n \u251c [Warning] [remote] mcpServers.remote: Missing environment variables: PROBE_KEY\n \u2514 [Warning] [local] mcpServers.local: Missing environment variables: PROBE_KEY\n\n"
+ }
+}
