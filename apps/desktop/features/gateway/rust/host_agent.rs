@@ -24,11 +24,18 @@ use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 
+#[derive(Default)]
+struct Opens {
+    chats: HashMap<String, (AgentOpen, AgentSink)>,
+    /// The gateway stopped: no chat is opened any more.
+    stopped: bool,
+}
+
 /// The chats with a room, each with what its room hears.
 pub struct HostAgent {
     host: Arc<dyn Host>,
     points: Points,
-    opens: Mutex<HashMap<String, (AgentOpen, AgentSink)>>,
+    opens: Mutex<Opens>,
     #[cfg(test)]
     pub(crate) shutdowns: std::sync::atomic::AtomicUsize,
 }
@@ -38,7 +45,7 @@ impl HostAgent {
         Self {
             host,
             points,
-            opens: Mutex::new(HashMap::new()),
+            opens: Mutex::default(),
             #[cfg(test)]
             shutdowns: std::sync::atomic::AtomicUsize::new(0),
         }
@@ -62,7 +69,11 @@ impl HostAgent {
     }
 
     fn opened(&self, chat_id: &str) -> Option<AgentOpen> {
-        self.opens.lock().get(chat_id).map(|(open, _)| open.clone())
+        self.opens
+            .lock()
+            .chats
+            .get(chat_id)
+            .map(|(open, _)| open.clone())
     }
 
     fn label(&self, chat_id: &str) -> String {
@@ -77,14 +88,18 @@ impl HostAgent {
         self.shutdowns
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         // taken out first: a send that is on its way sees that its room is gone (`Self::send`)
-        let opens = std::mem::take(&mut *self.opens.lock());
+        let opens = {
+            let mut opens = self.opens.lock();
+            opens.stopped = true;
+            std::mem::take(&mut opens.chats)
+        };
         self.end(opens.into_values().map(|(open, _)| open));
     }
 
     /// The room is gone, as [`Self::shutdown`] leaves it for a send its end did not see.
     #[cfg(test)]
     pub(crate) fn forget_room(&self, chat_id: &str) {
-        self.opens.lock().remove(chat_id);
+        self.opens.lock().chats.remove(chat_id);
     }
 
     /// The window or vault closed: its chats with a room end. The rooms stay.
@@ -92,6 +107,7 @@ impl HostAgent {
         let opens: Vec<AgentOpen> = self
             .opens
             .lock()
+            .chats
             .values()
             .filter(|(open, _)| open.label == label)
             .map(|(open, _)| open.clone())
@@ -170,13 +186,24 @@ fn room_sink(agent: &HostChats, open: &AgentOpen, sink: AgentSink) -> ChatSink {
 impl AgentPort for HostAgent {
     fn open(&self, request: AgentOpen, sink: AgentSink) {
         let kept = (request.clone(), Arc::clone(&sink));
-        self.opens.lock().insert(request.chat_id.clone(), kept);
+        {
+            let mut opens = self.opens.lock();
+            if opens.stopped {
+                return;
+            }
+            opens.chats.insert(request.chat_id.clone(), kept);
+        }
         let Some(agent) = self.running() else {
             return;
         };
         // whether the chat runs or not: a desktop may be the one who starts it
         let hears = room_sink(&agent, &request, Arc::clone(&sink));
         agent.set_sink(&request.chat_id, hears);
+        if self.opened(&request.chat_id).is_none() {
+            // the gateway stopped or the chat was closed before the agent knew of this listener
+            agent.drop_sink(&request.chat_id);
+            return;
+        }
         // one that runs already may have cards that wait
         let open = agent
             .sessions()
@@ -269,7 +296,13 @@ impl AgentPort for HostAgent {
     fn send(&self, chat_id: &str, message: HostMessage) -> Result<Vec<ContextRef>, SendRefused> {
         let closed = || SendRefused::Failed("chat is not open".to_string());
         let agent = self.agent().map_err(SendRefused::Failed)?;
-        let (open, sink) = self.opens.lock().get(chat_id).cloned().ok_or_else(closed)?;
+        let (open, sink) = self
+            .opens
+            .lock()
+            .chats
+            .get(chat_id)
+            .cloned()
+            .ok_or_else(closed)?;
         let saved = agent.send_saving(
             &open,
             SessionOrigin::HostGateway,
@@ -286,7 +319,7 @@ impl AgentPort for HostAgent {
 
     fn close_chat(&self, chat_id: &str) {
         let label = self.label(chat_id);
-        self.opens.lock().remove(chat_id);
+        self.opens.lock().chats.remove(chat_id);
         if let Some(agent) = self.running() {
             agent.close(&label, chat_id);
         }
@@ -354,7 +387,7 @@ impl AgentPort for HostAgent {
         }
         // switched off, nothing can keep the choice in the chat's note: it is not made
         let agent = self.agent()?;
-        let open = self.opens.lock().get_mut(chat_id).map(|(open, _)| {
+        let open = self.opens.lock().chats.get_mut(chat_id).map(|(open, _)| {
             open.model = model.map(str::to_string);
             open.clone()
         });
@@ -371,7 +404,10 @@ impl AgentPort for HostAgent {
         };
         let sessions = agent.sessions();
         let mode = host_permission_mode(&*self.host);
-        let opens: Vec<AgentOpen> = self.opens.lock().values().map(|(o, _)| o.clone()).collect();
+        let opens: Vec<AgentOpen> = {
+            let opens = self.opens.lock();
+            opens.chats.values().map(|(open, _)| open.clone()).collect()
+        };
         for open in opens {
             // a chat without a session starts with the setting
             let mode = sessions.permission_mode_for(&open.root, open.project_path.as_deref(), mode);

@@ -305,7 +305,8 @@ impl GatewayRuntime {
     /// One agent notification: queue it and make sure a worker drains it (issue #121 M3).
     fn on_notification(self: &Arc<Self>, chat: String, n: AgentNotification) {
         self.queue.lock().push_back((chat, n));
-        self.ensure_worker();
+        // whoever tells this may hold the engine, which is not asked then
+        self.start_worker();
     }
 
     /// Git needs the user, or no longer does: what was not said yet is not said then.
@@ -324,7 +325,26 @@ impl GatewayRuntime {
         !self.queue.lock().is_empty() || !self.attention.lock().is_empty()
     }
 
+    /// Start a worker when there is something to do. `inner` is never held while the engine is waited
+    /// for, here and in [`Self::worker_loop`]: who has the engine may have news that needs `inner`.
     fn ensure_worker(self: &Arc<Self>) {
+        let engine = {
+            let inner = self.inner.lock();
+            if inner.stopped || inner.worker_running {
+                return;
+            }
+            inner.engine.clone()
+        };
+        let Some(engine) = engine else {
+            return;
+        };
+        let active = self.has_queued() || engine.lock().wants_worker((self.clock)());
+        if active {
+            self.start_worker();
+        }
+    }
+
+    fn start_worker(self: &Arc<Self>) {
         let (engine, spawner, generation) = {
             let mut inner = self.inner.lock();
             if inner.stopped || inner.worker_running {
@@ -333,13 +353,6 @@ impl GatewayRuntime {
             let Some(engine) = inner.engine.clone() else {
                 return;
             };
-            let active = self.has_queued() || {
-                let mut eng = engine.lock();
-                eng.wants_worker((self.clock)())
-            };
-            if !active {
-                return;
-            }
             inner.worker_running = true;
             inner.worker_generation = inner.worker_generation.wrapping_add(1);
             #[cfg(test)]
@@ -350,6 +363,8 @@ impl GatewayRuntime {
         let spawned = spawner.spawn("gateway-sync", move |token| {
             if let Some(rt) = weak.upgrade() {
                 rt.worker_loop(engine, token, generation);
+                // what came while it was leaving
+                rt.ensure_worker();
             }
         });
         if let Err(e) = spawned {
@@ -442,6 +457,7 @@ impl GatewayRuntime {
             }
             let now = (self.clock)();
             let synced = self.sync_pass_checked(&engine, Some(&token), now);
+            let wants = engine.lock().wants_worker(now);
             let keep = {
                 let mut inner = self.inner.lock();
                 if inner.stopped {
@@ -450,10 +466,7 @@ impl GatewayRuntime {
                     }
                     false
                 } else {
-                    let active = self.has_queued() || {
-                        let mut eng = engine.lock();
-                        eng.wants_worker(now)
-                    };
+                    let active = wants || self.has_queued();
                     if !active && inner.worker_generation == generation {
                         inner.worker_running = false;
                     }
@@ -949,11 +962,16 @@ impl Feature for Gateway {
         rt.ensure_worker();
     }
 
-    fn host_chat_changed(&self, host: &dyn Host, _chat_id: &str) {
+    fn host_chat_changed(&self, host: &dyn Host, chat_id: &str) {
         // the note change was marked as Writer's own write and the watcher observer skipped it;
         // flag the same reconcile the observer sets so the next worker pass mirrors it
-        if let Some(rt) = runtime(host) {
-            rt.reconcile_on_change();
+        let Some(rt) = runtime(host) else {
+            return;
+        };
+        rt.reconcile_on_change();
+        // a chat given to this host is heard before the giver can write to it
+        if let Some(engine) = rt.engine() {
+            engine.lock().note_changed(chat_id);
         }
     }
 }

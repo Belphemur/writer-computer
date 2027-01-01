@@ -281,8 +281,10 @@ pub fn file_word(kind: FileKind) -> &'static str {
     }
 }
 
-/// A message that was written to the chat on a desktop, for who reads the room: its text, and how
-/// many files came with it.
+const REST_IN_NOTE: &str = "The rest is in the chat's note.";
+
+/// A message that was written to the chat on a desktop, for who reads the room: how many files came
+/// with it, and its text. One message of the room: of a longer text it has the beginning.
 pub fn from_desktop(text: &str, files: &[FileKind]) -> String {
     let counted: Vec<String> = [FileKind::Image, FileKind::Document]
         .into_iter()
@@ -290,11 +292,31 @@ pub fn from_desktop(text: &str, files: &[FileKind]) -> String {
         .filter(|(_, count)| *count > 0)
         .map(|(kind, count)| format!("{count} {}", plural(count, file_word(kind))))
         .collect();
-    let counted = counted.join(", ");
-    // a paragraph each: a text can begin with a list or a fence
-    let lines = ["From the desktop:", text.trim(), &counted];
-    let lines: Vec<&str> = lines.into_iter().filter(|l| !l.is_empty()).collect();
-    lines.join("\n\n")
+    let counted = match counted.join(", ") {
+        none if none.is_empty() => none,
+        counted => format!(" ({counted})"),
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return format!("From the desktop{counted}");
+    }
+    // the count goes first and the text is a paragraph: it can begin with a list or a fence, and
+    // leave a fence open
+    let lead = format!("From the desktop{counted}:\n\n");
+    let whole = format!("{lead}{text}");
+    if fits_message(&whole) {
+        return whole;
+    }
+    let mut budget = MAX_MESSAGE_BYTES - lead.len() - REST_IN_NOTE.len() - 2;
+    loop {
+        // a cut closes the fence it falls in
+        let first = split_bodies(text, budget).swap_remove(0);
+        let cut = format!("{lead}{}\n\n{REST_IN_NOTE}", first.trim_end());
+        if fits_message(&cut) {
+            return cut;
+        }
+        budget = budget * 3 / 4;
+    }
 }
 
 /// Cut `s` to at most `max_bytes` UTF-8 bytes, appending `…` when anything was dropped.
@@ -552,23 +574,49 @@ mod tests {
     #[test]
     fn a_desktops_message_is_its_text_and_a_count_of_each_kind_of_file() {
         let (image, pdf) = (FileKind::Image, FileKind::Document);
-        let cases: [(&str, &[FileKind], &str); 5] = [
+        let cases: [(&str, &[FileKind], &str); 6] = [
             ("look", &[], "From the desktop:\n\nlook"),
             (
                 "- a\n- b\n",
                 &[image],
-                "From the desktop:\n\n- a\n- b\n\n1 picture",
+                "From the desktop (1 picture):\n\n- a\n- b",
             ),
-            ("", &[image, image], "From the desktop:\n\n2 pictures"),
-            (" ", &[pdf], "From the desktop:\n\n1 PDF"),
+            ("", &[image, image], "From the desktop (2 pictures)"),
+            (" ", &[pdf], "From the desktop (1 PDF)"),
+            (
+                "```sh\nls",
+                &[image],
+                "From the desktop (1 picture):\n\n```sh\nls",
+            ),
             (
                 "a",
                 &[pdf, image, pdf],
-                "From the desktop:\n\na\n\n1 picture, 2 PDFs",
+                "From the desktop (1 picture, 2 PDFs):\n\na",
             ),
         ];
         for (text, files, says) in cases {
             assert_eq!(from_desktop(text, files), says);
+        }
+    }
+
+    #[test]
+    fn a_long_message_of_a_desktop_is_cut_to_one_that_says_where_the_rest_is() {
+        let megabyte = 1024 * 1024;
+        let cases = [
+            ("one line", "a".repeat(megabyte)),
+            ("lines", "a line\n".repeat(megabyte / 7)),
+            ("a fence", format!("```\n{}", "a\n".repeat(megabyte / 2))),
+            ("wide", "\u{1F331}".repeat(megabyte / 4)),
+            ("escaped", "<&\"*_".repeat(megabyte / 5)),
+        ];
+        for (name, text) in cases {
+            let shown = from_desktop(&text, &[FileKind::Image]);
+            assert!(shown.starts_with("From the desktop (1 picture):\n\n"));
+            assert!(shown.ends_with("\n\nThe rest is in the chat's note."));
+            assert!(shown.len() > 1_000, "{name}: {}", shown.len());
+            let sent = split_message(&shown, MAX_MESSAGE_BYTES);
+            assert_eq!(sent, [shown.as_str()], "{name}");
+            assert_eq!(shown.matches("```").count() % 2, 0, "{name}");
         }
     }
 

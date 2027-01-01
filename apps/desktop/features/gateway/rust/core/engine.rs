@@ -70,7 +70,7 @@ const ANSWER_LOST_LINE: &str =
 const LOOKS_SECRET_LINE: &str = "Not sent to the agent: that looks like a secret. Enter it in \
      Writer, and delete your message here.";
 /// In place of a desktop's message that may hold the value a card asks for: no room gets one.
-const SECRET_NOT_SHOWN: &str = "Not shown here: that looks like a secret.";
+const SECRET_NOT_SHOWN: &str = "Not shown here: it may hold a secret. It is in the chat's note.";
 /// A voice note, a video or a file of another type.
 const NOT_READ_LINE: &str = "Only text, images and PDFs work here.";
 /// A picture in the control room, where no agent reads it.
@@ -981,11 +981,7 @@ impl Engine {
             engine.save_state();
         }
         // before anybody can write to a chat of this run
-        for (chat_id, _, meta) in engine.bound_notes() {
-            if let Some(meta) = meta {
-                engine.hear(&chat_id, &meta);
-            }
-        }
+        engine.hear_rooms();
         Ok(engine)
     }
 
@@ -1600,7 +1596,10 @@ impl Engine {
 
     /// The room read (or can no longer be told) what the last run of the host left behind.
     fn restart_told(&mut self, chat_id: &str) {
-        self.set_running(chat_id, false);
+        // a turn of this run may be under way by now
+        if self.lost_turns.contains(chat_id) {
+            self.set_running(chat_id, false);
+        }
         self.note_unsent_answer(chat_id);
     }
 
@@ -1809,7 +1808,7 @@ impl Engine {
                     && !self.pending_notices.contains_key(&hook.chat_id);
                 if reuse {
                     self.adopt_chat(&hook.chat_id, &hook.sender);
-                    self.ensure_agent_open(&hook.chat_id, &hook.meta);
+                    self.hear(&hook.chat_id, &hook.meta);
                     self.deliver(&hook.control_room, &format!("https://matrix.to/#/{room}"));
                 } else {
                     if let Err(e) = &result {
@@ -2727,6 +2726,8 @@ impl Engine {
         self.sync_mode(now);
         self.rearm_pairing_leaves();
         self.queue_pairing_trusts();
+        // the rooms are heard from here on, not from the worker's next look
+        self.hear_rooms();
     }
 
     /// Record a class-only transport failure on the `gateway.status` error field.
@@ -3899,11 +3900,32 @@ impl Engine {
     }
 
     /// The room of a chat that is this host's hears it from now on, also before anybody in the room
-    /// says something: a desktop can write to the chat first.
+    /// says something: a desktop can write to the chat first. With the bot logged out nobody reads
+    /// the room, and nothing is kept for it.
     fn hear(&mut self, chat_id: &str, meta: &ChatMeta) {
         let ours = meta.owner.as_deref() == Some(self.device_id.as_str());
-        if ours && meta.archived_at.is_none() && !self.pending_notices.contains_key(chat_id) {
+        let told = self.pending_notices.contains_key(chat_id);
+        let logged_in = self.transport.status().logged_in;
+        if logged_in && ours && meta.archived_at.is_none() && !told {
             self.ensure_agent_open(chat_id, meta);
+        }
+    }
+
+    fn hear_rooms(&mut self) {
+        for (chat_id, _, meta) in self.bound_notes() {
+            if let Some(meta) = meta {
+                self.hear(&chat_id, &meta);
+            }
+        }
+    }
+
+    /// A chat's note was changed on this host ([`Self::hear`]).
+    pub fn note_changed(&mut self, chat_id: &str) {
+        if self.state.active_room_of(chat_id).is_none() {
+            return;
+        }
+        if let Ok(meta) = self.note_meta(chat_id) {
+            self.hear(chat_id, &meta);
         }
     }
 
@@ -5146,9 +5168,12 @@ impl Engine {
                 self.run_incoming(now);
             }
             AgentNotification::FromDesktop { text, files } => {
-                if let Some(room) = self.state.active_room_of(chat_id).map(str::to_string) {
+                // logged out it is dropped, or the next login would post all of them at once
+                let logged_in = self.transport.status().logged_in;
+                let room = self.state.active_room_of(chat_id).filter(|_| logged_in);
+                if let Some(room) = room.map(str::to_string) {
                     // an answer that is finished comes before the next question
-                    self.flush_turn(chat_id);
+                    self.flush_all_turns(chat_id);
                     let text = match self.looks_secret(chat_id, &text) {
                         true => SECRET_NOT_SHOWN,
                         false => &text,
@@ -5176,7 +5201,7 @@ impl Engine {
     }
 
     /// Post every finished turn now, without waiting for its changes: the chat is about to be
-    /// stopped or closed.
+    /// stopped or closed, or its next question is shown.
     fn flush_all_turns(&mut self, chat_id: &str) {
         while let Some(turn) = self
             .pending_turns

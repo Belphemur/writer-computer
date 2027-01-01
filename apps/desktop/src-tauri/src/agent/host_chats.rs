@@ -606,6 +606,11 @@ impl HostChats {
         }
     }
 
+    /// Nobody hears the chat any more; it goes on.
+    pub fn drop_sink(&self, chat_id: &str) {
+        self.told.sinks.lock().remove(chat_id);
+    }
+
     /// Whether somebody hears the chat.
     pub fn is_heard(&self, chat_id: &str) -> bool {
         self.told.sinks.lock().contains_key(chat_id)
