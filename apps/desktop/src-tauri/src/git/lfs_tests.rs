@@ -1147,7 +1147,7 @@ fn files_written_from_pointers_are_announced() {
 
 #[test]
 fn lfs_commands_pin_the_remotes_own_server() {
-    use super::transport::lfs_endpoint;
+    let lfs_endpoint = |u: &str| super::remote_url::RemoteUrl::read(u)?.lfs_endpoint();
     assert_eq!(
         lfs_endpoint("https://github.com/me/vault.git").as_deref(),
         Some("https://github.com/me/vault.git/info/lfs")
@@ -1155,6 +1155,11 @@ fn lfs_commands_pin_the_remotes_own_server() {
     assert_eq!(
         lfs_endpoint("https://github.com/me/vault/").as_deref(),
         Some("https://github.com/me/vault.git/info/lfs")
+    );
+    // it is an argument of git's, which every user of the computer can read
+    assert_eq!(
+        lfs_endpoint("https://me:s3cret@forge.test:8443/me/vault.git").as_deref(),
+        Some("https://forge.test:8443/me/vault.git/info/lfs")
     );
     assert_eq!(lfs_endpoint("git@github.com:me/vault.git"), None);
     assert_eq!(lfs_endpoint("file:///tmp/remote.git"), None);

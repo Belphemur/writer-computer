@@ -277,7 +277,79 @@ pub enum HostGitKind {
     Clone,
 }
 
-/// The `git.status` facts. No file path, no title and no URL as it was typed.
+/// How a server reaches its vault's remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "kebab-case")]
+pub enum GitAuth {
+    /// `https` with the stored token.
+    Token,
+    /// SSH with a key the server made.
+    DeployKey,
+    /// SSH with a key file the user mounted.
+    MountedKey,
+}
+
+/// Where a key comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "kebab-case")]
+pub enum GitKeySource {
+    Made,
+    Mounted,
+}
+
+/// What a server's Git does right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostGitStep {
+    Key,
+    HostKey,
+    Read,
+    Write,
+    Sync,
+}
+
+/// The public half of a key. There is no type here for the private one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HostGitKey {
+    pub source: GitKeySource,
+    pub public: String,
+    pub fingerprint: String,
+    /// The forge greeted it as an account's key (a mounted key on GitHub).
+    #[serde(default)]
+    pub opens_account: bool,
+}
+
+/// A key that the remote's host showed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct HostGitHostKey {
+    /// `ED25519`.
+    pub algorithm: String,
+    /// `SHA256:...`.
+    pub fingerprint: String,
+}
+
+/// The SSH setup of a server's vault, from the first `git.ssh.prepare` on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HostGitSsh {
+    /// The address it is for: `git@host:owner/repo.git`, never with a password.
+    pub url: String,
+    pub host: String,
+    pub port: u16,
+    /// The key in use, or the one that is to be.
+    pub key: Option<HostGitKey>,
+    /// One that takes its place once it was seen to read and write.
+    pub next_key: Option<HostGitKey>,
+    /// What the last scan of the host showed, ED25519 first.
+    pub scanned: Vec<HostGitHostKey>,
+    /// The user accepted all of it.
+    pub host_key_accepted: bool,
+    /// The key in use was seen to read and to write.
+    pub verified: bool,
+}
+
+/// The `git.status` facts. No file path, no title and no URL with a login.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HostGitStatus {
@@ -301,14 +373,46 @@ pub struct HostGitStatus {
     /// One line about the vault that needs the user's eye: a clone that is only shown, a folder that
     /// came up empty, ignore rules that keep notes out of versions.
     pub attention: Option<String>,
+    pub auth: Option<GitAuth>,
+    pub ssh: Option<HostGitSsh>,
+    /// The server has an SSH client. `None`: it is too old to know SSH.
+    pub ssh_ready: Option<bool>,
+    /// The user mounted a key file.
+    pub key_file: bool,
+    /// What it does right now, while it says so.
+    pub step: Option<HostGitStep>,
+    /// What `error` is, as `transport::Kind::name`.
+    pub error_kind: Option<String>,
+}
+
+/// The arguments of `git.ssh.prepare`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitSshPrepareArgs {
+    /// `git@host:owner/repo.git` or `ssh://`.
+    pub url: String,
+    pub key: GitKeySource,
+    /// Make another key also when there is one for this repository.
+    #[serde(default)]
+    pub new_key: bool,
+}
+
+impl std::fmt::Debug for GitSshPrepareArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitSshPrepareArgs")
+            .field("url", &"<redacted>")
+            .field("key", &self.key)
+            .field("new_key", &self.new_key)
+            .finish()
+    }
 }
 
 /// The arguments of `git.setup`. The token never travels here: `secrets.put` has it.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GitSetupArgs {
-    /// An `https://` remote without a login in it; absent, the history stays on the server (or the
-    /// remote there is, stays).
+    /// An `https://` remote without a login in it, or an SSH one; absent, the history stays on the
+    /// server (or the remote there is, stays).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// The name and email of the versions; absent, the ones there are stay.
@@ -319,6 +423,13 @@ pub struct GitSetupArgs {
     /// The stored token (`features.git.token`) is for the host of `url`, or of the remote there is.
     #[serde(default)]
     pub token_for_url: bool,
+    /// How the remote is reached; absent, as it is now, or as its address says. (A server from before
+    /// SSH refuses this and the next: they are sent when they say something.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<GitAuth>,
+    /// The fingerprints the user accepted: all of the last scan's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_keys: Vec<String>,
 }
 
 impl std::fmt::Debug for GitSetupArgs {
@@ -328,6 +439,8 @@ impl std::fmt::Debug for GitSetupArgs {
             .field("name", &self.name.as_ref().map(|_| "<redacted>"))
             .field("email", &self.email.as_ref().map(|_| "<redacted>"))
             .field("token_for_url", &self.token_for_url)
+            .field("auth", &self.auth)
+            .field("host_keys", &self.host_keys.len())
             .finish()
     }
 }
@@ -1661,6 +1774,36 @@ mod tests {
         };
         assert!(!error.answered);
         assert_eq!(error.code, ControlErrorCode::Unavailable);
+    }
+
+    #[test]
+    fn the_git_arguments_survive_the_wire() {
+        use crate::ipc::protocol::{from_wire, to_wire};
+        for auth in [GitAuth::Token, GitAuth::DeployKey, GitAuth::MountedKey] {
+            let setup = GitSetupArgs {
+                auth: Some(auth),
+                host_keys: vec!["SHA256:x".into()],
+                ..Default::default()
+            };
+            assert!(from_wire::<GitSetupArgs>(to_wire(&setup).unwrap()) == Ok(setup));
+        }
+        for key in [GitKeySource::Made, GitKeySource::Mounted] {
+            let prepare = GitSshPrepareArgs {
+                url: "git@forge.test:a/b.git".into(),
+                key,
+                new_key: true,
+            };
+            assert!(from_wire::<GitSshPrepareArgs>(to_wire(&prepare).unwrap()) == Ok(prepare));
+        }
+        // a server from before SSH refuses a field it does not know: a token's setup has none
+        let plain = GitSetupArgs {
+            url: Some("https://forge.test/a/b.git".into()),
+            token_for_url: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&plain).unwrap();
+        let fields: Vec<&String> = json.as_object().unwrap().keys().collect();
+        assert_eq!(fields, ["url", "tokenForUrl"]);
     }
 
     #[test]

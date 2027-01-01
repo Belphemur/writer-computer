@@ -27,7 +27,7 @@ use super::message::{Change, Message, Scope};
 use super::repo::{Repo, Share};
 use super::sync::{self, Options, Outcome, Report};
 use super::transport::{self, Transport, TransportError};
-use super::{config_write, ignore, state};
+use super::{config_write, ignore, remote_url, state};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
@@ -125,7 +125,7 @@ pub fn setup(root: &Path, want: &Setup<'_>) -> Result<Next, TransportError> {
     }
     if want.token_for_url {
         let remote = config_write::remote_url(root, transport::REMOTE).map_err(failed)?;
-        let host = remote.as_deref().and_then(transport::https_host);
+        let host = remote.as_deref().and_then(remote_url::https_host);
         state::set_token_host(root, host).map_err(|e| failed(e.into()))?;
     }
     state::set_stopped(root, false).map_err(|e| failed(e.into()))?;
@@ -134,6 +134,32 @@ pub fn setup(root: &Path, want: &Setup<'_>) -> Result<Next, TransportError> {
         true => Next::Clone,
         false => Next::Version,
     })
+}
+
+/// Where a served vault syncs, and the host its token is for.
+#[derive(Debug, Clone)]
+pub struct Route {
+    pub url: String,
+    token_host: Option<String>,
+}
+
+/// The route of the vault at `root`, when it was seen to work: a branch of the remote is known here.
+pub fn route(root: &Path) -> Option<Route> {
+    let url = config_write::remote_url(root, transport::REMOTE).ok()??;
+    let repo = Repo::open(root).ok()??;
+    let branch = repo.head_branch()?;
+    repo.ref_id(&format!("refs/remotes/{}/{branch}", transport::REMOTE))?;
+    Some(Route {
+        url,
+        token_host: state::token_host(root),
+    })
+}
+
+/// Makes `route` the one of the vault again. The caller holds the repository's write lock.
+pub fn restore(root: &Path, route: &Route) -> Result<(), TransportError> {
+    let failed = |e: super::Error| transport::config_error(root, &e);
+    config_write::set_remote(root, transport::REMOTE, &route.url).map_err(failed)?;
+    state::set_token_host(root, route.token_host.clone()).map_err(|e| failed(e.into()))
 }
 
 /// Is there nothing of a user's in the vault: no file but Writer's own `.gitignore` and `.writer`?
@@ -187,10 +213,13 @@ pub fn clone(root: &Path, opts: &Options<'_>) -> Outcome {
 /// [`clone`] of one that a stop of the host cut short ([`state::cloning`]). Nobody is there to set it up
 /// again: without a network it stays a clone under way, for the next try.
 pub fn clone_again(root: &Path, opts: &Options<'_>) -> Outcome {
+    clone_or(root, opts, &passes)
+}
+
+/// Is it a failure that passes by itself, after which a clone under way stays one?
+pub fn passes(kind: transport::Kind) -> bool {
     use transport::Kind::{Cancelled, LocalNetwork, Offline, Timeout};
-    clone_or(root, opts, &|kind| {
-        matches!(kind, Cancelled | Offline | Timeout | LocalNetwork)
-    })
+    matches!(kind, Cancelled | Offline | Timeout | LocalNetwork)
 }
 
 /// `stays`: after which failures what is here stays, and a later try goes on with it.
@@ -258,6 +287,12 @@ fn cloned(root: &Path, device: &str) -> super::Result<()> {
         repo.commit(&[rules], &message)?;
     }
     Ok(())
+}
+
+/// Takes the setup of a clone back that did not get as far as writing anything: its remote cannot be
+/// read, or not written to.
+pub fn not_cloned(root: &Path) -> std::io::Result<()> {
+    undo(root, &[])
 }
 
 /// Takes a clone that failed back: the files it wrote (`written`: one that was there already, with the
@@ -357,7 +392,9 @@ pub fn attention(root: &Path, kept_out: usize) -> Option<String> {
         return None;
     }
     if !at.exists() {
-        return Some("Version history is not set up: set it up again".into());
+        // a deploy key can be there before the history is
+        let line = "Version history is not set up: set it up again";
+        return (!super::ssh::waiting(root)).then(|| line.into());
     }
     if state::emptied(root) {
         return Some("The vault folder is empty: mount it, or set up again to restore it".into());

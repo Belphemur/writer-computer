@@ -1,7 +1,7 @@
-// The setup dialog (SPECs/server-mode-spec.md §5.2): Docker target → start and pair → agents →
+// The setup dialog (SPECs/server-mode-spec.md §5.2): Docker target → start and pair → Git → agents →
 // logins → Matrix gateway → done, and for a server that already exists the same steps from Agents
-// on. One pending state at a time (a repeated click does nothing), failures show a reason and "Show
-// logs", and closing never waits on an unreachable host.
+// (or the one its row names) on. One pending state at a time (a repeated click does nothing),
+// failures show a reason and "Show logs", and closing never waits on an unreachable host.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MODAL_PANEL, ModalShell } from "@/components/modal-shell";
 import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdown";
@@ -26,6 +26,7 @@ import { ANOTHER_ACTION, BUTTON, INPUT, MUTED } from "../lib/ui";
 import { useUnusedContexts } from "../hooks/use-server-work";
 import { contextMade, contextSettled } from "../stores/server-work-store";
 import { GatewayStep } from "./gateway-step";
+import { GitStep } from "./git-step";
 import { RemoteTarget } from "./remote-target";
 import { StartFailure } from "./start-failure";
 import { DataPlace, TargetChoice, UnusedContext, VaultPlace } from "./target-facts";
@@ -33,14 +34,19 @@ import { DataPlace, TargetChoice, UnusedContext, VaultPlace } from "./target-fac
 const STEPS = [
   "Docker target",
   "Start and pair",
+  "Git",
   "Agents",
   "Logins",
   "Matrix gateway",
   "Done",
 ] as const;
+const at = (name: (typeof STEPS)[number]) => STEPS.indexOf(name);
 /** Where a server that already exists enters the dialog. */
-export const AGENTS_STEP = 2;
-export const GATEWAY_STEP = 4;
+export const GIT_STEP = at("Git");
+export const AGENTS_STEP = at("Agents");
+const LOGINS_STEP = at("Logins");
+export const GATEWAY_STEP = at("Matrix gateway");
+const DONE_STEP = at("Done");
 
 type LoginJob = "send" | "token" | `sign-out:${string}`;
 
@@ -262,7 +268,7 @@ export function ServerSetupDialog({
       }
       contextSettled(target);
       setHost(record);
-      setStep(AGENTS_STEP);
+      setStep(GIT_STEP);
       onHostsChanged?.();
       await refreshInfo(record.id);
     } catch (e) {
@@ -779,7 +785,11 @@ export function ServerSetupDialog({
         </div>
       )}
 
-      {step === 2 && host && (
+      {step === GIT_STEP && host && (
+        <GitStep host={host} onNext={() => setStep(AGENTS_STEP)} onClose={onClose} />
+      )}
+
+      {step === AGENTS_STEP && host && (
         <div className="space-y-3" data-test="server-step-agents">
           {infoError && (
             <p role="alert" className="text-[13px]">
@@ -843,7 +853,7 @@ export function ServerSetupDialog({
               type="button"
               className={BUTTON}
               data-test="server-agents-next"
-              onClick={() => setStep(3)}
+              onClick={() => setStep(LOGINS_STEP)}
             >
               Next
             </button>
@@ -851,7 +861,7 @@ export function ServerSetupDialog({
         </div>
       )}
 
-      {step === 3 && host && (
+      {step === LOGINS_STEP && host && (
         <div className="space-y-3" data-test="server-step-logins">
           {backends
             .filter((id) => !skipped[id])
@@ -988,17 +998,17 @@ export function ServerSetupDialog({
         <GatewayStep
           host={host}
           info={info}
-          onBack={() => setStep(3)}
+          onBack={() => setStep(LOGINS_STEP)}
           onNext={() => {
             // what was read before this step does not know what it changed
             setInfo(null);
             void refreshInfo(host.id);
-            setStep(5);
+            setStep(DONE_STEP);
           }}
         />
       )}
 
-      {step === 5 && host && (
+      {step === DONE_STEP && host && (
         <div className="space-y-3" data-test="server-step-done">
           <p className="text-[13px] text-[var(--text-primary)]">
             {host.name} · {infoError ? "Not connected" : info ? "Connected" : "Connecting…"}

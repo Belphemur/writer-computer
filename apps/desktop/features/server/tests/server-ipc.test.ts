@@ -28,6 +28,7 @@ const message = {
   files: ["a.png"],
   again: false,
 };
+const gitSetup = { auth: "deploy-key" as const, hostKeys: ["SHA256:x"] };
 const machine = { host: "homeserver", user: "me", port: 22, name: "homeserver" };
 
 describeFeatureIpc({
@@ -208,6 +209,40 @@ describeFeatureIpc({
       call: () => ipc.gatewayStatus("h1"),
       args: { hostId: "h1" },
     },
+    server_git_defaults: {
+      call: () => ipc.gitDefaults("git@github.com:ada/notes.git"),
+      args: { url: "git@github.com:ada/notes.git" },
+    },
+    server_git_view: { call: () => ipc.gitView("h1"), args: { id: "h1" } },
+    server_git_prepare: {
+      call: () => ipc.gitPrepare("h1", "git@github.com:ada/notes.git", "made", true, false),
+      args: {
+        id: "h1",
+        url: "git@github.com:ada/notes.git",
+        key: "made",
+        newKey: true,
+        chosen: false,
+      },
+    },
+    server_git_setup: {
+      call: () => ipc.gitSetup("h1", gitSetup),
+      args: { id: "h1", setup: gitSetup },
+    },
+    server_git_sync: { call: () => ipc.gitSync("h1"), args: { id: "h1" } },
+    server_git_can_add: { call: () => ipc.gitCanAdd("h1"), args: { id: "h1" } },
+    server_git_key_add: {
+      call: () => ipc.gitKeyAdd("h1", "git@github.com:ada/notes.git", "ssh-ed25519 AAAA"),
+      args: { id: "h1", url: "git@github.com:ada/notes.git", publicKey: "ssh-ed25519 AAAA" },
+    },
+    server_git_tidy: {
+      call: () => ipc.gitTidy("h1", ["ssh-ed25519 AAAA"]),
+      args: { id: "h1", dismissed: ["ssh-ed25519 AAAA"] },
+    },
+    server_git_keys_left: {
+      call: () => ipc.gitKeysLeft(["ssh-ed25519 AAAA"]),
+      args: { dismissed: ["ssh-ed25519 AAAA"] },
+    },
+    server_git_remove: { call: () => ipc.gitRemove("h1"), args: { id: "h1" } },
     server_gateway_verification_accept: {
       call: () => ipc.gatewayVerificationAccept("h1", "flow-1"),
       args: { hostId: "h1", flowId: "flow-1" },

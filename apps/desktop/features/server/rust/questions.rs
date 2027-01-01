@@ -2,7 +2,7 @@
 //! let another server take a known one's place, or take one off this computer: its name would be
 //! free for another one. The page cannot answer these for them.
 
-use super::store::{HostRecord, WaitingChats};
+use super::store::{DeployKey, HostRecord, WaitingChats};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Question {
@@ -10,6 +10,73 @@ pub(crate) struct Question {
     pub message: String,
     /// The confirming button: what it does.
     pub yes: &'static str,
+}
+
+impl Question {
+    /// Says too that the deploy keys Writer added for the server go.
+    pub(super) fn with_keys(mut self, keys: &[DeployKey]) -> Self {
+        let mut sites: Vec<&str> = Vec::new();
+        for key in keys.iter().filter(|k| k.title.is_some()) {
+            if !sites.contains(&key.site.as_str()) {
+                sites.push(&key.site);
+            }
+        }
+        if !sites.is_empty() {
+            let on = sites.join(" and ");
+            self.message
+                .push_str(&format!(" Its deploy key on {on} is removed too."));
+        }
+        self
+    }
+}
+
+/// `keys`: every one of the host's that `site` does not publish, as `RSA SHA256:...`.
+pub(super) fn trust_host_key(site: &str, host: &str, keys: &[String]) -> Question {
+    let these = match keys.len() {
+        1 => "This is not a key",
+        _ => "These are not keys",
+    };
+    Question {
+        title: "Trust it anyway?",
+        yes: "Trust",
+        message: format!(
+            "{these} {site} publishes: {host}, {}. Something between the server and {site} may be answering. The server would send the notes to it.",
+            keys.join(", ")
+        ),
+    }
+}
+
+/// `repo`: `owner/repo`.
+pub(super) fn add_key(host: &HostRecord, repo: &str, site: &str) -> Question {
+    Question {
+        title: "Add a write key?",
+        yes: "Add",
+        message: format!(
+            "Add a write key to {repo} on {site}? \u{201c}{}\u{201d} can then read and change that repository.",
+            host.name
+        ),
+    }
+}
+
+pub(super) fn remove_remote(host: &HostRecord, remote: Option<&str>) -> Question {
+    let Some(remote) = remote else {
+        return Question {
+            title: "Forget this deploy key?",
+            yes: "Forget",
+            message: format!(
+                "\u{201c}{}\u{201d} forgets its key. Its notes and versions stay on the server.",
+                host.name
+            ),
+        };
+    };
+    Question {
+        title: "Remove this remote?",
+        yes: "Remove",
+        message: format!(
+            "\u{201c}{}\u{201d} stops syncing from {remote}. Its notes and versions stay on the server.",
+            host.name
+        ),
+    }
 }
 
 /// What is behind the container name of a record. Only a container that says it is the record's own

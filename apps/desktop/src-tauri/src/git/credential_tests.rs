@@ -6,7 +6,8 @@ use crate::features::scope::Spawner;
 use crate::git::forge;
 use crate::git::forgejo::FORGE as FJ;
 use crate::git::github::FORGE as GH;
-use crate::git::transport::{self, Exec, Helper, REMOTE};
+use crate::git::remote_url;
+use crate::git::transport::{Exec, Helper, REMOTE};
 use std::io::Cursor;
 use std::path::PathBuf;
 
@@ -70,10 +71,10 @@ fn the_token_answers_only_the_host_it_was_saved_for() {
     // no recorded host: no answer at all
     assert_eq!(ask(("token", None, "get"), GITHUB, Some(PLANTED), None), "");
     assert_eq!(
-        transport::https_host("https://me@GitHub.com:443/o/r.git").as_deref(),
+        remote_url::https_host("https://me@GitHub.com:443/o/r.git").as_deref(),
         Some("github.com:443")
     );
-    assert_eq!(transport::https_host("git@github.com:o/r.git"), None);
+    assert_eq!(remote_url::https_host("git@github.com:o/r.git"), None);
 }
 
 #[test]

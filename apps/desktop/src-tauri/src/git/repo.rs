@@ -599,6 +599,34 @@ fn rel_of(p: &BStr) -> String {
     p.to_str_lossy().into_owned()
 }
 
+/// Who commits outside of any repository: the user's own configuration, without what only holds for
+/// one folder (`includeIf`). `None` when it does not say.
+pub fn global_identity() -> Option<Identity> {
+    let config = global_config()?;
+    let text = |keys: [&str; 2]| {
+        let found = keys.into_iter().find_map(|key| config.string(key));
+        found
+            .map(|v| v.to_str_lossy().trim().to_string())
+            .filter(|v| !v.is_empty())
+    };
+    Some(Identity {
+        name: text(["author.name", "user.name"])?,
+        email: text(["author.email", "user.email"])?,
+    })
+}
+
+fn global_config() -> Option<gix::config::File> {
+    // (a test reads the file it names, never the user's: as for a repository)
+    #[cfg(test)]
+    if ISOLATED.with(|i| i.get()) {
+        let global =
+            TEST_EXEC.with(|e| e.borrow().as_ref().and_then(|x| x.var("GIT_CONFIG_GLOBAL")));
+        let source = gix::config::Source::User;
+        return gix::config::File::from_path_no_includes(global?.into(), source).ok();
+    }
+    gix::config::File::from_globals().ok()
+}
+
 impl Repo {
     /// The repository whose working tree is exactly `root` (never one above it), if there is one.
     pub fn open(root: &Path) -> Result<Option<Repo>> {
@@ -2546,6 +2574,19 @@ impl Repo {
             commit = self.sign_commit(exec, commit)?;
         }
         Ok(self.repo.write_object(&commit).map_err(git)?.to_string())
+    }
+
+    /// A commit of nothing, with no parent, that nothing refers to: what a check of the remote says it
+    /// would push (`Transport::check_access`).
+    pub fn write_empty_commit(&self) -> Result<String> {
+        let nobody = Sig {
+            name: "Writer".into(),
+            email: "writer@localhost".into(),
+            seconds: 0,
+            offset: 0,
+        };
+        let tree = self.write_tree(None, &[])?;
+        self.write_commit(None, &tree, &[], b"access check", &nobody, &nobody)
     }
 
     /// The unsigned commit object for `tree` with `parents`, as written to the object database.
