@@ -1729,17 +1729,14 @@ fn a_token_entered_during_the_check_of_another_waits_for_its_own() {
     const SECOND: &str = "token-typed-meanwhile";
     for (end, in_use) in [(REFUSED, TOKEN), ("return 0", FIRST)] {
         let r = with_a_working_token();
-        let (asked, go) = (r.s.dir.path().join("asked"), r.s.dir.path().join("go"));
-        let held = format!(
-            "touch '{}'; while [ ! -e '{}' ]; do sleep 0.05; done; {end}",
-            asked.display(),
-            go.display()
-        );
+        let asked = r.s.dir.path().join("asked");
+        let gate = test_script::Gate::new(r.s.dir.path().join("go"));
+        let held = format!(": > '{}'; {}; {end}", asked.display(), gate.wait());
         r.put("token-next", FIRST);
         r.play(&r.asks("forge.test", &held));
         r.hangs(json!({"url":URL,"tokenForUrl":true}), || asked.exists());
         r.put("token-next", SECOND);
-        std::fs::write(&go, "").unwrap();
+        gate.open();
         r.settled();
         let got = r.answer();
         assert!(got.contains(FIRST) && !got.contains(SECOND), "{got}");

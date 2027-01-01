@@ -21,12 +21,25 @@ was a stacked pull request with one blind review, squashed into the phase branch
 | 17    | the room's line for a desktop message                           | #146 | `c790d4a4` |
 | 18    | A the list of MCP servers                                       | #145 | `d0f8e38e` |
 | 18    | B the sign-in to them                                           | #148 | `0960cbe2` |
+| 17    | one download that Writer bounds, for a room's pictures and PDFs | #149 | `9e7ff987` |
+| 15    | a server's lasting tool approvals in Writer's own store         | #150 | `305f99c6` |
+| all   | the review threads of #134, the rulings, the container proof    | #151 | see the PR |
 
 **Not built:** syncing a mounted folder that is already a clone; "Key file" in the setup dialog; a list of the
 approvals a server keeps; free text from a followed pane; the room's line when an MCP server needs a sign-in;
 pictures the bot posts. **What differs from the plan below:** `/data/agents/shared` and the settings snapshot
 stay, and no `ssh-agent` runs ([decision](../../../../docs/decisions/2027-01-01-hand-a-servers-deploy-key-to-git-in-memory-with-no-ssh-agent.md)).
 The rest of what was decided on the way is in the dated notes of each ADR.
+
+**#150 was decided in auto mode, the maintainer has not reviewed it yet:** an "Always" for a tool that is no shell
+command is kept by project in the server's secret store, and the agent is told "once"; agents on a server cannot
+write Claude's settings files any more; rules saved there before stay in force
+([decision](../../../../docs/decisions/2027-01-01-keep-a-servers-lasting-tool-approvals-in-writers-store-never-in-the-agents-settings-file.md)).
+
+**Open beside it: #152** (`fix/p15-7-tool-writes-author`), what Writer's own tools write in a turn belongs to the turn.
+The container proof found the bug, and the desktop has it too. Its review refused the first fix: the Undo could
+delete a moved image, or a note renamed by case only. It lands on its own after #134, once a move is recorded as a
+move and undone by renaming back. Never merge it with #134 to save a round.
 
 **Lessons:**
 
@@ -35,13 +48,19 @@ The rest of what was decided on the way is in the dated notes of each ADR.
    and lands in one integration pass at the end.
 2. **The gates after every merge include the whole-tree scan tests** (`host_env::`, `path_inventory`, `every_`,
    `no_other`, `_is_listed`), not only the modules the lane touched: two lanes that are green alone break a scan
-   together.
+   together. **A lane's own gate runs every test that scans the sources too, and finds them by what they do, not by
+   a name filter:** CI failed three times on a scan that the filter had missed (`host_env`, `path_inventory`, and
+   `test_script::tests::no_fake_polls_with_sleep`). Search for the tests that reach `CARGO_MANIFEST_DIR` and read
+   `.rs` files, through their helpers as well, and check that those three are in the list.
 3. **Merge only on a "CI gate" check that exists and is green.** A head with no check yet is not a green one.
 4. **The blind review is not a formality:** it found a NO-LAND in three of the last five lanes (#144 an agent's own
    Python ran with the user's secrets, #145 a new key went to an old address, #148 a stored sign-in was erased
    without asking). A fix pass made after the review has been read by nobody: name it for the whole-branch review.
 5. **Two lanes that are each right can open a hole together** (one user and an `ssh-agent`: #138 and #136, closed by
    #147). Look at the security table of each ADR again once both are in.
+6. **A fix that gives Undo to a new kind of change gets its data-loss review first,** before its other tests, docs or
+   polish. Undo writes and deletes the user's files: for every operation it now covers (create, move, rename by case
+   only, a file that is no text) say what Undo does, and prove with a test that the content is still there (#152).
 
 # The lane plan of phase 15 (2026-12-31)
 

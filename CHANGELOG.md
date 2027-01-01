@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Writer server: a picture or PDF from a Matrix room is fetched with one request that Writer cuts at 20 MB and at its time limit, so a homeserver cannot send more than that.
+- Writer server: "Always" for a tool that is not a shell command is kept in the server's own secret store, as the rule its card showed, and the next request it covers has no card. Agents on a server can no longer edit Claude Code's settings files.
+- Writer server: Linux 6.18 is the oldest supported kernel; a server on an older one says so in its row. The row also says when the agents' confinement leaves the secret store's key agent reachable.
+- Writer server: the container restarts when its secret store ends, in place of running on without secrets, and does not start when its secrets folder is also visible in the vault or the data folder through a mount.
+- Writer server: a new Git token is forgotten only when the remote refuses its login; any other failure keeps it for another try.
 - Writer server: approval cards of a chat on a server are shown in its Matrix room, answered with a reaction, and in the desktop pane that follows the chat. The first answer wins, and a card waits until you answer: it no longer expires. The setting `gateway.approval-timeout` is gone.
 - Writer server: an agent on a server can create and change skills, run Python online or with secrets, and ask for a secret. It waits for your answer.
 - Writer server: write to a chat that runs on your server from the desktop, with images and PDFs, without taking it over. Stop works there too. The chat's Matrix room shows what you wrote, with the number of pictures and PDFs; a long message is shortened and points to the chat's note.

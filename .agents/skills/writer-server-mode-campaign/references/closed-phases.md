@@ -46,9 +46,10 @@ Moved out of `SKILL.md` on 2027-01-01: what the owner asked for, the rulings and
 
 ## Owner rulings of 2027-01-01 (phases 15 to 18, given while #134 landed)
 
-- **An official SDK crate may be named directly.** "Approved we need it any official SDK is fine": `matrix-sdk-base` for the bounded picture download (phase 17, a lane of its own).
+- **An official SDK crate may be named directly.** "Approved we need it any official SDK is fine": `matrix-sdk-base` for the bounded picture download (phase 17, built in #149).
 - **bubblewrap is the default on a server, Landlock the fallback.** "Keep Landlock as a fallback with a warning, as today, and accept the gpg-agent reach there. It's okay this way." The row says it: `confined (Landlock, the secret store's key agent is reachable)`.
 - **A desktop may write in a chat it follows without taking it over** (what is built).
 - **The oldest supported kernel is Linux 6.18**, the newest long-term one. One source: `platform::KERNEL_FLOOR`. Decided in auto mode, review: an older kernel is said in the server's row and nothing is refused. No proof is owed for older kernels; the code that degrades on them stays.
 - **Secrets on a server are global.** "Secret is global as it is today for the server mode." That confirms what is built, and nothing was changed: the desktop's projects play no part, a new secret is for every project of the server, and a replaced one keeps the projects it was kept to there.
-- Still open for the owner: where a lasting yes for a tool that is no shell command is kept (an agent can edit `.claude/settings.local.json`), and whether the question before a send is too long.
+- Decided in auto mode, review: a lasting yes for a tool that is no shell command is kept in the server's secret store, never in the agent's settings file (#150, ADR `docs/decisions/2027-01-01-keep-a-servers-lasting-tool-approvals-in-writers-store-never-in-the-agents-settings-file.md`).
+- Still open for the owner: whether the question before a send is too long.
