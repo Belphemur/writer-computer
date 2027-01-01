@@ -20,6 +20,8 @@ pub const SHORT: Duration = crate::control::commands::DEFAULT_CALL_TIMEOUT;
 pub const HOST_INFO: Duration = crate::serve::agents::STATUS_CALL_TIMEOUT;
 /// `credentials.put`: the host descriptor's own deadline (auth import plus the store write).
 pub const CREDENTIALS_PUT: Duration = crate::serve::agents::CREDENTIALS_PUT_TIMEOUT;
+/// `secrets.import`: the host descriptor's own deadline.
+pub const SECRETS_IMPORT: Duration = crate::control::secrets_import::TIMEOUT;
 /// `agents.install` / `agents.update`: the host descriptor's own deadline (installer, probes and
 /// auth import).
 pub const INSTALL: Duration = crate::serve::agents::INSTALL_CALL_TIMEOUT;

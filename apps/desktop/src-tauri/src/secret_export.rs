@@ -136,6 +136,17 @@ impl Password {
         }
         Ok(password)
     }
+
+    /// The password of a file that is made to be opened by a server right away: 32 random bytes that
+    /// nobody types or sees, made for each send.
+    pub fn one_time() -> Result<Self, Error> {
+        Ok(Self(STANDARD.encode(random::<32>()?)))
+    }
+
+    /// Its text, for the one caller that hands it to the server that opens the file.
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
 }
 
 impl std::fmt::Debug for Password {
@@ -289,7 +300,10 @@ fn unverified<'a>(line: &'a [u8], second: &[u8]) -> Option<Unverified<'a>> {
     })
 }
 
-fn random() -> Result<[u8; 16], Error> {
+fn random<const N: usize>() -> Result<[u8; N], Error>
+where
+    [u8; N]: Generate,
+{
     Generate::try_generate().map_err(|_| Error::NoRandomness)
 }
 
@@ -368,6 +382,18 @@ pub(crate) fn seal_cheaply(secrets: &SecretValues, password: &Password) -> Strin
     .unwrap()
 }
 
+/// A file somebody made by hand: the right password over any text, which [`seal`] may refuse.
+#[cfg(test)]
+pub(crate) fn sealed_by_hand(text: &str, password: &Password) -> String {
+    let one = SecretValues([("A".to_string(), "1".to_string())].into());
+    let file = seal_cheaply(&one, password);
+    let header = file.split_once('\n').unwrap().0;
+    let read = read(file.as_bytes()).unwrap();
+    let key = derive(password, &read.salt, read.params).unwrap();
+    let sealed = encrypt(&key, &read.nonce, header.as_bytes(), text.as_bytes()).unwrap();
+    format!("{header}\n{}", STANDARD.encode(sealed))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -396,20 +422,6 @@ mod tests {
 
     fn opened(file: impl AsRef<[u8]>, password: &str) -> Result<BTreeMap<String, String>, Error> {
         open(file.as_ref(), &Password::typed(password)).map(|s| s.0)
-    }
-
-    /// A file somebody made by hand: the right password over any header and any text.
-    fn by_hand(header: &str, text: &str) -> String {
-        let file = format!("{header}\n");
-        let read = read(file.as_bytes()).unwrap();
-        let key = derive(&Password::typed(PASSWORD), &read.salt, read.params);
-        let sealed = encrypt(
-            &key.unwrap(),
-            &read.nonce,
-            header.as_bytes(),
-            text.as_bytes(),
-        );
-        format!("{header}\n{}", STANDARD.encode(sealed.unwrap()))
     }
 
     fn vectors() -> serde_json::Value {
@@ -635,8 +647,7 @@ mod tests {
     /// Writer never writes such a file; somebody who knows the password could.
     #[test]
     fn a_file_made_by_hand_with_what_no_store_takes_is_refused() {
-        let file = cheap(&values(&[("A", "1")]), PASSWORD);
-        let header = file.split_once('\n').unwrap().0;
+        let by_hand = |text: &str| sealed_by_hand(text, &Password::typed(PASSWORD));
         let one =
             |name: &str, value: &str| serde_json::json!({ "secrets": { name: value } }).to_string();
         let many: BTreeMap<String, &str> = (0..257).map(|i| (format!("K{i}"), "v")).collect();
@@ -651,14 +662,11 @@ mod tests {
             r#"{"secrets":{"A":1}}"#.to_string(),
             "not json".to_string(),
         ] {
-            let error = opened(by_hand(header, &text), PASSWORD).unwrap_err();
+            let error = opened(by_hand(&text), PASSWORD).unwrap_err();
             assert_eq!(error, DAMAGED, "{text:.60}");
         }
         // the same way of making one opens when what it holds is right
-        assert_eq!(
-            opened(by_hand(header, &one("A", "1")), PASSWORD).unwrap()["A"],
-            "1"
-        );
+        assert_eq!(opened(by_hand(&one("A", "1")), PASSWORD).unwrap()["A"], "1");
     }
 
     #[test]
@@ -695,6 +703,20 @@ mod tests {
             Error::PasswordsDiffer
         );
         assert!(Error::PasswordTooShort.to_string().contains("12"));
+    }
+
+    /// Made for each send, from as many random bytes as the key has, and good for a file.
+    #[test]
+    fn a_one_time_password_is_another_one_each_time() {
+        let all: std::collections::BTreeSet<String> = (0..64)
+            .map(|_| Password::one_time().unwrap().expose().to_string())
+            .collect();
+        assert_eq!(all.len(), 64);
+        for one in all {
+            assert_eq!(STANDARD.decode(&one).unwrap().len(), 32);
+            assert!(!format!("{:?}", Password::typed(&one)).contains(&one));
+            assert_eq!(Password::typed(&one).expose(), one, "NFC leaves it");
+        }
     }
 
     #[test]

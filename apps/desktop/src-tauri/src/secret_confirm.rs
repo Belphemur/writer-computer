@@ -129,6 +129,30 @@ pub fn replace_values(confirm: &dyn Confirm, names: &[String]) -> Result<(), Str
     ask_to(confirm, "Replace", message)
 }
 
+/// Secrets that go to the paired server `server`: `count` of them, of which `replaced` have a value
+/// there. Always asked: its agent may use them.
+pub fn send_to_server(
+    confirm: &dyn Confirm,
+    server: &str,
+    count: usize,
+    replaced: usize,
+) -> Result<(), String> {
+    let (secrets, them) = match count {
+        1 => ("1 secret".to_string(), "it"),
+        n => (format!("{n} secrets"), "them"),
+    };
+    let over = match replaced {
+        0 => String::new(),
+        1 => " 1 is replaced.".into(),
+        n => format!(" {n} are replaced."),
+    };
+    let message = format!(
+        "Send {secrets} to {}? Its agent can use {them} in every project.{over}",
+        quoted(server)
+    );
+    ask_to(confirm, "Send", message)
+}
+
 /// The "Grant" of a request card for a secret that already exists, for the chat's `project`.
 pub fn grant_from_card(
     store: &PluginSecrets,
@@ -501,6 +525,25 @@ mod tests {
         replace_values(&yes, &["A".into(), "B".into()]).unwrap();
         assert_eq!(no.asked.lock()[0], "Replace the value of \"A\"?");
         assert_eq!(yes.asked.lock()[0], "Replace the values of 2 secrets?");
+    }
+
+    #[test]
+    fn sending_to_a_server_is_always_asked_and_says_what_its_agent_gets() {
+        let (no, yes) = (fake(false), fake(true));
+        assert_eq!(send_to_server(&no, "Box", 1, 0).unwrap_err(), DECLINED);
+        send_to_server(&yes, "Home \"x\"", 4, 2).unwrap();
+        send_to_server(&yes, "Box", 1, 1).unwrap();
+        assert_eq!(
+            no.asked.lock()[0],
+            "Send 1 secret to \"Box\"? Its agent can use it in every project."
+        );
+        assert_eq!(
+            *yes.asked.lock(),
+            [
+                r#"Send 4 secrets to "Home \"x\""? Its agent can use them in every project. 2 are replaced."#,
+                "Send 1 secret to \"Box\"? Its agent can use it in every project. 1 is replaced."
+            ]
+        );
     }
 
     #[test]

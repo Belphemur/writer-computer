@@ -171,7 +171,8 @@ impl FileDialogs for World {
 
 impl Confirm for World {
     fn confirm(&self, _: &str, message: &str, yes: &str) -> bool {
-        assert_eq!(yes, "Replace");
+        let button = message.split(' ').next();
+        assert_eq!(Some(yes), button, "it says what it does");
         self.asked.lock().push(message.into());
         self.a_dialog_is_up();
         self.yes
@@ -574,12 +575,317 @@ fn a_window_does_only_what_it_was_opened_for() {
 #[test]
 fn the_window_an_opener_has_open_is_found_again() {
     let w = World::new();
-    assert_eq!(w.entries.open_for("main"), None);
+    let open_for = |opener| w.entries.open_for(opener, &Purpose::Export);
+    assert_eq!(open_for("main"), None);
     w.open(Purpose::Export);
-    assert_eq!(w.entries.open_for("main").as_deref(), Some(W));
-    assert_eq!(w.entries.open_for("w-2"), None);
+    assert_eq!(open_for("main").as_deref(), Some(W));
+    assert_eq!(open_for("w-2"), None);
     w.entries.cancel(W);
-    assert_eq!(w.entries.open_for("main"), None);
+    assert_eq!(open_for("main"), None);
+}
+
+// ----- to a paired server -----
+
+/// A paired server in memory: its own store, opened as `control::secrets_import` does, and what
+/// reached it.
+#[derive(Default)]
+struct Paired {
+    store: Mutex<Option<PluginSecrets>>,
+    /// (the password, whether it was to write).
+    got: Mutex<Vec<(String, bool)>>,
+    /// Runs in a call, before it is answered; the argument: it is the write.
+    during: OnceLock<Box<dyn Fn(bool) + Send + Sync>>,
+    fails: Mutex<Option<String>>,
+}
+
+impl Paired {
+    fn import(&self, sealed: &Sealed, agreed: Option<&ImportPlan>) -> Result<Import, String> {
+        let password = sealed.password().expose().to_string();
+        self.got.lock().push((password, agreed.is_some()));
+        if let Some(during) = self.during.get() {
+            during(agreed.is_some());
+        }
+        if let Some(why) = self.fails.lock().clone() {
+            return Err(why);
+        }
+        let secrets = secret_export::open(sealed.text().as_bytes(), sealed.password())?;
+        let waiting = Default::default();
+        let who = ImportFor::Agent { waiting: &waiting };
+        let mut store = self.store.lock();
+        let store = store.get_or_insert_with(|| PluginSecrets::new(Box::new(Flaky::default())));
+        match agreed {
+            None => store.import_plan(&secrets, &who).map(Import::Changed),
+            Some(agreed) => store.import_secrets(&secrets, &who, agreed, &|| true),
+        }
+    }
+
+    fn values(&self) -> std::collections::BTreeMap<String, String> {
+        let store = self.store.lock();
+        store.as_ref().map_or_else(Default::default, |store| {
+            store
+                .values_to_export(&store.list_ids().unwrap())
+                .unwrap()
+                .0
+        })
+    }
+
+    fn wrote(&self) -> usize {
+        self.got.lock().iter().filter(|(_, apply)| *apply).count()
+    }
+}
+
+impl Destination for Paired {
+    fn preview(&self, sealed: &Sealed) -> Result<ImportPlan, String> {
+        match self.import(sealed, None)? {
+            Import::Changed(plan) => Ok(plan),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn confirm(&self, plan: &ImportPlan, confirm: &dyn Confirm) -> Result<(), String> {
+        let (count, replaced) = (plan.stored().count(), plan.replaced.len());
+        secret_confirm::send_to_server(confirm, "Box", count, replaced)
+    }
+
+    fn apply(
+        &self,
+        sealed: &Sealed,
+        agreed: &ImportPlan,
+        wanted: &dyn Fn() -> bool,
+    ) -> Result<Import, String> {
+        if !wanted() {
+            return Ok(Import::Cancelled);
+        }
+        self.import(sealed, Some(agreed))
+    }
+}
+
+fn to(server: &Arc<Paired>) -> super::super::Receiver {
+    super::super::Receiver {
+        id: "host-1".into(),
+        name: "Box".into(),
+        address: "box:8443".into(),
+        destination: server.clone(),
+    }
+}
+
+impl World {
+    /// With one secret the agent may use, one it could use, one that is too short for it and the
+    /// others of [`World::with_secrets`].
+    fn with_a_server() -> (Self, Arc<Paired>) {
+        let w = Self::with_secrets();
+        w.store.user_set("SHORT", "seven77").unwrap();
+        let agent = &crate::pysandbox::secrets::CONSUMER;
+        w.store.set_access("JIRA_TOKEN", agent, true).unwrap();
+        let server = Arc::new(Paired::default());
+        w.open(Purpose::SendTo(to(&server)));
+        (w, server)
+    }
+
+    fn preview_send(&self, names: &[&str]) -> Result<ImportPlan, String> {
+        let names = names.iter().map(|n| n.to_string()).collect();
+        self.with(|ctx| self.entries.preview_send(W, names, ctx))
+    }
+}
+
+/// The names the agent could use, those it may use ticked; then what the server would do, the
+/// question, and one write there. Nothing of it is written here.
+#[test]
+fn a_send_goes_to_the_server_after_its_preview_and_a_yes() {
+    let (w, server) = World::with_a_server();
+    let info = w.entries.info(W, &w.store).unwrap();
+    assert_eq!(info.task, Task::Send);
+    assert_eq!(info.names, ["JIRA_TOKEN", "OTHER"]);
+    assert_eq!(info.ticked, ["JIRA_TOKEN"]);
+    assert_eq!(info.server.as_deref(), Some("Box"));
+    assert_eq!(info.server_address.as_deref(), Some("box:8443"));
+    let before = w.document();
+    assert_eq!(w.import().unwrap_err(), NO_FILE, "nothing was shown yet");
+    let plan = w.preview_send(&["JIRA_TOKEN", "OTHER"]).unwrap();
+    assert_eq!(plan.added, ["JIRA_TOKEN", "OTHER"]);
+    assert!(server.values().is_empty() && w.asked.lock().is_empty());
+    assert_eq!(w.imported(), plan);
+    assert_eq!(
+        *w.asked.lock(),
+        ["Send 2 secrets to \"Box\"? Its agent can use them in every project."]
+    );
+    assert_eq!(server.values()["JIRA_TOKEN"], SENTINEL);
+    assert_eq!(server.wrote(), 1);
+    assert_eq!(w.document(), before);
+    assert!(w.files().is_empty() && !w.entries.is_open(W));
+}
+
+/// Every step of a send has a password of its own, and nothing but the server gets one.
+#[test]
+fn a_send_makes_a_new_password_each_time() {
+    let mut all = std::collections::BTreeSet::new();
+    let lines = crate::git::log_tests::logged(|| {
+        log::warn!("this log is read");
+        for _ in 0..2 {
+            let (w, server) = World::with_a_server();
+            let plan = w.preview_send(&["JIRA_TOKEN"]).unwrap();
+            let info = w.entries.info(W, &w.store).unwrap();
+            w.imported();
+            let seen = format!("{plan:?} {info:?} {:?} {:?}", w.asked.lock(), w.told.lock());
+            let got = server.got.lock();
+            assert_eq!(
+                got.len(),
+                3,
+                "the preview, the look before the yes, the write"
+            );
+            for (password, _) in got.iter() {
+                assert!(!seen.contains(password) && !w.document().contains(password));
+                all.insert(password.clone());
+            }
+        }
+    });
+    // the look and the write of one import are the same sealed file
+    assert_eq!(all.len(), 4);
+    let log = serde_json::to_string(&lines).unwrap();
+    assert!(log.contains("this log is read"));
+    for hidden in all
+        .iter()
+        .map(String::as_str)
+        .chain([SENTINEL, "JIRA_TOKEN"])
+    {
+        assert!(!log.contains(hidden), "{hidden}");
+    }
+}
+
+/// The values go as they are when the person says so: one that changed since, or none when it is
+/// gone. A feature's own never goes.
+#[test]
+fn a_send_reads_the_secrets_again_and_never_a_features() {
+    let (w, server) = World::with_a_server();
+    assert!(w
+        .preview_send(&[HOST_TOKENS])
+        .unwrap_err()
+        .contains("reserved"));
+    assert!(w.preview_send(&[]).unwrap_err().contains("at least one"));
+    assert!(server.got.lock().is_empty());
+    w.preview_send(&["OTHER"]).unwrap();
+    w.store.user_set("OTHER", "newer-value").unwrap();
+    w.imported();
+    assert_eq!(server.values()["OTHER"], "newer-value");
+
+    let (w, server) = World::with_a_server();
+    w.preview_send(&["OTHER"]).unwrap();
+    w.store.user_delete("OTHER").unwrap();
+    assert!(w.import().unwrap_err().contains("OTHER"));
+    assert_eq!(server.wrote(), 0);
+}
+
+/// Closed at each step until the write is on its way: nothing is written there.
+#[test]
+fn a_send_whose_window_closed_writes_nothing() {
+    for at in ["preview", "look", "question"] {
+        let (w, server) = World::with_a_server();
+        let (entries, calls) = (w.entries.clone(), Arc::new(Mutex::new(0)));
+        let n = match at {
+            "preview" => 1,
+            "look" => 2,
+            _ => 0,
+        };
+        let closes = move |_| {
+            *calls.lock() += 1;
+            if *calls.lock() == n {
+                entries.cancel(W);
+            }
+        };
+        assert!(server.during.set(Box::new(closes)).is_ok());
+        w.preview_send(&["OTHER"]).unwrap();
+        if at == "question" {
+            w.while_a_dialog_is_up(|w| w.entries.cancel(W));
+        }
+        let ended = w.with(|ctx| w.entries.import(W, ctx));
+        if at == "preview" {
+            assert_eq!(ended.unwrap_err(), GONE);
+        } else {
+            assert_eq!(ended.unwrap().0, Import::Cancelled, "{at}");
+        }
+        assert_eq!(server.wrote(), 0, "{at}");
+        assert!(w.told.lock().is_empty() && !w.entries.is_open(W));
+    }
+}
+
+/// Closed while the server writes: it cannot be taken back, and the opener hears how it ended.
+#[test]
+fn a_send_that_outlives_its_window_tells_the_opener() {
+    for fails in [false, true] {
+        let (w, server) = World::with_a_server();
+        w.preview_send(&["OTHER"]).unwrap();
+        let entries = w.entries.clone();
+        let closes = move |write| {
+            if write {
+                entries.cancel(W);
+            }
+        };
+        assert!(server.during.set(Box::new(closes)).is_ok());
+        if fails {
+            let broken = server.clone();
+            w.while_a_dialog_is_up(move |_| *broken.fails.lock() = Some("no room".into()));
+            assert_eq!(w.import().unwrap_err(), "no room");
+            let failed = Failed {
+                task: Task::Send,
+                name: None,
+                message: "no room".into(),
+            };
+            assert_eq!(*w.told.lock(), [failed]);
+        } else {
+            assert_eq!(w.imported().added, ["OTHER"]);
+            assert!(w.told.lock().is_empty());
+        }
+    }
+}
+
+/// A file goes to the server as it is. What its agent cannot use is said and stays out, and a file
+/// of nothing else asks nothing.
+#[test]
+fn a_file_goes_to_the_server_without_what_its_agent_cannot_use() {
+    let w = World::with_secrets();
+    let server = Arc::new(Paired::default());
+    w.has_export_of(&[
+        ("NEW_A", "from-the-file"),
+        ("SHORT", "seven77"),
+        ("plug", "from-the-file"),
+    ]);
+    let before = w.document();
+    w.open(Purpose::ImportTo(to(&server)));
+    assert_eq!(w.entries.info(W, &w.store).unwrap().task, Task::Import);
+    w.entries.choose_file(W, &w).unwrap();
+    let wrong = w.preview("another password").unwrap_err();
+    assert_eq!(wrong, "Wrong password or damaged file");
+    let plan = w.preview(PASSWORD).unwrap();
+    assert_eq!((plan.added.len(), plan.replaced.len()), (1, 0));
+    assert_eq!(plan.skipped, ["SHORT", "plug"]);
+    w.imported();
+    assert_eq!(server.values().into_keys().collect::<Vec<_>>(), ["NEW_A"]);
+    assert_eq!(w.document(), before, "nothing of it is stored here");
+
+    w.has_export_of(&[("plug", "from-the-file")]);
+    let asked = w.asked.lock().len();
+    w.open(Purpose::ImportTo(to(&server)));
+    w.entries.choose_file(W, &w).unwrap();
+    w.preview(PASSWORD).unwrap();
+    assert_eq!(w.import().unwrap_err(), NONE_FIT);
+    assert_eq!((w.asked.lock().len(), server.wrote()), (asked, 1));
+}
+
+/// One window at a time sends to a server, whichever window asked.
+#[test]
+fn one_window_at_a_time_sends_to_a_server() {
+    let (w, server) = World::with_a_server();
+    let mut other = to(&server);
+    let same = Purpose::ImportTo(other.clone());
+    assert_eq!(w.entries.open_for("w-2", &same).as_deref(), Some(W));
+    other.id = "host-2".into();
+    assert_eq!(w.entries.open_for("w-2", &Purpose::SendTo(other)), None);
+    assert_eq!(w.entries.open_for("w-2", &Purpose::Export), None);
+    // it does only that
+    assert!(w.export(&["OTHER"], PASSWORD, PASSWORD).is_err());
+    assert!(w.preview(PASSWORD).is_err() && w.entries.choose_file(W, &w).is_err());
+    w.entries.cancel(W);
+    assert_eq!(w.entries.open_for("w-2", &same), None);
 }
 
 /// The key of an import is derived for the preview and not again: the import reads what it opened.
@@ -697,9 +1003,10 @@ fn an_export_and_an_import_leave_no_value_in_the_log_or_beside_the_file() {
     }
 }
 
-/// Only a person in this window exports or imports: no `writer` command, tool, socket command, room
-/// or feature reaches the format, the store's two ends of it, or what opens the window. None of it
-/// logs, and the page has no cryptography.
+/// Only a person in this window exports or imports: no `writer` command, tool, socket command or room
+/// reaches the format, the store's two ends of it, or what opens the window. The one other way in is
+/// the control channel's `secrets.import`, which only a paired desktop calls, and it is this window
+/// that makes one call it. None of it logs a name, and the page has no cryptography.
 #[test]
 fn nothing_but_this_window_exports_or_imports() {
     let code = crate::path_inventory_tests::live_code();
@@ -710,25 +1017,55 @@ fn nothing_but_this_window_exports_or_imports() {
         named.map(|(file, _)| file.as_str()).collect()
     };
     let flow = "secret_entry/transfer.rs";
-    assert_eq!(naming(&["secret_export::"]), [flow]);
+    let host = "control/secrets_import.rs";
+    let sender = "features/server/rust/secret_send.rs";
+    assert_eq!(naming(&["secret_export::"]), [host, flow]);
+    assert_eq!(naming(&["values_to_export("]), ["plugin_secrets.rs", flow]);
     assert_eq!(
-        naming(&["values_to_export(", "import_plan(", "import_secrets("]),
-        ["plugin_secrets.rs", flow]
+        naming(&["import_plan(", "import_secrets("]),
+        [host, "plugin_secrets.rs", flow]
+    );
+    assert_eq!(naming(&["one_time("]), [flow, "secret_export.rs"]);
+    // the command: the host's side, its row in the table, the desktop's call and its time limit
+    assert_eq!(naming(&["secrets.import\""]), [host, sender]);
+    assert_eq!(
+        naming(&["secrets_import::"]),
+        [
+            "control/commands.rs",
+            "features/server/rust/control.rs",
+            sender
+        ]
+    );
+    // the table is reached from the control server only, behind the pairing
+    assert_eq!(
+        naming(&["control::commands::find(", "control::commands::table("]),
+        [""; 0]
+    );
+    assert_eq!(naming(&["commands::find(cmd)"]), ["control/server.rs"]);
+    assert_eq!(
+        naming(&["Purpose::Export", "Purpose::Import", "Purpose::SendTo"]),
+        ["commands/plugins.rs", sender, "secret_entry.rs"]
     );
     assert_eq!(
-        naming(&["Purpose::Export", "Purpose::Import"]),
-        ["commands/plugins.rs", "secret_entry.rs", flow]
+        naming(&["server_secrets_send_open", "server_secrets_import_open"]),
+        ["features/server/rust/bindings.rs", sender]
     );
+    // (the two of a server have these names in theirs)
     assert_eq!(
         naming(&["secrets_export_open", "secrets_import_open"]),
-        ["commands/plugins.rs", "lib.rs"]
+        [
+            "commands/plugins.rs",
+            "features/server/rust/bindings.rs",
+            sender,
+            "lib.rs"
+        ]
     );
     for spec in crate::cli::registry::commands() {
         let of_secrets = spec.name.contains("secret");
         let moves = spec.name.contains("export") || spec.name.contains("import");
         assert!(!(of_secrets && moves), "{}", spec.name);
     }
-    for file in [flow, "secret_export.rs"] {
+    for file in [flow, sender, "secret_export.rs"] {
         for logs in ["log::", "tracing::", "println!", "dbg!"] {
             assert!(!code[file].contains(logs), "{file}: {logs}");
         }

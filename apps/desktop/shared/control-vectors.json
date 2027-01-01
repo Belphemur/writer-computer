@@ -91,6 +91,54 @@
       }
     },
     {
+      "name": "call secrets.import: the plan",
+      "frame": {
+        "frame": "call",
+        "id": 12,
+        "cmd": "secrets.import",
+        "args": {
+          "file": "the text of an export",
+          "password": "its password",
+          "apply": false
+        }
+      }
+    },
+    {
+      "name": "reply to secrets.import",
+      "frame": {
+        "frame": "reply",
+        "id": 12,
+        "to": "call",
+        "outcome": {
+          "Ok": {
+            "added": ["NEW_TOKEN"],
+            "replaced": ["OLD_TOKEN"],
+            "skipped": ["not-for-the-agent"],
+            "readers": {
+              "OLD_TOKEN": "d4fc02d9e04260b0a76f0528512d27d9f9eec0c533298dc6eea17d3f6ee449a9"
+            },
+            "applied": false
+          }
+        }
+      }
+    },
+    {
+      "name": "call secrets.import: agreed to",
+      "frame": {
+        "frame": "call",
+        "id": 13,
+        "cmd": "secrets.import",
+        "args": {
+          "file": "the text of an export",
+          "password": "its password",
+          "apply": true,
+          "agreed": {
+            "OLD_TOKEN": "d4fc02d9e04260b0a76f0528512d27d9f9eec0c533298dc6eea17d3f6ee449a9"
+          }
+        }
+      }
+    },
+    {
       "name": "reply to ask",
       "frame": {
         "frame": "reply",

@@ -1,6 +1,7 @@
 //! The Tauri half of the secret-entry window (`secret_entry`, ADR 2026-12-02 addendum 3, point 4):
 //! the window itself and its commands: `plugin:secret-entry|info`, `submit` and `cancel`, and for
-//! the encrypted file of an export (ADR 2026-12-31) `export`, `choose_file`, `preview` and `import`.
+//! the encrypted file of an export (ADR 2026-12-31) `export`, `choose_file`, `preview`,
+//! `preview_send` and `import`.
 //!
 //! They are a plugin of their own so that ONLY the capability `capabilities/secret-entry.json`
 //! grants them, to windows labelled `secret-entry-*`; no main window's capability lists them. Each
@@ -30,7 +31,7 @@ const WIDTH: f64 = 460.0;
 fn height(task: Task) -> f64 {
     match task {
         Task::Save => 360.0,
-        Task::Export => 540.0,
+        Task::Export | Task::Send => 540.0,
         Task::Import => 420.0,
     }
 }
@@ -94,15 +95,16 @@ pub fn open<R: Runtime>(app: &AppHandle<R>, request: Request) -> Result<(), AppE
     Ok(())
 }
 
-/// Opens the window for an export or an import (`purpose`) that `opener` asks for. One it has open
-/// already, for whatever it was opened, is shown again with what was typed in it, never replaced:
-/// the opener also runs community plugins, which could ask too. One that is being opened comes.
+/// Opens the window for an export, an import or a send (`purpose`) that `opener` asks for. One it has
+/// open already, for whatever it was opened, is shown again with what was typed in it, never
+/// replaced: the opener also runs community plugins, which could ask too. So is one that another
+/// window opened for the same server. One that is being opened comes.
 pub fn open_transfer<R: Runtime>(
     app: &AppHandle<R>,
     purpose: Purpose,
     opener: String,
 ) -> Result<(), AppError> {
-    let Some(label) = app.state::<Entries>().open_for(&opener) else {
+    let Some(label) = app.state::<Entries>().open_for(&opener, &purpose) else {
         return open(app, Request::transfer(purpose, opener));
     };
     match app.get_webview_window(&label) {
@@ -274,7 +276,22 @@ async fn preview<R: Runtime>(
     .await
 }
 
-/// Imports what the preview showed, after the native confirmation when it replaces something. The
+/// What sending the chosen secrets to the window's server would do there: names, never a value.
+/// Writes nothing.
+#[tauri::command]
+async fn preview_send<R: Runtime>(
+    names: Vec<String>,
+    webview: tauri::Webview<R>,
+    app: AppHandle<R>,
+) -> Result<ImportPlan, AppError> {
+    let label = webview.label().to_string();
+    with_ctx(app, move |entries, ctx| {
+        entries.preview_send(&label, names, ctx)
+    })
+    .await
+}
+
+/// Imports what the preview showed, after the native confirmation when it needs one. The
 /// window closes, and the one that asked reads its secrets again. A plan in the answer: the secrets
 /// changed since, nothing was written, and this is what the page has to show now.
 #[tauri::command]
@@ -287,8 +304,12 @@ async fn import<R: Runtime>(
     let imported = with_ctx(app.clone(), move |entries, ctx| entries.import(&label, ctx)).await?;
     match imported {
         (Import::Done(plan), opener) => {
-            let (added, replaced) = (plan.added.len(), plan.replaced.len());
-            log::info!("secret entry: imported secrets (added={added}, replaced={replaced})");
+            log::info!(
+                "secret entry: imported secrets (added={}, replaced={}, skipped={})",
+                plan.added.len(),
+                plan.replaced.len(),
+                plan.skipped.len()
+            );
             let _ = app.emit_to(opener.as_str(), DONE_EVENT, &plan);
             close(&app, &closing);
             Ok(None)
@@ -320,6 +341,7 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
             export,
             choose_file,
             preview,
+            preview_send,
             import
         ])
         .setup(|app, _| {
@@ -471,6 +493,7 @@ mod tests {
                 "export",
                 "choose_file",
                 "preview",
+                "preview_send",
                 "import"
             ]
         );
@@ -575,6 +598,22 @@ mod tests {
                 ["webview: tauri::Webview,", "app: tauri::AppHandle,"]
             );
         }
+        // the two that open it for a server take which server
+        let send = std::fs::read_to_string(manifest.join("../features/server/rust/secret_send.rs"))
+            .unwrap();
+        for name in ["server_secrets_send_open", "server_secrets_import_open"] {
+            let at = send.find(&format!("pub async fn {name}<")).unwrap();
+            let end = send[at..].find(") -> Result").unwrap();
+            let arguments: Vec<&str> = send[at..at + end].lines().skip(1).map(str::trim).collect();
+            assert_eq!(
+                arguments,
+                [
+                    "id: String,",
+                    "webview: tauri::Webview<R>,",
+                    "app: tauri::AppHandle<R>,"
+                ]
+            );
+        }
         // the skills cards and form, and a feature's secret in Settings, open the window too
         let skills =
             std::fs::read_to_string(manifest.join("../features/skills/rust/commands.rs")).unwrap();
@@ -651,6 +690,7 @@ mod tests {
         let info = crate::secret_entry::Info {
             task: Task::Save,
             names: Vec::new(),
+            ticked: Vec::new(),
             name: Some("X".into()),
             suggested: None,
             has_prefill: false,
@@ -673,7 +713,7 @@ mod tests {
         let tasks = shared
             .lines()
             .find_map(|l| l.strip_prefix("export type SecretEntryTask = "));
-        let rust = [Task::Save, Task::Export, Task::Import]
+        let rust = [Task::Save, Task::Export, Task::Import, Task::Send]
             .map(|task| serde_json::to_string(&task).unwrap());
         assert_eq!(tasks.unwrap(), format!("{};", rust.join(" | ")));
         // and what the opener hears of a saved value: a name and a flag

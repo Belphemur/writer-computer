@@ -1270,6 +1270,7 @@ fn desktop_control_budgets_match_the_host_command_descriptors() {
         ("secrets.list", control::SHORT),
         ("secrets.put", control::SHORT),
         ("secrets.delete", control::SHORT),
+        ("secrets.import", control::SECRETS_IMPORT),
     ];
     for (cmd, budget) in budgets {
         let host = crate::control::commands::find(cmd)
@@ -7276,7 +7277,7 @@ fn ask_in(
 }
 
 /// `host-1` on `address`, with `host_id`, `token` and `pin`.
-fn put_host(
+pub(super) fn put_host(
     app: &tauri::App<MockRuntime>,
     address: &str,
     host_id: &str,

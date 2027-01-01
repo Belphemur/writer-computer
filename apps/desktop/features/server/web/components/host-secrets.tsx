@@ -10,6 +10,12 @@ import { confirmAction } from "@/lib/tauri";
 import * as ipc from "../ipc";
 import { LINK, MUTED } from "../lib/ui";
 
+/** The secret-entry window for many secrets at once: this computer's, or an exported file's. */
+const FOR_MANY = [
+  { id: "send", label: "Send secrets…", open: (id: string) => ipc.secretsSendOpen(id) },
+  { id: "import", label: "Import file…", open: (id: string) => ipc.secretsImportOpen(id) },
+] as const;
+
 /** Off until the maintainer says which projects a name added here is granted to: the server refuses
  *  a name that no chat and no feature asked for. The question is in TODOS.md, Up Next: "Server mode,
  *  open question for you (blocks "Add" on a server's Secrets page)". */
@@ -19,7 +25,8 @@ export function HostSecrets({ host }: { host: ipc.HostRecord }) {
   const [secrets, setSecrets] = useState<readonly ipc.ListedSecret[] | null>(null);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  /** The secret whose entry window is being opened: the server is asked first. */
+  /** What the entry window is being opened for: a secret, about which the server is asked first, or
+   *  the label of a button of `FOR_MANY`. */
   const [opening, setOpening] = useState<string | null>(null);
   /** The secret being removed. */
   const [removing, setRemoving] = useState<string | null>(null);
@@ -43,11 +50,11 @@ export function HostSecrets({ host }: { host: ipc.HostRecord }) {
   }, [load, newestLoad]);
   useSecretEntryDone(load);
 
-  const enter = async (name: string) => {
+  const openWindow = async (what: string, open: () => Promise<unknown>) => {
     setError(null);
-    setOpening(name);
+    setOpening(what);
     try {
-      await ipc.secretEnter(host.id, name);
+      await open();
       return true;
     } catch (e) {
       setError(secretErrorText(e));
@@ -56,6 +63,7 @@ export function HostSecrets({ host }: { host: ipc.HostRecord }) {
       setOpening(null);
     }
   };
+  const enter = (name: string) => openWindow(name, () => ipc.secretEnter(host.id, name));
 
   const remove = async (name: string) => {
     const yes = await confirmAction(
@@ -129,6 +137,20 @@ export function HostSecrets({ host }: { host: ipc.HostRecord }) {
           ))}
         </ul>
       )}
+      <div className="flex gap-3">
+        {FOR_MANY.map(({ id, label, open }) => (
+          <button
+            key={id}
+            type="button"
+            className={LINK}
+            disabled={opening !== null}
+            data-server-secrets-open={id}
+            onClick={() => void openWindow(label, () => open(host.id))}
+          >
+            {opening === label ? "Opening…" : label}
+          </button>
+        ))}
+      </div>
       {ADDING_A_NAME_IS_DECIDED && (
         <AddSecret
           busy={opening !== null}

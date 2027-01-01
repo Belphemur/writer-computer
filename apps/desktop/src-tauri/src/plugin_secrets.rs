@@ -510,13 +510,37 @@ pub struct Lookup {
 pub struct ImportPlan {
     pub added: Vec<String>,
     pub replaced: Vec<String>,
-    /// Who may read each replaced secret: they get its new value. Never leaves Rust.
+    /// What stays out: the agent of the server it is for could not use it.
+    pub skipped: Vec<String>,
+    /// Who may read each replaced secret, who get its new value: a hash of them
+    /// ([`State::readers`]). No page is told; a desktop gives a server back the ones it showed.
     #[serde(skip)]
-    readers: BTreeMap<String, Readers>,
+    pub(crate) readers: BTreeMap<String, String>,
 }
 
-/// The consumers a secret is granted to, and the projects the agent is limited to.
-type Readers = (Vec<String>, Option<Vec<String>>);
+/// Whom an import stores the secrets for.
+pub enum ImportFor<'a> {
+    /// The person, in their own store: a new secret starts with no access, and a replaced one keeps
+    /// what it has.
+    User,
+    /// A server's agent, which may use a new secret in every project. One it may use already keeps
+    /// its projects; when it has a list of them, those of `waiting` (by name: the projects of the
+    /// chats that asked for it) are added. A secret it could not use is skipped.
+    Agent {
+        waiting: &'a BTreeMap<String, Vec<String>>,
+    },
+}
+
+impl ImportFor<'_> {
+    fn takes(&self, id: &str, value: &str) -> bool {
+        match self {
+            ImportFor::User => true,
+            ImportFor::Agent { .. } => {
+                (crate::pysandbox::secrets::CONSUMER.check)(id, value).is_ok()
+            }
+        }
+    }
+}
 
 /// How an import ended. Only `Done` wrote anything.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -529,21 +553,25 @@ pub enum Import {
 }
 
 impl ImportPlan {
-    fn of(state: &State, secrets: &SecretValues) -> Self {
-        let (replaced, added): (Vec<String>, Vec<String>) = secrets
-            .0
-            .keys()
-            .cloned()
-            .partition(|id| state.secrets.contains_key(id));
-        let readers = |id: &String| {
-            let projects = state.agent_projects.get(id).cloned();
-            (id.clone(), (state.grants(id), projects))
-        };
-        Self {
-            readers: replaced.iter().map(readers).collect(),
-            added,
-            replaced,
+    fn of(state: &State, secrets: &SecretValues, who: &ImportFor<'_>) -> Self {
+        let mut plan = Self::default();
+        for (id, value) in &secrets.0 {
+            let list = if !who.takes(id, value) {
+                &mut plan.skipped
+            } else if state.secrets.contains_key(id) {
+                plan.readers.insert(id.clone(), state.readers(id));
+                &mut plan.replaced
+            } else {
+                &mut plan.added
+            };
+            list.push(id.clone());
         }
+        plan
+    }
+
+    /// The names it stores.
+    pub fn stored(&self) -> impl Iterator<Item = &String> {
+        self.added.iter().chain(&self.replaced)
     }
 
     /// Does the person's look at `shown` cover this plan? Every secret it replaces was replaced
@@ -649,6 +677,13 @@ impl State {
             .unwrap_or_else(|| vec![secret_consumers::PLUGINS.to_string()])
     }
 
+    /// The consumers `id` is granted to and the projects the agent is limited to, as one hash: what
+    /// tells a desktop whether they are still the same names none of them, nor a folder of a server.
+    fn readers(&self, id: &str) -> String {
+        let who = serde_json::json!([self.grants(id), self.agent_projects.get(id)]);
+        crate::hash::sha256_hex(who.to_string().as_bytes())
+    }
+
     fn granted(&self, id: &str, consumer: &str) -> bool {
         match self.access.get(id) {
             Some(list) => list.iter().any(|c| c == consumer),
@@ -696,6 +731,23 @@ impl State {
     fn put_by_user(&mut self, id: &str, value: &str) {
         if !self.secrets.contains_key(id) {
             self.access.insert(id.to_string(), Vec::new());
+        }
+        self.secrets.insert(id.to_string(), value.to_string());
+    }
+
+    /// The write of an import of `id` ([`ImportFor`]).
+    fn put_imported(&mut self, id: &str, value: &str, who: &ImportFor<'_>) {
+        let ImportFor::Agent { waiting } = who else {
+            return self.put_by_user(id, value);
+        };
+        if !self.granted(id, secret_consumers::AGENT) {
+            self.access
+                .insert(id.to_string(), vec![secret_consumers::AGENT.to_string()]);
+            self.agent_projects.remove(id);
+        } else if let Some(projects) = self.agent_projects.get_mut(id) {
+            projects.extend(waiting.get(id).into_iter().flatten().cloned());
+            projects.sort();
+            projects.dedup();
         }
         self.secrets.insert(id.to_string(), value.to_string());
     }
@@ -1395,6 +1447,19 @@ impl PluginSecrets {
         })
     }
 
+    /// The secrets an agent could use, each with whether the agent here may. Names only.
+    pub fn fit_for_agent(&self) -> Result<Vec<(String, bool)>, String> {
+        let consumer = &crate::pysandbox::secrets::CONSUMER;
+        let mut g = self.cache.lock();
+        let st = self.loaded(&mut g)?;
+        Ok(st
+            .secrets
+            .iter()
+            .filter(|(id, value)| plugin_visible(id) && (consumer.check)(id, value).is_ok())
+            .map(|(id, _)| (id.clone(), st.granted(id, consumer.id)))
+            .collect())
+    }
+
     /// The values of `names` for an export the user asked for (`secret_export`). A name that is not
     /// there, or is a feature's own, refuses the whole of it: an export never holds less than what
     /// was chosen without saying so.
@@ -1414,30 +1479,34 @@ impl PluginSecrets {
     }
 
     /// What [`PluginSecrets::import_secrets`] would do now. Writes nothing.
-    pub fn import_plan(&self, secrets: &SecretValues) -> Result<ImportPlan, String> {
+    pub fn import_plan(
+        &self,
+        secrets: &SecretValues,
+        who: &ImportFor<'_>,
+    ) -> Result<ImportPlan, String> {
         let mut g = self.cache.lock();
-        Ok(ImportPlan::of(self.loaded(&mut g)?, secrets))
+        Ok(ImportPlan::of(self.loaded(&mut g)?, secrets, who))
     }
 
-    /// Stores every one of `secrets` in one write, or none: each replaces the value of its name. A
-    /// replaced one keeps its grants, a new one starts with none. `agreed` is the plan the person
-    /// said yes to: one it does not cover is not written ([`ImportPlan::covered_by`]). `wanted` is
-    /// asked last, right before the write.
+    /// Stores `secrets` for `who`, all but the skipped ones, in one write, or none: each replaces the
+    /// value of its name. `agreed` is the plan the person said yes to: one it does not cover is not
+    /// written ([`ImportPlan::covered_by`]). `wanted` is asked last, right before the write.
     pub fn import_secrets(
         &self,
         secrets: &SecretValues,
+        who: &ImportFor<'_>,
         agreed: &ImportPlan,
         wanted: &dyn Fn() -> bool,
     ) -> Result<Import, String> {
         check_portable(secrets)?;
         let mut g = self.cache.lock();
         let mut next = self.loaded(&mut g)?.clone();
-        let plan = ImportPlan::of(&next, secrets);
+        let plan = ImportPlan::of(&next, secrets, who);
         if !plan.covered_by(agreed) {
             return Ok(Import::Changed(plan));
         }
-        for (id, value) in &secrets.0 {
-            next.put_by_user(id, value);
+        for id in plan.stored() {
+            next.put_imported(id, &secrets.0[id], who);
         }
         if !plan.added.is_empty() && next.secrets.len() > MAX_SECRETS {
             return Err(too_many_secrets());
@@ -2411,11 +2480,14 @@ mod tests {
         let before = doc(&f);
         let writes = *f.sets.lock();
         let file = to_import(&[("JIRA_TOKEN", "new-value-1"), ("plug", "q"), ("NEW", "n")]);
-        let plan = s.import_plan(&file).unwrap();
+        let plan = s.import_plan(&file, &ImportFor::User).unwrap();
         assert_eq!(plan.replaced, ["JIRA_TOKEN", "plug"]);
         assert_eq!(plan.added, ["NEW"]);
         assert_eq!((doc(&f), *f.sets.lock()), (before.clone(), writes));
-        let import = |wanted: bool| s.import_secrets(&file, &plan, &|| wanted).unwrap();
+        let import = |wanted: bool| {
+            s.import_secrets(&file, &ImportFor::User, &plan, &|| wanted)
+                .unwrap()
+        };
         assert_eq!(import(false), Import::Cancelled);
         assert_eq!((doc(&f), *f.sets.lock()), (before.clone(), writes));
         assert_eq!(import(true), Import::Done(plan.clone()));
@@ -2453,15 +2525,16 @@ mod tests {
             ("too long", to_import(&[("A", &format!("{big}x"))])),
             ("no name", to_import(&[("A", "1"), ("", "v")])),
         ] {
-            let plan = s.import_plan(&bad).unwrap();
-            assert!(s.import_secrets(&bad, &plan, &|| true).is_err(), "{why}");
+            let plan = s.import_plan(&bad, &ImportFor::User).unwrap();
+            let refused = s.import_secrets(&bad, &ImportFor::User, &plan, &|| true);
+            assert!(refused.is_err(), "{why}");
             assert_eq!(doc(&f), before, "{why}");
             assert_eq!(s.list_ids().unwrap(), ["JIRA_TOKEN"], "{why}");
         }
         *f.fail_set.lock() = Some("keychain locked".into());
         let file = to_import(&[("JIRA_TOKEN", "other")]);
-        let plan = s.import_plan(&file).unwrap();
-        let refused = s.import_secrets(&file, &plan, &|| true);
+        let plan = s.import_plan(&file, &ImportFor::User).unwrap();
+        let refused = s.import_secrets(&file, &ImportFor::User, &plan, &|| true);
         assert_eq!(refused.unwrap_err(), "keychain locked");
         assert_eq!(doc(&f), before);
         assert_eq!(s.load_granted("plugins").unwrap().len(), 0);
@@ -2494,16 +2567,67 @@ mod tests {
             s.user_set("hand", "typed").unwrap();
             s.user_set("KEPT", "stays-1234").unwrap();
             let file = to_import(&[("hand", "1"), ("new", "2")]);
-            let shown = s.import_plan(&file).unwrap();
+            let plan = || s.import_plan(&file, &ImportFor::User).unwrap();
+            let shown = plan();
             change(&s);
-            let (now, before) = (s.import_plan(&file).unwrap(), doc(&f));
-            let import = s.import_secrets(&file, &shown, &|| true).unwrap();
+            let (now, before) = (plan(), doc(&f));
+            let import = s
+                .import_secrets(&file, &ImportFor::User, &shown, &|| true)
+                .unwrap();
             if covered {
                 assert_eq!(import, Import::Done(now), "{why}");
             } else {
                 assert_eq!(import, Import::Changed(now), "{why}");
                 assert_eq!(doc(&f), before, "{why}");
             }
+        }
+    }
+
+    /// On a server: a new secret is the agent's in every project, one the agent could not use stays
+    /// out, one it had keeps its projects and gains those of the chats that wait. One write, or none.
+    #[test]
+    fn an_import_for_a_servers_agent_is_the_agents() {
+        let (s, f) = secrets();
+        s.host_agent_set("LISTED", "old-value-1", Some("/v/W"))
+            .unwrap();
+        s.host_agent_set("ALL", "old-value-2", None).unwrap();
+        s.user_set("PLUGINS_ONLY", "old-value-3").unwrap();
+        s.set_access("PLUGINS_ONLY", &PLUGINS, true).unwrap();
+        s.host_agent_set("TINY", "old-value-4", None).unwrap();
+        let file = to_import(&[
+            ("LISTED", SENTINEL),
+            ("ALL", "new-value-2"),
+            ("PLUGINS_ONLY", "new-value-3"),
+            ("NEW", "new-value-5"),
+            ("TINY", "x"),
+        ]);
+        let waiting = ["LISTED", "ALL", "NEW"].map(|n| (n.to_string(), vec!["/v/A".to_string()]));
+        let who = ImportFor::Agent {
+            waiting: &waiting.into(),
+        };
+        let before = doc(&f);
+        let plan = s.import_plan(&file, &who).unwrap();
+        assert_eq!(plan.added, ["NEW"]);
+        assert_eq!(plan.replaced, ["ALL", "LISTED", "PLUGINS_ONLY"]);
+        assert_eq!(plan.skipped, ["TINY"], "not even its value");
+        *f.fail_set.lock() = Some("the store is locked".into());
+        assert!(s.import_secrets(&file, &who, &plan, &|| true).is_err());
+        *f.fail_set.lock() = None;
+        assert_eq!(doc(&f), before);
+        let writes = *f.sets.lock();
+        assert_eq!(s.load_granted("agent").unwrap()["ALL"], "old-value-2");
+        let done = s.import_secrets(&file, &who, &plan, &|| true).unwrap();
+        assert_eq!(done, Import::Done(plan));
+        assert_eq!(*f.sets.lock(), writes + 1, "one write");
+        let now = doc(&f);
+        assert_eq!(now["secrets"]["TINY"], "old-value-4");
+        assert_eq!(
+            now["agent_projects"]["LISTED"],
+            serde_json::json!(["/v/A", "/v/W"])
+        );
+        for name in ["ALL", "NEW", "PLUGINS_ONLY"] {
+            assert_eq!(grants_of(&s, name), ["agent"], "{name}");
+            assert!(now["agent_projects"].get(name).is_none(), "{name}");
         }
     }
 

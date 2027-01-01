@@ -22,6 +22,8 @@ pub(crate) mod feature_tests;
 #[cfg(test)]
 mod git_tests;
 #[cfg(test)]
+mod secrets_import_tests;
+#[cfg(test)]
 mod setting_tests;
 #[cfg(test)]
 mod tests;

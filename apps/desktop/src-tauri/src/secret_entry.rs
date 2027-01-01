@@ -13,11 +13,12 @@
 //!
 //! The same window exports secrets to an encrypted file and imports one ([`transfer`], ADR
 //! 2026-12-31): the password is typed here, and the names, the file and what an import would do are
-//! shown here only.
+//! shown here only. For a paired server ([`Receiver`]) it sends the chosen secrets, or those of a
+//! file, in the same steps.
 
 mod transfer;
 
-pub use transfer::FileDialogs;
+pub use transfer::{Destination, FileDialogs, Sealed};
 
 use crate::plugin_secrets::PluginSecrets;
 use crate::secret_confirm::{self, Confirm};
@@ -71,6 +72,21 @@ pub enum Purpose {
     Export,
     /// Settings > Secrets, "Import…": the secrets of such a file come into this computer's keychain.
     Import,
+    /// Settings > Server > Secrets, "Send secrets…": the chosen secrets go to a paired server.
+    SendTo(Receiver),
+    /// Settings > Server > Secrets, "Import file…": the secrets of such a file go to a paired server.
+    ImportTo(Receiver),
+}
+
+/// The paired server secrets go to. `destination` is bound to `address` and its certificate when the
+/// window opens.
+#[derive(Clone)]
+pub struct Receiver {
+    /// Which server it is: one window at a time sends to it.
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub destination: Arc<dyn Destination + Send + Sync>,
 }
 
 /// What a window does, and which form its page shows.
@@ -80,14 +96,23 @@ pub enum Task {
     Save,
     Export,
     Import,
+    Send,
 }
 
 impl Purpose {
     pub fn task(&self) -> Task {
         match self {
             Purpose::Export => Task::Export,
-            Purpose::Import => Task::Import,
+            Purpose::Import | Purpose::ImportTo(_) => Task::Import,
+            Purpose::SendTo(_) => Task::Send,
             _ => Task::Save,
+        }
+    }
+
+    pub fn receiver(&self) -> Option<&Receiver> {
+        match self {
+            Purpose::SendTo(to) | Purpose::ImportTo(to) => Some(to),
+            _ => None,
         }
     }
 }
@@ -117,7 +142,7 @@ pub struct Request {
 }
 
 impl Request {
-    /// An export or an import (`purpose`): it asks for no value of one name.
+    /// An export, an import or a send (`purpose`): it asks for no value of one name.
     pub fn transfer(purpose: Purpose, opener: String) -> Self {
         Self {
             name: None,
@@ -137,8 +162,8 @@ pub struct Saved {
     pub replaced: bool,
 }
 
-/// What a save, an export or an import that failed after its window was cancelled tells the opener,
-/// never a value.
+/// What a save, an export, an import or a send that failed after its window was cancelled tells the
+/// opener, never a value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Failed {
     pub task: Task,
@@ -152,8 +177,10 @@ pub struct Failed {
 #[serde(rename_all = "camelCase")]
 pub struct Info {
     pub task: Task,
-    /// The names an export can choose from.
+    /// The names an export or a send can choose from.
     pub names: Vec<String>,
+    /// Those of them that are chosen when the window opens.
+    pub ticked: Vec<String>,
     /// The fixed name, or `None` when the window asks for it.
     pub name: Option<String>,
     pub suggested: Option<String>,
@@ -164,7 +191,7 @@ pub struct Info {
     pub folder: Option<String>,
     /// The value is a built-in feature's own secret (the feature's id).
     pub feature: Option<String>,
-    /// The value goes to this server (its name), for the server's agent.
+    /// The value, or what is sent, goes to this server (its name), for the server's agent.
     pub server: Option<String>,
     /// Where that server is: two servers can have the same name.
     pub server_address: Option<String>,
@@ -246,12 +273,19 @@ impl Entries {
         stale
     }
 
-    /// The window `opener` has open or is opening, if any.
-    pub fn open_for(&self, opener: &str) -> Option<String> {
+    /// The window `opener` has open or is opening, else the one anybody has open to send to the
+    /// server of `purpose`.
+    pub fn open_for(&self, opener: &str, purpose: &Purpose) -> Option<String> {
+        let server = purpose.receiver().map(|to| &to.id);
         let open = self.open.lock();
-        open.iter()
-            .find(|(_, o)| !o.cancelled && o.request.opener == opener)
-            .map(|(label, _)| label.clone())
+        let find = |is_it: &dyn Fn(&Request) -> bool| {
+            open.iter()
+                .find(|(_, o)| !o.cancelled && is_it(&o.request))
+                .map(|(label, _)| label.clone())
+        };
+        find(&|r| r.opener == opener).or_else(|| {
+            find(&|r| server.is_some() && r.purpose.receiver().map(|to| &to.id) == server)
+        })
     }
 
     /// Starts one piece of work for the window `label`: `accept` takes what it needs from the
@@ -340,13 +374,23 @@ impl Entries {
             (Some(n), _) => store.list_ids().map_err(|_| unreadable())?.contains(n),
             (None, _) => false,
         };
-        let names = match purpose {
-            Purpose::Export => store.list_ids().map_err(|_| unreadable())?,
-            _ => Vec::new(),
+        let (names, ticked) = match purpose.task() {
+            Task::Export => {
+                let names = store.list_ids().map_err(|_| unreadable())?;
+                (names.clone(), names)
+            }
+            Task::Send => {
+                let fit = store.fit_for_agent().map_err(|_| unreadable())?;
+                let granted = fit.iter().filter(|(_, granted)| *granted);
+                let ticked = granted.map(|(name, _)| name.clone()).collect();
+                (fit.into_iter().map(|(name, _)| name).collect(), ticked)
+            }
+            Task::Save | Task::Import => Default::default(),
         };
         let mut info = Info {
             task: purpose.task(),
             names,
+            ticked,
             name,
             suggested,
             has_prefill,
@@ -368,6 +412,10 @@ impl Entries {
             } => {
                 info.server = Some(server);
                 info.server_address = Some(address);
+            }
+            Purpose::SendTo(to) | Purpose::ImportTo(to) => {
+                info.server = Some(to.name);
+                info.server_address = Some(to.address);
             }
         }
         Ok(info)
@@ -466,7 +514,9 @@ fn write(name: &str, value: &str, purpose: &Purpose, ctx: &Ctx<'_>) -> Result<bo
             )
         }
         // they ask for no value
-        Purpose::Export | Purpose::Import => Err(GONE.into()),
+        Purpose::Export | Purpose::Import | Purpose::SendTo(_) | Purpose::ImportTo(_) => {
+            Err(GONE.into())
+        }
     }
 }
 

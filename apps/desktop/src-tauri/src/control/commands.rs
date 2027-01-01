@@ -3,7 +3,8 @@
 //! local IPC/CLI registry.
 //!
 //! Rows implemented here: `host.info`, `host.accept`, `vault.info`, `logs.tail`, `devices.list` /
-//! `devices.revoke`, `secrets.list` / `secrets.put` / `secrets.delete`, `credentials.put` /
+//! `devices.revoke`, `secrets.list` / `secrets.put` / `secrets.delete`,
+//! `secrets.import` (`secrets_import.rs`), `credentials.put` /
 //! `credentials.status` / `credentials.delete` (the Claude and OpenCode login rows: `CREDENTIAL_CLAUDE_KEY`,
 //! `CREDENTIAL_OPENCODE_KEY`, and the OpenCode import marker recorded by `serve::agents`),
 //! `agents.install` / `agents.update`, and the gateway rows (`gateway.config.get` /
@@ -266,7 +267,7 @@ fn vault_name(root: &Path) -> String {
         .to_string()
 }
 
-async fn blocking<T: Send + 'static>(
+pub(super) async fn blocking<T: Send + 'static>(
     f: impl FnOnce() -> Result<T, IpcError> + Send + 'static,
 ) -> Result<T, IpcError> {
     #[cfg(test)]
@@ -286,7 +287,7 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 32] = [
+static TABLE: [&'static dyn Endpoint; 33] = [
     &HOST_INFO,
     &HOST_ACCEPT,
     &VAULT_INFO,
@@ -296,6 +297,7 @@ static TABLE: [&'static dyn Endpoint; 32] = [
     &SECRETS_LIST,
     &SECRETS_PUT,
     &SECRETS_DELETE,
+    &super::secrets_import::SECRETS_IMPORT,
     &CREDENTIALS_PUT,
     &CREDENTIALS_STATUS,
     &CREDENTIALS_DELETE,
@@ -692,7 +694,7 @@ static DEVICES_REVOKE: Adapted<DevicesRevokeCmd> =
 
 // ----- secrets.list / secrets.put / secrets.delete -----
 
-fn store_unavailable() -> IpcError {
+pub(super) fn store_unavailable() -> IpcError {
     IpcError::new(
         ErrorCode::Unavailable,
         "the host secret store is unavailable",
@@ -742,7 +744,7 @@ fn secret_name_kinds(host: &dyn IpcHost, name: &str) -> Result<SecretNameKinds, 
 
 /// A refused secret write: the agent consumer's `EINVAL` rule is the caller's arguments; any
 /// other store failure stays a masked `internal` (never a value or path).
-fn secret_write_error(error: String) -> IpcError {
+pub(super) fn secret_write_error(error: String) -> IpcError {
     if error.starts_with("EINVAL") {
         IpcError::invalid_args(error)
     } else {

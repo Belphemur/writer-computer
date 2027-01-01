@@ -29,6 +29,8 @@
       "server_secrets_list",
       "server_secret_enter",
       "server_secrets_delete",
+      "server_secrets_send_open",
+      "server_secrets_import_open",
       "server_forward_login",
       "server_login_stop",
       "server_login_input",
