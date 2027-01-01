@@ -2060,15 +2060,13 @@ fn while_commits_are_held_a_turn_start_commits_nothing_calls_no_signer_and_recor
     runtime::tick(&desk(&app), later(30));
     assert_eq!(calls(&calls_file), 1);
     // after the retry time the signer is asked again (and works)
-    std::fs::write(
-        std::fs::read_to_string(root.join(".git/config"))
-            .unwrap()
-            .lines()
-            .find_map(|l| l.trim().strip_prefix("program = ").map(str::to_string))
-            .unwrap(),
-        format!("#!/bin/sh\nfor last; do :; done\n{SIGN_OK}\n"),
-    )
-    .unwrap();
+    let config = std::fs::read_to_string(root.join(".git/config")).unwrap();
+    let signer = config
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("program = "))
+        .unwrap();
+    let body = format!("#!/bin/sh\nfor last; do :; done\n{SIGN_OK}\n");
+    crate::test_script::write_program(Path::new(signer), &body);
     runtime::tick(&desk(&app), later(3600));
     assert_eq!(subjects(&root).len(), 2, "committed, signed");
 }

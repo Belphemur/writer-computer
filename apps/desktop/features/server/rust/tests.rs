@@ -4,6 +4,7 @@ use super::*;
 use crate::features::ipc_tests::{request, test_context, with_main_window};
 use crate::features::{install_features, Manifest};
 use crate::plugin_secrets::{MemoryBackend, PluginSecrets};
+use crate::test_port::CLOSED;
 use crate::test_script::{write_program, Gate, HANG};
 use serde_json::json;
 use std::path::Path;
@@ -4142,10 +4143,7 @@ fn connect_any_stops_on_a_host_answer_and_caps_each_address_attempt() {
         "the silent address was tried"
     );
     // a refused address followed by the real host still returns the host's answer
-    let closed = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
+    let closed = CLOSED[0].parse().unwrap();
     let err = rt
         .block_on(control::connect_any(
             &[closed, server_addr],
@@ -4637,6 +4635,9 @@ pub(super) struct ControlStub {
     pub(super) calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     call_args: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
     hellos: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    /// The commands it took, each with the token of the connection that brought it. (The last of
+    /// `hellos` can be another connection's: the persistent one connects when it likes.)
+    tokens: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
@@ -4672,6 +4673,8 @@ impl ControlStub {
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let call_args = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let hellos = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tokens = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tokens_thread = std::sync::Arc::clone(&tokens);
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let give = std::sync::Arc::new(std::sync::Mutex::new(GiveReply::Accept));
         let give_thread = std::sync::Arc::clone(&give);
@@ -4726,6 +4729,7 @@ impl ControlStub {
                     let calls_thread = std::sync::Arc::clone(&calls_thread);
                     let call_args_thread = std::sync::Arc::clone(&call_args_thread);
                     let hellos_thread = std::sync::Arc::clone(&hellos_thread);
+                    let tokens_thread = std::sync::Arc::clone(&tokens_thread);
                     let lost = std::sync::Arc::clone(&lost);
                     let stop_thread = std::sync::Arc::clone(&stop_thread);
                     tokio::spawn(async move {
@@ -4747,15 +4751,11 @@ impl ControlStub {
                             Ok(Some(frame)) => frame,
                             _ => return,
                         };
-                        match first {
-                            crate::control::protocol::ControlFrame::Hello(hello) => {
-                                hellos_thread
-                                    .lock()
-                                    .unwrap()
-                                    .push(hello.token.unwrap_or_default());
-                            }
-                            _ => return,
-                        }
+                        let crate::control::protocol::ControlFrame::Hello(hello) = first else {
+                            return;
+                        };
+                        let token = hello.token.unwrap_or_default();
+                        hellos_thread.lock().unwrap().push(token.clone());
                         let welcome = crate::control::protocol::ControlFrame::Welcome(
                             crate::control::protocol::Welcome {
                                 v: crate::control::PROTOCOL_VERSION,
@@ -4822,6 +4822,10 @@ impl ControlStub {
                                     crate::control::protocol::Call { id, cmd, args },
                                 ) => {
                                     calls_thread.lock().unwrap().push(cmd.clone());
+                                    tokens_thread
+                                        .lock()
+                                        .unwrap()
+                                        .push((cmd.clone(), token.clone()));
                                     call_args_thread.lock().unwrap().push((
                                         cmd.clone(),
                                         crate::ipc::protocol::value_to_json(&args)
@@ -4933,6 +4937,7 @@ impl ControlStub {
             calls,
             call_args,
             hellos,
+            tokens,
             stop,
             join: Some(join),
         }
@@ -5001,10 +5006,7 @@ fn updating_a_host_address_restarts_the_persistent_connection() {
     .unwrap();
     let host_dir = tempfile::tempdir().unwrap();
     let identity = stub_identity(host_dir.path());
-    let old_addr = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().to_string()
-    };
+    let old_addr = CLOSED[0];
     save_host(
         &app,
         json!({
@@ -5447,11 +5449,6 @@ fn add_host(
     .unwrap();
 }
 
-fn closed_address() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
-}
-
 fn gives(stub: &ControlStub) -> usize {
     stub.calls
         .lock()
@@ -5571,7 +5568,7 @@ fn moving_a_chat_to_an_offline_host_leaves_the_chat_here() {
     let before = owner_of(&root, &chat_id);
     let host_dir = tempfile::tempdir().unwrap();
     let identity = stub_identity(host_dir.path());
-    add_host(&app, &identity, &closed_address());
+    add_host(&app, &identity, CLOSED[0]);
     let began = std::time::Instant::now();
     let moved = call(
         &app,
@@ -5733,7 +5730,7 @@ fn a_chat_taken_from_the_phone_is_handed_over_on_the_next_connect() {
     let chat_id = owned_note(&app, &root);
     let host_dir = tempfile::tempdir().unwrap();
     let identity = stub_identity(host_dir.path());
-    add_host(&app, &identity, &closed_address());
+    add_host(&app, &identity, CLOSED[0]);
     let ask = connections::DesktopAsk {
         app: app.handle().clone(),
         host_id: "host-1".into(),
@@ -7302,8 +7299,9 @@ fn a_typed_secret_never_follows_a_rewritten_server() {
     // the same server, paired again meanwhile
     store::store_host_secret(&secrets, &host.host_id, "tok2", &pin).unwrap();
     put("JIRA_TOKEN", SENTINEL).unwrap();
-    assert_eq!(received(&m.stub, "secrets.put"), 1);
-    assert_eq!(m.stub.hellos.lock().unwrap().last().unwrap(), "tok2");
+    let sent = m.stub.tokens.lock().unwrap().clone();
+    let puts: Vec<_> = sent.iter().filter(|(c, _)| c == "secrets.put").collect();
+    assert_eq!(puts, [&("secrets.put".to_string(), "tok2".to_string())]);
 }
 
 /// A login takes minutes: its token goes to the server it was started for, or nowhere.
@@ -7399,7 +7397,7 @@ fn another_server_takes_a_known_ones_place_only_on_a_yes() {
     let _g = app_lock();
     let app = app();
     let data = app.path().app_data_dir().unwrap();
-    let here = closed_address();
+    let here = CLOSED[0];
     let stored = || {
         let host = store::find(&data, "host-1").unwrap().unwrap();
         let secret = store::host_secret(&app.state::<PluginSecrets>(), &host.host_id)
@@ -7412,29 +7410,29 @@ fn another_server_takes_a_known_ones_place_only_on_a_yes() {
     // with no dialog to ask in, nothing is replaced and nothing is removed
     {
         let mute = app_without_dialog(Box::new(MemoryBackend::default()));
-        put_host(&mute, &here, "h1", "tok1", "pin1").unwrap();
-        put_host(&mute, &here, "h1", "tok2", "pin2").unwrap_err();
+        put_host(&mute, here, "h1", "tok1", "pin1").unwrap();
+        put_host(&mute, here, "h1", "tok2", "pin2").unwrap_err();
         call(&mute, "server_host_remove", json!({"id": "host-1"})).unwrap_err();
         let kept = store::host_secret(&mute.state::<PluginSecrets>(), "h1").unwrap();
         assert_eq!(kept.unwrap().token, "tok1");
     }
-    put_host(&app, &here, "h1", "tok1", "pin1").unwrap();
+    put_host(&app, here, "h1", "tok1", "pin1").unwrap();
 
     let asked = ask_in(&app, false, || {});
     let count = || asked.messages.lock().unwrap().len();
-    put_host(&app, &here, "h1", "tok2", "pin1").unwrap();
-    put_host(&app, &closed_address(), "h1", "tok2", "pin1").unwrap();
+    put_host(&app, here, "h1", "tok2", "pin1").unwrap();
+    put_host(&app, CLOSED[1], "h1", "tok2", "pin1").unwrap();
     assert_eq!(count(), 0, "the same server");
 
     for (host_id, pin) in [("h1", "pin2"), ("h2", "pin1")] {
-        let err = put_host(&app, &here, host_id, "tok3", pin).unwrap_err();
+        let err = put_host(&app, here, host_id, "tok3", pin).unwrap_err();
         assert!(err.contains("was not replaced"), "{err}");
         assert_eq!(stored(), want("h1", "tok2", "pin1"));
     }
     assert_eq!(count(), 2);
     for message in asked.messages.lock().unwrap().iter() {
         assert!(
-            message.contains("Studio") && message.contains(&here),
+            message.contains("Studio") && message.contains(here),
             "{message}"
         );
         assert!(
@@ -7443,9 +7441,9 @@ fn another_server_takes_a_known_ones_place_only_on_a_yes() {
         );
     }
     asked.yes.store(true, Ordering::SeqCst);
-    put_host(&app, &here, "h1", "tok3", "pin2").unwrap();
+    put_host(&app, here, "h1", "tok3", "pin2").unwrap();
     assert_eq!(stored(), want("h1", "tok3", "pin2"));
-    put_host(&app, &here, "h2", "tok4", "pin3").unwrap();
+    put_host(&app, here, "h2", "tok4", "pin3").unwrap();
     assert_eq!(stored(), want("h2", "tok4", "pin3"));
     assert_eq!(count(), 4);
 }
@@ -7455,9 +7453,9 @@ fn another_server_takes_a_known_ones_place_only_on_a_yes() {
 fn a_replacement_is_asked_once_and_checked_against_what_is_stored_then() {
     let _g = app_lock();
     let app = app();
-    let here = closed_address();
-    put_host(&app, &here, "h1", "tok1", "pin1").unwrap();
-    let (handle, address) = (app.handle().clone(), here.clone());
+    let here = CLOSED[0];
+    put_host(&app, here, "h1", "tok1", "pin1").unwrap();
+    let (handle, address) = (app.handle().clone(), here);
     let again = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = again.clone();
     let asked = ask_in(&app, true, move || {
@@ -7476,7 +7474,7 @@ fn a_replacement_is_asked_once_and_checked_against_what_is_stored_then() {
         // and the record becomes another server's by another way
         store::store_host_secret(&handle.state::<PluginSecrets>(), "h1", "tokX", "pinX").unwrap();
     });
-    let err = put_host(&app, &here, "h1", "tok2", "pin2").unwrap_err();
+    let err = put_host(&app, here, "h1", "tok2", "pin2").unwrap_err();
     assert!(err.contains("changed meanwhile"), "{err}");
     assert_eq!(asked.messages.lock().unwrap().len(), 1);
     // by the record's id, and by the host's id under another record
@@ -7497,22 +7495,22 @@ fn a_replacement_is_asked_once_and_checked_against_what_is_stored_then() {
 fn a_changed_address_is_shown_as_changed() {
     let _g = app_lock();
     let app = app();
-    let (paired, other) = (closed_address(), closed_address());
-    put_host(&app, &paired, "h1", "tok1", "pin1").unwrap();
+    let [paired, other] = CLOSED;
+    put_host(&app, paired, "h1", "tok1", "pin1").unwrap();
     let was = || call(&app, "server_hosts_list", json!({})).unwrap()[0]["addressWas"].clone();
     let set = |address: &str| {
         let patch = json!({"id": "host-1", "patch": {"address": address}});
         call(&app, "server_host_update", patch).unwrap();
     };
     assert!(was().is_null());
-    set(&other);
-    assert_eq!(was(), paired.as_str());
+    set(other);
+    assert_eq!(was(), paired);
     set("127.0.0.1:9");
-    assert_eq!(was(), paired.as_str(), "the one it was paired at");
-    set(&paired);
+    assert_eq!(was(), paired, "the one it was paired at");
+    set(paired);
     assert!(was().is_null());
-    put_host(&app, &other, "h1", "tok1", "pin1").unwrap();
-    assert_eq!(was(), paired.as_str(), "whichever way it was changed");
+    put_host(&app, other, "h1", "tok1", "pin1").unwrap();
+    assert_eq!(was(), paired, "whichever way it was changed");
     store::address_paired(&app.path().app_data_dir().unwrap(), "host-1").unwrap();
     assert!(was().is_null());
 }
@@ -7622,12 +7620,7 @@ fn a_pull_goes_on_while_docker_prints_and_is_cut_when_it_says_nothing() {
         let _guard = DockerOverrideGuard::with_timeout_cap(&docker, quiet);
         let _app_guard = app_lock();
         let began = std::time::Instant::now();
-        let err = call(
-            &app(),
-            "server_start_and_pair",
-            start_input(&closed_address()),
-        )
-        .unwrap_err();
+        let err = call(&app(), "server_start_and_pair", start_input(CLOSED[0])).unwrap_err();
         assert_eq!(err.contains("did not answer in time"), cut, "{err}");
         assert_eq!(err.contains("no space left on device"), !cut, "{err}");
         assert!(began.elapsed() < std::time::Duration::from_secs(40));
@@ -7968,8 +7961,8 @@ fn a_returned_chat_is_told_to_the_windows_of_its_vault() {
 fn a_servers_name_never_goes_to_another_one_without_a_question() {
     let _g = app_lock();
     let app = app();
-    let here = closed_address();
-    put_host(&app, &here, "h1", "tok1", "pin1").unwrap();
+    let here = CLOSED[0];
+    put_host(&app, here, "h1", "tok1", "pin1").unwrap();
     let another = |id: &str, name: &str| {
         let host = json!({
             "id": id, "name": name, "address": here, "hostId": id, "deviceId": "d1"
@@ -7994,7 +7987,7 @@ fn a_servers_name_never_goes_to_another_one_without_a_question() {
     let messages = asked.messages.lock().unwrap().clone();
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert!(
-        messages[0].contains("Studio") && messages[0].contains(&here),
+        messages[0].contains("Studio") && messages[0].contains(here),
         "{messages:?}"
     );
 }
@@ -8051,7 +8044,7 @@ fn a_dialog_left_open_by_a_stop_keeps_no_server() {
     let app = app();
     // the server the container says it is, with another certificate
     let host_id = PAIR_LINE.split(' ').next().unwrap();
-    let here = closed_address();
+    let here = CLOSED[0];
     let known = json!({
         "id": host_id, "name": "Studio", "address": here, "hostId": host_id, "deviceId": "d1",
         "context": "elsewhere", "container": "writer-server", "setup": SETUP
@@ -8062,7 +8055,7 @@ fn a_dialog_left_open_by_a_stop_keeps_no_server() {
     let waits = open.clone();
     let asked = ask_in(&app, true, move || drop(waits.lock()));
     let window = app.get_webview_window("main").unwrap();
-    let mut input = start_input(&here);
+    let mut input = start_input(here);
     input["input"]["context"] = json!("default");
     input["input"]["name"] = json!("Studio two");
     let setup = || {
@@ -8449,7 +8442,7 @@ fn a_dead_servers_row_cannot_touch_the_server_that_took_its_container() {
                 host_version: None,
             },
             "Attic".into(),
-            closed_address(),
+            CLOSED[0].into(),
             "pin".into(),
             store::Place {
                 context: Some(context.into()),
@@ -8689,13 +8682,13 @@ fn a_replacement_is_agreed_to_once_for_all_tries_of_a_setup() {
     let _app_guard = app_lock();
     let app = app();
     let host_id = PAIR_LINE.split(' ').next().unwrap();
-    let here = closed_address();
+    let here = CLOSED[0];
     let known = json!({
         "id": host_id, "name": "Attic", "address": here, "hostId": host_id, "deviceId": "d1"
     });
     save_host(&app, json!({"host": known, "token": "tok1", "pin": "pin1"})).unwrap();
     let asked = ask_in(&app, true, || {});
-    let err = call(&app, "server_start_and_pair", start_input(&here)).unwrap_err();
+    let err = call(&app, "server_start_and_pair", start_input(here)).unwrap_err();
     assert!(err.contains("could not be reached"), "{err}");
     let logged = std::fs::read_to_string(&log).unwrap();
     assert_eq!(logged.matches("serve pair").count(), 3, "{logged}");

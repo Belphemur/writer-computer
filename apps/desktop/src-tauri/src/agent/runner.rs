@@ -3187,10 +3187,7 @@ impl Session {
         // the runs give their places back after the log closes: the pane hears "none" now
         self.live_runs.end();
         self.drop_pending(g);
-        self.drop_open_cards(g);
-        // the chat has ended: so has its temp folder (its process is gone, or never was), removed
-        // off the chat's lock
-        self.delete_temp();
+        // a feature's cards first, so the end of their wait finds them gone (as Stop does)
         self.points.emit(
             &api::CHAT_ENDED,
             &api::ChatEnded {
@@ -3198,6 +3195,10 @@ impl Session {
                 chat_id: self.chat_id.clone(),
             },
         );
+        self.drop_open_cards(g);
+        // the chat has ended: so has its temp folder (its process is gone, or never was), removed
+        // off the chat's lock
+        self.delete_temp();
         // Leave the shared map before saying so: whoever acts on `SessionEnded` (a second stop,
         // a new start) must not find this session still listed.
         if let Some(shared) = self.shared.upgrade() {

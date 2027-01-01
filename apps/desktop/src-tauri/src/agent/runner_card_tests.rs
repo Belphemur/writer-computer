@@ -442,6 +442,8 @@ fn a_chat_that_ended_has_no_card_to_answer() {
     h.sessions
         .points()
         .extend_raw(&crate::agent::api::CHAT_ENDED, "probe", move |_| {
+            // whoever hears that the wait ended looks at the card at once: it is gone by then
+            std::thread::sleep(Duration::from_millis(200));
             *open.lock() = Some(CardEnd::Gone);
         });
     let w2 = session.wait_card("r1", "skill_create", None);

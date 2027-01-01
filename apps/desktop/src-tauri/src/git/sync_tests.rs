@@ -1646,9 +1646,7 @@ fn a_failed_push_leaves_no_sync_record() {
     b.write("B.md", "b2\n");
     b.commit();
     let hook = w.remote.join("hooks/pre-receive");
-    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    crate::test_script::write_program(&hook, "#!/bin/sh\nexit 1\n");
     let o = b.sync();
     assert!(o.error.is_some());
     // the branch moved and the working tree followed: nothing is left to recover

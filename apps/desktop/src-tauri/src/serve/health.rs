@@ -574,9 +574,8 @@ mod tests {
         record.addr = listener.local_addr().unwrap().to_string();
         write_record(dir.path(), &record).unwrap();
         assert!(check_data_dir(dir.path()).is_ok());
-        // a closed listener fails health even when the record is fresh (port 1: a port released
-        // by this process could be taken again by another test)
-        record.addr = "127.0.0.1:1".into();
+        // a closed listener fails health even when the record is fresh
+        record.addr = crate::test_port::CLOSED[0].into();
         write_record(dir.path(), &record).unwrap();
         let err = check_data_dir(dir.path()).unwrap_err();
         assert!(err.contains("not accepting"), "{err}");

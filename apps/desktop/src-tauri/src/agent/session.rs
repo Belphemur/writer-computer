@@ -1920,7 +1920,11 @@ impl AgentSessions {
         let Some(session) = self.by_chat(chat_id) else {
             return ended(card_id, CardEnd::Gone);
         };
-        let opened = session.log.open_card(card_id)?;
+        let Some(opened) = session.log.open_card(card_id) else {
+            // no row: closed before, or the chat ended since it was looked up
+            let gone = self.by_chat(chat_id).is_none();
+            return gone.then(|| ended(card_id, CardEnd::Gone)).flatten();
+        };
         let look = cards::look(&session, &opened)?;
         let CardLook::Ended(end) = look else {
             return None;
