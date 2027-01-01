@@ -489,7 +489,7 @@ impl Policy for ModePolicy {
     }
 
     fn opens_files(&self, action: &str) -> bool {
-        action == config::EXTERNAL_FOLDER || self.table.opens_files(action)
+        self.table.opens_files(action)
     }
 
     fn config(&self, launch: &LaunchConfig) -> Result<Option<String>, String> {
@@ -1738,7 +1738,7 @@ mod tests {
             (API_ACTION, "POST /api/worktree", true),
             (API_ACTION, "GET /api/session", true),
             (API_ACTION, "POST /api/session", true),
-            (config::EXTERNAL_FOLDER, "/elsewhere/*", true),
+            ("external_directory", "/elsewhere/*", true),
             ("webfetch", "https://example.com/a", true),
             ("opencode_session_move", "/vault/notes", true),
             ("opencode_session_rename", "*", true),

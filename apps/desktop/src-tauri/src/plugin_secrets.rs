@@ -433,7 +433,7 @@ struct State {
     /// first, so a rule never beats a deny or a rewrite.
     shell_rules: Lists,
     /// `tool_rules`: the same for every other tool, each rule as its card shows it
-    /// (`WebFetch(domain:example.com)`, `permission_update::covered_by_tools`). A server's only: on
+    /// (`WebFetch(domain:example.com)`, matched by `agent::kept_rules`). A server's only: on
     /// the desktop the backend keeps them. Apart from `shell_rules`, so that a command that reads
     /// like a tool's rule never allows the tool.
     tool_rules: Lists,

@@ -4114,6 +4114,42 @@
       }
     },
     {
+      "name": "gateway: Claude's settings with a dot between are denied",
+      "input": "printf x > .claude/./settings.local.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: Claude's settings by way of another folder are denied",
+      "input": "printf x > .claude/skills/../settings.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a link that leads to Claude's settings is denied",
+      "input": "ln -s .claude/settings.json safe",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
       "name": "gateway: a skill beside Claude's settings asks",
       "input": "cp a.md .claude/skills/a.md",
       "policy": {

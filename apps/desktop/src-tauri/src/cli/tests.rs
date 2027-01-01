@@ -626,6 +626,60 @@ fn delete_permanent_on_a_host_goes_to_the_vaults_own_trash() {
     assert_eq!(kept, ["New.md", "Old.md"]);
 }
 
+/// Who writes Claude's settings allows itself tools: on a server no tool of Writer's writes them,
+/// whatever it calls its destination. On the desktop they are files like any other.
+#[test]
+fn on_a_server_no_tool_writes_claudes_settings() {
+    let moves: [&[&str]; 4] = [
+        &[
+            "move",
+            "path=notes/s.json",
+            "to=.claude/settings.local.json",
+        ],
+        &["move", "path=notes/s.json", "to=P/.claude/settings.json"],
+        &["move", "path=notes/settings.json", "to=.claude"],
+        &[
+            "move",
+            "path=notes/s.json",
+            "to=.claude",
+            "name=settings.local.json",
+        ],
+    ];
+    let inserts: [&[&str]; 3] = [
+        &["append", "path=Q/.claude/settings.json", "content=x"],
+        &["prepend", "path=Q/.claude/settings.json", "content=x"],
+        &[
+            "move",
+            "path=Q/.claude/settings.json",
+            "to=notes/taken.json",
+        ],
+    ];
+    for on_server in [true, false] {
+        let _host = on_server.then(crate::features::HostGuard::host);
+        for line in moves.iter().chain(&inserts) {
+            let t = T::new();
+            for (rel, text) in [
+                ("notes/s.json", "{}"),
+                ("notes/settings.json", "{}"),
+                ("Q/.claude/settings.json", "{\"permissions\":{}}"),
+            ] {
+                t.write(rel, text);
+            }
+            let (code, err) = t.code(line);
+            assert_eq!(code == EXIT_OK, !on_server, "{line:?}: {err}");
+            if on_server {
+                assert!(err.contains("agent's own permissions"), "{line:?}: {err}");
+                assert_eq!(t.read("notes/s.json"), "{}");
+                assert_eq!(t.read("notes/settings.json"), "{}");
+                assert_eq!(t.read("Q/.claude/settings.json"), "{\"permissions\":{}}");
+                assert!(!t.exists(".claude/settings.local.json"), "{line:?}");
+                assert!(!t.exists(".claude/settings.json"), "{line:?}");
+                assert!(!t.exists("P/.claude/settings.json"), "{line:?}");
+            }
+        }
+    }
+}
+
 #[test]
 fn search_formats_regex_case_and_limit() {
     let t = T::new();

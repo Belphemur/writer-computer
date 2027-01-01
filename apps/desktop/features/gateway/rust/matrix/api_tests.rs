@@ -28,6 +28,8 @@ struct State {
     to_device_events: Vec<(String, String, Value)>,
     /// What was uploaded, or put there by [`TestApi::put_media`], by the id in its address.
     media: HashMap<String, Media>,
+    /// The header lines of the last download, in small letters.
+    last_download: Vec<String>,
     /// Sync answers waiting for the bot.
     syncs: VecDeque<Value>,
     /// `(event id, event type, content)` of every message sent to a room.
@@ -51,6 +53,10 @@ pub enum Media {
     Endless(Vec<u8>),
     /// One byte, said to be this many.
     Says(u64),
+    /// No file: this status and body.
+    Status(u16, String),
+    /// The head as it is, then these bytes, then these again and again until the client goes.
+    Raw(String, Vec<u8>, Vec<u8>),
     /// Each answer once, in order; the last one again and again.
     Turns(Vec<Media>),
 }
@@ -177,8 +183,8 @@ impl TestApi {
         self.state.lock().media.insert(id.to_string(), media);
     }
 
-    pub fn forget_media(&self, id: &str) {
-        self.state.lock().media.remove(id);
+    pub fn last_download(&self) -> Vec<String> {
+        self.state.lock().last_download.clone()
     }
 
     /// The ids of what was uploaded, in no order.
@@ -232,12 +238,13 @@ fn answer(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     reader.read_line(&mut line)?;
     let mut words = line.split_whitespace();
     let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
-    let (mut token, mut length) = (String::new(), 0usize);
+    let (mut token, mut length, mut headers) = (String::new(), 0usize, Vec::new());
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 || header.trim().is_empty() {
             break;
         }
+        headers.push(header.trim().to_ascii_lowercase());
         let Some((name, value)) = header.split_once(':') else {
             continue;
         };
@@ -256,7 +263,8 @@ fn answer(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
         .trim_start_matches("/_matrix/client/")
         .replace("%21", "!")
         .replace("%3A", ":");
-    if path.contains("media/download/") {
+    if path.contains("media/download/") || path.contains("media/v3/download/") {
+        state.lock().last_download = headers;
         return download(stream, &mut reader, state, &path);
     }
     if method == "POST" && path.ends_with("media/v3/upload") {
@@ -300,36 +308,47 @@ fn download(
             other => other.cloned(),
         }
     };
+    let none = || {
+        Media::Status(
+            404,
+            r#"{"errcode":"M_NOT_FOUND","error":"no such file"}"#.into(),
+        )
+    };
     let head = "HTTP/1.1 200 X\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n";
-    match media {
-        Some(Media::Bytes(bytes)) => {
+    match media.unwrap_or_else(none) {
+        Media::Bytes(bytes) => {
             write!(stream, "{head}Content-Length: {}\r\n\r\n", bytes.len())?;
             stream.write_all(&bytes)
         }
-        Some(Media::Unsized(bytes)) => {
+        Media::Unsized(bytes) => {
             write!(stream, "{head}\r\n")?;
             stream.write_all(&bytes)
         }
-        Some(Media::Stalled) => {
+        Media::Stalled => {
             write!(stream, "{head}Content-Length: 1000\r\n\r\nx")?;
             until_it_goes(stream, reader)
         }
-        Some(Media::Endless(bytes)) => {
+        Media::Endless(bytes) => {
             write!(stream, "{head}\r\n")?;
             stream.write_all(&bytes)?;
             until_it_goes(stream, reader)
         }
-        Some(Media::Says(size)) => write!(stream, "{head}Content-Length: {size}\r\n\r\nx"),
-        Some(Media::Turns(_)) => unreachable!("no turns in turns"),
-        None => {
-            let text = r#"{"errcode":"M_NOT_FOUND","error":"no such file"}"#;
-            write!(
-                stream,
-                "HTTP/1.1 404 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n\r\n{text}",
-                text.len()
-            )
+        Media::Says(size) => write!(stream, "{head}Content-Length: {size}\r\n\r\nx"),
+        Media::Raw(head, start, again) => {
+            stream.write_all(head.as_bytes())?;
+            stream.write_all(&start)?;
+            while !again.is_empty() {
+                stream.write_all(&again)?;
+            }
+            Ok(())
         }
+        Media::Turns(_) => unreachable!("no turns in turns"),
+        Media::Status(status, text) => write!(
+            stream,
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{text}",
+            text.len()
+        ),
     }
 }
 

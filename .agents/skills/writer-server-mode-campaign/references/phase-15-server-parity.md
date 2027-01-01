@@ -142,7 +142,8 @@ it in a desktop that follows it**; a chat a desktop started: in the desktop. A r
 window are the maintainer's.
 
 **Found in review.** ♾️ for a tool that is not the shell went to the backend, which keeps it in a file the
-agents can write. Every lasting answer on a server is in the secret store (ADR note of 2027-01-01).
+agents can write. Every lasting answer on a server is in the secret store
+([ADR](../../../../docs/decisions/2027-01-01-keep-a-servers-lasting-tool-approvals-in-writers-store-never-in-the-agents-settings-file.md)).
 
 **Open.** How long each backend lets a call wait; how clients write ♾️.
 

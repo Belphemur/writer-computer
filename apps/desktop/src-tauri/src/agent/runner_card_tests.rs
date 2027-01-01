@@ -481,12 +481,32 @@ fn asking_in(
     kept: Option<&[&str]>,
     fill: impl FnOnce(&Path),
 ) -> (Harness, Arc<FakeApprovals>) {
+    asking_as(asks, kept, fill, AgentPermissionMode::Manual, false)
+}
+
+/// [`asking_in`] for a chat in `mode`; `at_once`: the CLI asks for both before it has an answer.
+fn asking_as(
+    asks: [Asked<'_>; 2],
+    kept: Option<&[&str]>,
+    fill: impl FnOnce(&Path),
+    mode: AgentPermissionMode,
+    at_once: bool,
+) -> (Harness, Arc<FakeApprovals>) {
     let h = Harness::new(&["permission-allow"], "normal");
     fill(&h.root);
     let mut asks = asks.into_iter();
-    let turn: String = std::fs::read_to_string(fixture("permission-allow"))
-        .unwrap()
-        .lines()
+    let captured = std::fs::read_to_string(fixture("permission-allow")).unwrap();
+    let mut lines: Vec<&str> = captured.lines().collect();
+    if at_once {
+        let asked = |l: &&str| l.contains("\"can_use_tool\"");
+        let first = lines.iter().position(asked).unwrap();
+        let second = first + 1 + lines[first + 1..].iter().position(asked).unwrap();
+        let moved = lines.remove(second);
+        lines.insert(first, moved);
+    }
+    let mut first = at_once;
+    let turn: String = lines
+        .into_iter()
         .map(|line| {
             let mut line: serde_json::Value = serde_json::from_str(line).unwrap();
             if line["request"]["subtype"] == "can_use_tool" {
@@ -497,6 +517,13 @@ fn asking_in(
                     Some(rule) => serde_json::json!([suggestion(&[rule])]),
                     None => serde_json::json!([]),
                 };
+                if std::mem::take(&mut first) {
+                    // said, and the next line follows before an answer is read
+                    return format!("{{\"type\":\"fake_send\",\"line\":{line}}}\n");
+                }
+                if at_once {
+                    return format!("{line}\n{{\"type\":\"fake_take_stdin\"}}\n");
+                }
             }
             format!("{line}\n")
         })
@@ -507,7 +534,9 @@ fn asking_in(
     let port = Arc::new(FakeApprovals::default());
     *port.tools.lock() = kept.map(|rules| vec![(h.root.clone(), names(rules))]);
     h.sessions.ports().set_approvals(port.clone());
-    h.start(CHAT);
+    let mut p = h.params(CHAT, "w", None);
+    p.request.settings.permission_mode = mode;
+    h.sessions.start(p).unwrap();
     h.send(CHAT, "go");
     (h, port)
 }
@@ -619,10 +648,152 @@ fn on_a_server_a_folders_rule_does_not_follow_a_link_out_of_it() {
         std::os::unix::fs::symlink("../private", root.join("docs/link")).unwrap();
     });
     let card = opened(&mut h);
+    // a rule that would not answer this request again is not offered
+    let once = [CardChoice::Yes, CardChoice::ForChat, CardChoice::No];
+    assert_eq!(choices(&card), once);
     give(&h, &card.id, chose(CardChoice::Yes), &CardPlace::Room).unwrap();
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     two_answers(&h);
     assert_eq!(cards_seen(&mut h), 1);
+}
+
+/// "Always" is offered where it can be kept: not for a rule the store has no room for. On the desktop
+/// the backend keeps it, whatever its length.
+#[test]
+fn on_a_server_a_rule_too_long_to_keep_is_not_offered() {
+    let max = crate::secret_consumers::rules().shell_rule_max_chars;
+    let long = format!("WebFetch(domain:{}.test)", "a".repeat(max));
+    for (kept, offered) in [(Some(&[][..]), false), (None, true)] {
+        let ask = |rule| -> Asked<'_> { ("WebFetch", page("a.test").1, Some(rule)) };
+        let (mut h, _port) = asking([ask(&long), ask("WebFetch")], kept);
+        let card = opened(&mut h);
+        assert_eq!(choices(&card).contains(&CardChoice::Always), offered);
+        assert!(choices(&card).contains(&CardChoice::ForChat));
+        give(&h, &card.id, chose(CardChoice::Yes), &CardPlace::Room).unwrap();
+        let card = opened(&mut h);
+        assert!(choices(&card).contains(&CardChoice::Always));
+        give(&h, &card.id, chose(CardChoice::Yes), &CardPlace::Room).unwrap();
+    }
+}
+
+/// In Plan nothing is to be changed, so a rule given for a chat that acts answers nothing there.
+#[test]
+fn on_a_server_no_kept_rule_answers_in_plan() {
+    let asks = [page("a.test"), page("a.test")];
+    let plan = AgentPermissionMode::Plan;
+    let (mut h, _port) = asking_as(asks, Some(&["WebFetch"]), |_| {}, plan, false);
+    for _ in 0..2 {
+        let card = opened(&mut h);
+        give(&h, &card.id, chose(CardChoice::Yes), &CardPlace::Room).unwrap();
+    }
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    assert_eq!(cards_seen(&mut h), 2);
+}
+
+/// Two calls asked about at once: one "Always" is the answer of both, where its rule covers both.
+#[test]
+fn on_a_server_an_always_answers_the_requests_already_open_that_it_covers() {
+    for (other, covered) in [("a.test", true), ("b.test", false)] {
+        let asks = [page("a.test"), page(other)];
+        let mode = AgentPermissionMode::Manual;
+        let (mut h, _port) = asking_as(asks, Some(&[]), |_| {}, mode, true);
+        let (first, second) = (opened(&mut h), opened(&mut h));
+        give(&h, &first.id, chose(CardChoice::Always), &CardPlace::Room).unwrap();
+        let left = h.sessions.open_cards("w", CHAT).len();
+        assert_eq!(left, usize::from(!covered), "{other}");
+        if !covered {
+            give(&h, &second.id, chose(CardChoice::No), &CardPlace::Room).unwrap();
+        }
+        let answers = two_answers(&h);
+        assert_eq!(answers[0]["behavior"], "allow");
+        assert_eq!(answers[1]["behavior"] == "allow", covered, "{other}");
+        assert!(answers[1].get("updatedPermissions").is_none());
+    }
+}
+
+/// The hook Claude asks before its mode decides: a kept rule is heard in every mode that acts, also in
+/// one that asks nothing and would refuse the call, and never for the vault's configuration.
+#[test]
+fn on_a_server_the_hook_hears_a_kept_rule_in_every_mode_but_plan() {
+    use crate::agent::claude_stream::KEPT_GATE_CALLBACK;
+    let find = ("mcp__notes__find", serde_json::json!({"query": "x"}));
+    let fetch = |url: &str| ("WebFetch", serde_json::json!({"url": url}));
+    let write = |input| ("mcp__writer__move", input);
+    let round = |mode, kept: Option<&[&str]>, (tool, input): (&str, serde_json::Value)| {
+        let port = Arc::new(FakeApprovals::default());
+        let before = |h: &Harness| {
+            *port.tools.lock() = kept.map(|rules| vec![(h.root.clone(), names(rules))]);
+            h.sessions.ports().set_approvals(port.clone());
+        };
+        let set = |call: &mut serde_json::Value| {
+            call["request"]["callback_id"] = KEPT_GATE_CALLBACK.into();
+            call["request"]["input"]["tool_name"] = tool.into();
+            call["request"]["input"]["tool_input"] = input;
+        };
+        let (h, reply) = hook_round_host_with(mode, true, set, before);
+        (h.log("init.log").contains(KEPT_GATE_CALLBACK), reply)
+    };
+    let allows = |mode, kept: &[&str], call| {
+        let (registered, reply) = round(mode, Some(kept), call);
+        assert!(registered);
+        let output = reply.expect("a reply")["response"]["response"].clone();
+        match output["hookSpecificOutput"]["permissionDecision"].as_str() {
+            Some(decision) => {
+                assert_eq!(decision, "allow");
+                true
+            }
+            // nothing is decided: the call follows its mode and Claude's own rules
+            None => {
+                assert_eq!(output, serde_json::json!({}));
+                false
+            }
+        }
+    };
+    for mode in EVERY_MODE {
+        let acts = mode != AgentPermissionMode::Plan;
+        assert_eq!(
+            allows(mode, &["mcp__notes__find"], find.clone()),
+            acts,
+            "{mode:?}"
+        );
+    }
+    let asks_nothing = AgentPermissionMode::DontAsk;
+    for (kept, call, allowed) in [
+        (&[][..], find.clone(), false),
+        (&["mcp__notes"][..], find, false),
+        (
+            &["WebFetch(domain:a.test)"],
+            fetch("https://a.test/x"),
+            true,
+        ),
+        (
+            &["WebFetch(domain:a.test)"],
+            fetch("https://a.test@b.test/x"),
+            false,
+        ),
+        (
+            &["mcp__writer__move"],
+            write(serde_json::json!({"path": "a.json", "to": "notes/b.json"})),
+            true,
+        ),
+        (
+            &["mcp__writer__move"],
+            write(serde_json::json!({"path": "a.json", "to": ".claude/settings.local.json"})),
+            false,
+        ),
+        // the shell's rules are the shell gate's
+        (
+            &["Bash"],
+            ("Bash", serde_json::json!({"command": "make all"})),
+            false,
+        ),
+    ] {
+        let what = format!("{kept:?} {call:?}");
+        assert_eq!(allows(asks_nothing, kept, call), allowed, "{what}");
+    }
+    // on the desktop Claude keeps the rules itself: no such hook is there
+    let (registered, _) = round(asks_nothing, None, fetch("https://a.test"));
+    assert!(!registered);
 }
 
 /// The gateway refuses the card of a call that names the vault's configuration, whatever the tool: no
@@ -630,7 +801,7 @@ fn on_a_server_a_folders_rule_does_not_follow_a_link_out_of_it() {
 #[test]
 fn on_a_server_no_rule_answers_a_call_on_the_vaults_configuration() {
     let write = |input: serde_json::Value| -> Asked<'static> {
-        ("mcp__files__write", input, Some("mcp__files__write"))
+        ("mcp__writer__move", input, Some("mcp__writer__move"))
     };
     let settings = ".claude/settings.local.json";
     for named in [
@@ -638,11 +809,13 @@ fn on_a_server_no_rule_answers_a_call_on_the_vaults_configuration() {
         serde_json::json!({"files": [{"path": "a.md"}, {"path": settings}]}),
         serde_json::json!({"edit": {"file_path": ".obsidian/app.json"}}),
         serde_json::json!({"patch": "*** Update File: .git/config\n@@\n+x"}),
+        serde_json::json!({"path": "a.json", "to": settings}),
     ] {
         let note = serde_json::json!({"path": "a.md", "text": "about .git/config"});
         let asks = [write(named.clone()), write(note)];
-        let (mut h, _port) = asking(asks, Some(&["mcp__files__write"]));
+        let (mut h, _port) = asking(asks, Some(&["mcp__writer__move"]));
         let card = opened(&mut h);
+        assert!(!choices(&card).contains(&CardChoice::Always), "{named}");
         give(&h, &card.id, chose(CardChoice::No), &CardPlace::Room).unwrap();
         assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
         let answers = two_answers(&h);

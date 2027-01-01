@@ -10613,7 +10613,18 @@ fn hook_round_host(
     approvals: bool,
     set: impl FnOnce(&mut serde_json::Value),
 ) -> (Harness, Option<serde_json::Value>) {
+    hook_round_host_with(mode, approvals, set, |_| {})
+}
+
+/// [`hook_round_host`] on a harness `before` prepares.
+fn hook_round_host_with(
+    mode: super::events::AgentPermissionMode,
+    approvals: bool,
+    set: impl FnOnce(&mut serde_json::Value),
+    before: impl FnOnce(&Harness),
+) -> (Harness, Option<serde_json::Value>) {
     let mut h = Harness::new(&["ok-turn"], "hook");
+    before(&h);
     std::fs::write(h.fdir.join("version.txt"), "2.1.335").unwrap();
     std::fs::create_dir_all(h.root.join(".git")).unwrap();
     #[cfg(unix)]

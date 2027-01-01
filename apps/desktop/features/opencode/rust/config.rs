@@ -145,13 +145,10 @@ fn deny_skills(agents: &mut Map<String, Value>, table: &ToolTable, names: &[Stri
     }
 }
 
-/// The permission action OpenCode asks for, with `<folder>/*`, before a file tool leaves the chat's
-/// folder.
-pub(super) const EXTERNAL_FOLDER: &str = "external_directory";
-
 /// The denies of a server's own folders (`protected`, absolute) for every tool of the table that
-/// opens files, and for leaving the chat's folder towards one: no agent can reach them, whatever the
-/// mode. OpenCode compares the path as it is written; what leads there through a link is refused
+/// opens files, and for leaving the chat's folder towards one (`external_directory`, asked with
+/// `<folder>/*` before a file tool does: `ToolTable::file_actions`): no agent can reach them, whatever
+/// the mode. OpenCode compares the path as it is written; what leads there through a link is refused
 /// when it asks (`ShellGate::refuse_files`).
 fn deny_files(agents: &mut Map<String, Value>, table: &ToolTable, protected: &[PathBuf]) {
     let patterns: Vec<String> = protected
@@ -163,7 +160,7 @@ fn deny_files(agents: &mut Map<String, Value>, table: &ToolTable, protected: &[P
     let tools = table.rows().iter().map(|r| r.name.as_str());
     for action in tools
         .filter(|t| table.opens_files(t))
-        .chain([EXTERNAL_FOLDER])
+        .chain(table.file_actions().iter().map(String::as_str))
     {
         deny_where_reached(agents, action, &patterns);
     }
@@ -1109,7 +1106,7 @@ mod tests {
             "edit",
             "write",
             "apply_patch",
-            EXTERNAL_FOLDER,
+            "external_directory",
         ] {
             for path in [
                 "/data/writer",

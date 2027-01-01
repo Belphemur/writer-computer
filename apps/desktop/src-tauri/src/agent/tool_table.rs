@@ -102,8 +102,12 @@ impl Row {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Raw {
     tools: Vec<Row>,
+    /// What a permission request can be for that is no tool and is about files.
+    #[serde(default)]
+    file_actions: Vec<String>,
     #[serde(default)]
     mcp: Option<Mcp>,
 }
@@ -132,6 +136,7 @@ impl Mcp {
 #[derive(Debug)]
 pub struct ToolTable {
     rows: Vec<Row>,
+    file_actions: Vec<String>,
     pub mcp: Option<Mcp>,
 }
 
@@ -181,6 +186,7 @@ impl ToolTable {
         }
         Ok(ToolTable {
             rows: raw.tools,
+            file_actions: raw.file_actions,
             mcp: raw.mcp,
         })
     }
@@ -217,9 +223,15 @@ impl ToolTable {
     /// denies of a server's protected folders are about.
     pub const FILE_KINDS: [Kind; 3] = [Kind::Read, Kind::Search, Kind::Edit];
 
-    /// A tool that opens, lists, searches or changes files by their path.
+    /// Does a request for `tool` name files or folders: a tool that opens, lists, searches or changes
+    /// files by their path, or one of [`Self::file_actions`]? The one answer for every backend.
     pub fn opens_files(&self, tool: &str) -> bool {
-        Self::FILE_KINDS.contains(&self.kind(tool))
+        Self::FILE_KINDS.contains(&self.kind(tool)) || self.file_actions.iter().any(|a| a == tool)
+    }
+
+    /// The permission actions of the backend that are about files and are no tool.
+    pub fn file_actions(&self) -> &[String] {
+        &self.file_actions
     }
 
     /// A tool that starts a sub-agent.

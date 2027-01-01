@@ -16,7 +16,7 @@ use super::skills::{native_refusals, DiskSkill, Refusals};
 use super::skills_wiring::{SkillsAdapter, SkillsLaunch};
 use super::subagents::role_model;
 use super::tool_route::Route;
-use super::tool_table::{Role, ToolTable};
+use super::tool_table::{Kind, Role, ToolTable};
 use crate::cli::mcp::ToolSpec;
 use crate::managed_skills::{Bundle, UserSkills, PLUGIN_NAME, USER_PLUGIN_NAME};
 use serde_json::{json, Map, Value};
@@ -34,6 +34,28 @@ fn table() -> &'static ToolTable {
         ToolTable::parse(include_str!("../../../shared/agent-tools/claude.json"))
             .expect("shared/agent-tools/claude.json is a tool table")
     })
+}
+
+impl ClaudeAdapter {
+    /// The rule that would allow this call, as a suggestion in the CLI's shape, for a hook, which gets
+    /// none: a page's host, a file by its whole path, else the tool. A rule of the user in another
+    /// shape (a folder relative to the project, a skill's name) is not recognised by it.
+    pub fn rule_for(&self, tool: &str, input: &Value, cwd: &Path) -> Value {
+        let of = table().primary_arg(tool, input);
+        let content = match table().kind(tool) {
+            Kind::Fetch => of
+                .and_then(|u| url::Url::parse(u).ok())
+                .and_then(|u| Some(format!("domain:{}", u.host_str()?))),
+            // `//` starts an absolute path in the CLI's rules
+            Kind::Read | Kind::Edit => of.map(|p| format!("/{}", cwd.join(p).display())),
+            _ => None,
+        };
+        let mut rule = json!({ "toolName": tool });
+        if let Some(content) = content {
+            rule["ruleContent"] = json!(content);
+        }
+        json!({"type": "addRules", "behavior": "allow", "rules": [rule]})
+    }
 }
 
 /// The tool names behind the capabilities of a role, read off the table's roles (no name is
@@ -303,6 +325,22 @@ impl RoleAdapter for ClaudeAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rule_of_a_call_is_the_one_the_cli_would_save() {
+        let rule = |tool: &str, input: Value| {
+            ClaudeAdapter.rule_for(tool, &input, Path::new("/v"))["rules"][0].clone()
+        };
+        let web = |url: &str| rule("WebFetch", json!({"url": url}))["ruleContent"].clone();
+        assert_eq!(web("https://Docs.A.test:8443/x?y"), "domain:docs.a.test");
+        assert_eq!(web("https://a.test@b.test/"), "domain:b.test");
+        assert_eq!(web("not a url"), Value::Null);
+        let read = |path: &str| rule("Read", json!({"file_path": path}))["ruleContent"].clone();
+        assert_eq!(read("/data/a.md"), "//data/a.md");
+        assert_eq!(read("notes/a.md"), "//v/notes/a.md");
+        let other = rule("mcp__notes__find", json!({"path": "a.md"}));
+        assert_eq!(other, json!({"toolName": "mcp__notes__find"}));
+    }
     use crate::cli::mcp;
 
     #[test]

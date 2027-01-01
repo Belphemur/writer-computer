@@ -20,7 +20,8 @@ use super::chat_store::{self, id8};
 use super::config_sync::{self, Decision, McpWatch, Msg, Reason, StaleView};
 use super::events::*;
 use super::files::Outgoing;
-use super::permission_update::{allow_rules, covered_by_tools, tool_rules, updated_permissions};
+use super::kept_rules::{KeptRules, Request};
+use super::permission_update::{self, allow_rules, tool_rules, updated_permissions, Offered};
 use super::ports::{AgentPorts, ChatSessionInfo, FreshStart};
 use super::route_memory;
 use super::session::{EventLog, Shared, Sink, Timing};
@@ -39,7 +40,7 @@ use crate::pysandbox::grants::{self, Folder};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Weak};
@@ -229,6 +230,7 @@ impl SubModels {
 }
 
 struct PendingPerm {
+    tool: String,
     input: Value,
     suggestions: Vec<Value>,
     /// A `Bash` call waiting for approval: it is not running yet, so its command window
@@ -918,6 +920,7 @@ impl Session {
             spawner: spawner.clone(),
             inbound: inbound_tx,
             app_link: shared.ports.app_link(),
+            approvals: shared.ports.approvals(),
         })?;
         let log =
             EventLog::new(init.chat_id.clone(), init.sink, &spawner).map_err(|e| e.to_string())?;
@@ -2201,6 +2204,7 @@ impl Session {
                 g.pending.insert(
                     request_id.clone(),
                     PendingPerm {
+                        tool: tool.clone(),
                         input: input.clone(),
                         suggestions: suggestions.clone(),
                         command_call: tool_call_id
@@ -2222,6 +2226,7 @@ impl Session {
                 g.pending.insert(
                     request_id.clone(),
                     PendingPerm {
+                        tool: String::new(),
                         // the mapper keeps the CLI's own input, the answer is built from it
                         input: Value::Null,
                         suggestions: vec![],
@@ -4103,14 +4108,19 @@ impl Session {
         answer(true)
     }
 
-    /// The requests of `events` that the rules Writer keeps for this project cover
-    /// (`ApprovalsPort::tool_rules`; the shell's are the gate's). Two things come before a rule: a
-    /// call that names the vault's configuration stays a card, for the gateway to refuse, and a file
-    /// reached through a link is not the one a folder's rule is about (`covered_by_tools`). Reads
-    /// the store and the disk, so not under the session's lock.
+    /// The rules Writer keeps for this project (`kept_rules`), `None` on the desktop. Reads the store
+    /// and what it decides reads the disk, so not under the session's lock.
+    fn kept_rules(&self) -> Option<KeptRules<'_>> {
+        let mode = self.inner.lock().launch.settings.permission_mode;
+        let approvals = self.ports.approvals();
+        let tools = self.backend.tools();
+        KeptRules::of(&*approvals, tools, &self.root, &self.cwd, mode)
+    }
+
+    /// The requests of `events` that those rules answer.
     fn covered_by_kept_rules(&self, events: &[AgentEvent]) -> HashSet<String> {
         let tools = self.backend.tools();
-        let asks: Vec<_> = events
+        let mut asks = events
             .iter()
             .filter_map(|ev| match ev {
                 AgentEvent::PermissionRequest {
@@ -4119,33 +4129,60 @@ impl Session {
                     input,
                     suggestions,
                     ..
-                } if !tools.is_shell(tool) => Some((request_id, tool, input, suggestions)),
+                } if !tools.is_shell(tool) => Some((
+                    request_id,
+                    Request {
+                        tool,
+                        input,
+                        suggestions,
+                    },
+                )),
                 _ => None,
             })
-            .collect();
-        if asks.is_empty() {
-            return HashSet::new();
-        }
-        let kept = self.ports.approvals().tool_rules(&self.cwd);
-        let Some(kept) = kept.filter(|k| !k.is_empty()) else {
+            .peekable();
+        let Some(kept) = asks.peek().is_some().then(|| self.kept_rules()).flatten() else {
             return HashSet::new();
         };
-        // whichever argument of a file tool is the path: text that is none leads through no link
-        let linked = |tool: &str, input: &Value| {
-            let args = input.as_object().into_iter().flat_map(|o| o.values());
-            tools.opens_files(tool)
-                && args.filter_map(Value::as_str).any(|p| {
-                    crate::fs_entry::symlink_in_path(Path::new(""), &self.cwd.join(p)).is_some()
-                })
-        };
-        let files = Some((self.root.as_path(), self.cwd.as_path()));
-        asks.into_iter()
-            .filter(|(_, tool, input, suggestions)| {
-                covered_by_tools(suggestions, &kept, linked(tool, input))
-                    && !super::vault_config::touches_vault_config(input, files)
-            })
-            .map(|(id, ..)| id.clone())
+        asks.filter(|(_, ask)| kept.answers(ask))
+            .map(|(id, _)| id.clone())
             .collect()
+    }
+
+    /// A rule was saved: the requests that were open already and that it answers are answered too.
+    fn answer_covered(&self) {
+        let open: Vec<(String, String, Value, Vec<Value>)> = {
+            let g = self.inner.lock();
+            let asks = g.pending.iter();
+            asks.filter(|(_, p)| !p.shell && p.question.is_none())
+                .map(|(id, p)| {
+                    let (input, suggestions) = (p.input.clone(), p.suggestions.clone());
+                    (id.clone(), p.tool.clone(), input, suggestions)
+                })
+                .collect()
+        };
+        let Some(kept) = (!open.is_empty()).then(|| self.kept_rules()).flatten() else {
+            return;
+        };
+        for (id, tool, input, suggestions) in &open {
+            let ask = Request {
+                tool,
+                input,
+                suggestions,
+            };
+            if kept.answers(&ask) {
+                // one that ended or was answered meanwhile is over: nothing is left to do
+                let _ = self.permission(id, PermissionDecision::Allow, None, None, None);
+            }
+        }
+    }
+
+    /// The lasting answers a card of this chat offers for a request.
+    pub(crate) fn offered(&self, ask: &Request<'_>) -> Offered {
+        let tools = self.backend.tools();
+        match self.kept_rules() {
+            Some(kept) => kept.offered(ask),
+            None => permission_update::offered(ask.suggestions, &|t| tools.is_shell(t)),
+        }
     }
 
     pub(crate) fn permission(
@@ -4288,6 +4325,10 @@ impl Session {
         });
         if g.pending.is_empty() && g.state == AgentSessionState::AwaitingPermission {
             self.set_state(&mut g, AgentSessionState::Running, "permission");
+        }
+        drop(g);
+        if own_rule && !shell {
+            self.answer_covered();
         }
         Ok(())
     }

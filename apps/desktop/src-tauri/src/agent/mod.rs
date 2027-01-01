@@ -41,6 +41,7 @@ pub(crate) mod golden_tests;
 pub mod handoff;
 pub mod host_chats;
 pub mod host_settings;
+pub mod kept_rules;
 pub mod live_runs;
 pub mod mcp_auth;
 pub mod mcp_menu;

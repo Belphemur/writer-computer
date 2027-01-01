@@ -1,7 +1,10 @@
 //! Does a tool call name the vault's configuration? The one answer for a permission request: the
-//! gateway refuses such a card, and no kept rule answers it before (`runner.rs`). Tauri-free.
+//! gateway refuses such a card, and no kept rule answers it before (`kept_rules.rs`). Tauri-free.
 
 use std::path::Path;
+
+/// What tools call the file or folder they write to, beside a `path` or a `file`.
+const DESTINATIONS: [&str; 6] = ["to", "destination", "dest", "target", "output", "uri"];
 
 /// Does a permission request's tool input name a vault-config path?
 /// Walks the file tools' path keys (`file_path`, `path`, `notebook_path`, `file`), a backend's
@@ -11,8 +14,12 @@ use std::path::Path;
 /// `vault_ops::is_unattended_protected`, shared with the shell-word rule.
 ///
 /// `files` is the vault and the folder the tool's relative paths start from: a path is then also
-/// followed through links (`vault_ops::writes_protected`, as the hook on Claude's edit tools does).
+/// followed through links (`vault_ops::writes_protected`, as the hook on Claude's edit tools does),
+/// and the names other tools give a destination ([`DESTINATIONS`]) are read. Writer's own tools do
+/// not rest on that: they refuse at the write (`vault_ops::confine`).
 /// `None` for a shell request, whose `resources` are command text and not paths.
+///
+/// A tool can name its target in a way that is not known here; then the user is asked as for any call.
 pub fn touches_vault_config(input: &serde_json::Value, files: Option<(&Path, &Path)>) -> bool {
     type Hit<'a> = &'a dyn Fn(&str) -> bool;
 
@@ -72,28 +79,29 @@ pub fn touches_vault_config(input: &serde_json::Value, files: Option<(&Path, &Pa
         }
     }
 
-    fn walk(v: &serde_json::Value, path_hit: Hit) -> bool {
+    fn walk(v: &serde_json::Value, path_hit: Hit, files: bool) -> bool {
         match v {
             serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
                 let lower = key.to_ascii_lowercase();
-                if lower.contains("path") || lower == "file" {
+                let destination = files && DESTINATIONS.contains(&lower.as_str());
+                if lower.contains("path") || lower == "file" || destination {
                     any_string(value, path_hit)
                 } else if lower == "files" {
-                    files_hit(value, path_hit) || walk(value, path_hit)
+                    files_hit(value, path_hit) || walk(value, path_hit, files)
                 } else if lower == "resources" {
-                    any_string(value, path_hit) || walk(value, path_hit)
+                    any_string(value, path_hit) || walk(value, path_hit, files)
                 } else if lower == "patch" || lower == "patchtext" {
                     any_string(value, &|patch| patch_hits(patch, path_hit))
                 } else {
-                    walk(value, path_hit)
+                    walk(value, path_hit, files)
                 }
             }),
-            serde_json::Value::Array(items) => items.iter().any(|i| walk(i, path_hit)),
+            serde_json::Value::Array(items) => items.iter().any(|i| walk(i, path_hit, files)),
             _ => false,
         }
     }
 
-    walk(input, &path_hit)
+    walk(input, &path_hit, files.is_some())
 }
 
 #[cfg(test)]
@@ -187,5 +195,27 @@ mod tests {
             let input = serde_json::json!({"file_path": spelled});
             assert!(touches_vault_config(&input, None), "{spelled}");
         }
+    }
+
+    /// Another server's tool names its target its own way: read where the input's paths are files.
+    #[test]
+    fn a_destination_by_another_name_is_read_where_paths_are_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let files = Some((root.as_path(), root.as_path()));
+        for key in DESTINATIONS {
+            let to = |path: &str| serde_json::json!({"text": "x", key: path});
+            assert!(
+                touches_vault_config(&to(".claude/settings.json"), files),
+                "{key}"
+            );
+            assert!(!touches_vault_config(&to("notes/a.md"), files), "{key}");
+            assert!(
+                !touches_vault_config(&to(".claude/settings.json"), None),
+                "{key}"
+            );
+        }
+        let uri = serde_json::json!({"uri": format!("file://{}/.git/config", root.display())});
+        assert!(touches_vault_config(&uri, files));
     }
 }

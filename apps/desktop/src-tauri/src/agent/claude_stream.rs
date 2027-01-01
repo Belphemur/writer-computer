@@ -51,6 +51,9 @@ pub const TOOL_GATE_CALLBACK: &str = "writer-tool-gate";
 /// The callback id of the hook on the edit tools of an unattended chat (`ShellGate::decide_edit`):
 /// no permission mode lets such a chat change the vault's configuration.
 pub const EDIT_GATE_CALLBACK: &str = "writer-edit-gate";
+/// The callback id of the hook on every tool where Writer keeps the lasting answers (a server,
+/// `kept_rules`): the CLI does not know them, and a mode that asks nothing would refuse the call.
+pub const KEPT_GATE_CALLBACK: &str = "writer-kept-gate";
 
 /// A `hook_callback` the CLI sent (shape pinned by `fixtures/claude-hook-pretooluse.json`).
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +67,8 @@ pub struct HookCall {
     /// The sub-agent's own type when the CLI says it (`agent_type` of the hook input), `None` for
     /// the main agent or a CLI that does not.
     pub agent_type: Option<String>,
+    /// The CLI says it is in plan mode (it can go there by itself).
+    pub plan: bool,
 }
 
 /// An `mcp_message` control request: the CLI carries a JSON-RPC message for an in-process MCP server
@@ -871,6 +876,7 @@ impl ClaudeStreamMapper {
                     .and_then(|i| str_of(i, "agent_type"))
                     .filter(|t| !t.is_empty())
                     .map(str::to_string),
+                plan: input.and_then(|i| str_of(i, "permission_mode")) == Some("plan"),
             });
             return;
         }
@@ -1287,7 +1293,8 @@ pub fn encode_permission_deny(request_id: &str, message: &str) -> String {
 
 /// The `initialize` control request: Writer's own `PreToolUse` hooks (`gates`: which tools, named by
 /// the tool table, and the callback they are answered as over this channel, ADR 2026-12-02,
-/// decision 2): the shell gate, and in an unattended chat the edit gate; and the in-process MCP servers the host serves on this channel (`sdkMcpServers`, ADR
+/// decision 2): the shell gate, in an unattended chat the edit gate, and on a server the gate of the
+/// kept rules; and the in-process MCP servers the host serves on this channel (`sdkMcpServers`, ADR
 /// 2026-12-15: the CLI then sends their messages as `mcp_message` requests, the server's
 /// `initialize` before it answers this one), each with the hook on its tools that approves them
 /// ([`TOOL_GATE_CALLBACK`]): a server is never named without it.
@@ -1371,8 +1378,9 @@ pub fn encode_hook_answer_with(
     .to_string()
 }
 
-/// The answer of the hook on Writer's own tools: `allow` (no question, in every permission mode,
-/// `fixtures/k-k03f-hook-allows.json`) or nothing decided (the CLI's own rules and cards apply).
+/// The answer of the hook on Writer's own tools and of the one on the kept rules: `allow` (no
+/// question, in every permission mode, `fixtures/k-k03f-hook-allows.json`) or nothing decided (the
+/// CLI's own rules and cards apply).
 pub fn encode_tool_hook_answer(request_id: &str, allow: bool) -> String {
     let output = if allow {
         json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}})

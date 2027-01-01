@@ -55,7 +55,7 @@ A backend kills a tool call after its own limit: Claude's Bash tool stops at 120
   - a writable folder;
   - a saved shell rule.
 
-  Each is confirmed through the native dialog (`ConfirmPort`), because a webview plugin can press a card but can't press the dialog. They're stored in Writer's keychain document, never in a file the agent can write. On a server that holds for the "Always" of every tool (`ApprovalsPort::tool_rules`); on the desktop a tool that is not the shell leaves it to its backend.
+  Each is confirmed through the native dialog (`ConfirmPort`), because a webview plugin can press a card but can't press the dialog. They're stored in Writer's keychain document, never in a file the agent can write. On a server that holds for the "Always" of every tool (`ApprovalsPort::tool_rules`); on the desktop a tool that is not the shell leaves it to its backend. Whether such a rule answers a request, and whether a card offers Always, is decided in `agent/kept_rules.rs` only: never offer an Always that would not answer the same request again.
 
   A chat on a server has no dialog there. In its Matrix room the user's reaction is the confirmation (`secret_confirm::AnsweredByUser`, for answers that came from a room or a paired desktop only). The desktop that follows the chat asks in its own native dialog before it sends the answer.
 

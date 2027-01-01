@@ -29,11 +29,12 @@ use super::claude_stream::{
     encode_mcp_response, encode_permission_allow, encode_permission_deny, encode_queued_message,
     encode_set_model, encode_set_permission_mode, encode_steer_message, encode_tool_hook_answer,
     encode_user_message, parse_cancel_queued_response, ClaudeSpawn, ClaudeStreamMapper, HookCall,
-    McpMessage, McpRequest, SessionRef, EDIT_GATE_CALLBACK, SHELL_GATE_CALLBACK,
-    TOOL_GATE_CALLBACK,
+    McpMessage, McpRequest, SessionRef, EDIT_GATE_CALLBACK, KEPT_GATE_CALLBACK,
+    SHELL_GATE_CALLBACK, TOOL_GATE_CALLBACK,
 };
 use super::env;
 use super::events::*;
+use super::kept_rules::{KeptRules, Request};
 use super::mcp_wiring::ToolsAdapter;
 use super::permission_update::updated_permissions;
 use super::ports::{AppLinkPort, InAppCall};
@@ -179,8 +180,8 @@ struct State {
     /// The chat's gate, for the user's saved "Always allow" rules only: kept whether or not the
     /// CLI can run the hook (a rule answers the CLI's ask either way).
     saved: Option<super::shell_gate::ShellGate>,
-    /// Is the chat in auto mode now (`ShellGate::in_auto`)?
-    auto: bool,
+    /// The chat's permission mode now.
+    mode: AgentPermissionMode,
     /// The request id of this process's `initialize` (the hook registration and the in-process
     /// server), until it is answered.
     init_request: Option<String>,
@@ -251,6 +252,8 @@ pub struct StdioTransport {
     write_tx: Sender<Outgoing>,
     /// How an in-process tool of this chat asks the app.
     app_link: Arc<dyn AppLinkPort>,
+    /// The rules Writer keeps, for the hook on every tool (`kept_rule_answers`).
+    approvals: Arc<dyn super::ports::ApprovalsPort>,
     state: Mutex<State>,
 }
 
@@ -286,6 +289,7 @@ pub(super) fn connect_concrete(init: TransportInit) -> Result<Arc<StdioTransport
         proc_cell: cell,
         write_tx,
         app_link: init.app_link,
+        approvals: init.approvals,
         state: Mutex::new(State {
             gen: 0,
             starting: false,
@@ -303,7 +307,7 @@ pub(super) fn connect_concrete(init: TransportInit) -> Result<Arc<StdioTransport
             mode_request: None,
             gate: None,
             saved: None,
-            auto: false,
+            mode: AgentPermissionMode::Manual,
             init_request: None,
             authors: super::sub_tracker::SubTracker::new(ClaudeAdapter.tool_table()),
             server_initialized: None,
@@ -790,7 +794,7 @@ impl StdioTransport {
         let gate = {
             let st = self.state.lock();
             let saved = (st.gen == gen).then(|| st.saved.clone()).flatten();
-            saved.map(|g| g.in_auto(st.auto))
+            saved.map(|g| g.in_auto(st.mode == AgentPermissionMode::Auto))
         };
         let Some(gate) = gate else {
             return (events, Vec::new());
@@ -834,13 +838,22 @@ impl StdioTransport {
             );
             return;
         }
+        if call.callback_id == KEPT_GATE_CALLBACK {
+            let allow = self.kept_rule_answers(&call);
+            self.answer_to(
+                serial,
+                target,
+                encode_tool_hook_answer(&call.request_id, allow),
+            );
+            return;
+        }
         let (gate, read_only) = {
             let st = self.state.lock();
             (
                 (st.gen == gen)
                     .then(|| st.gate.clone())
                     .flatten()
-                    .map(|g| g.in_auto(st.auto)),
+                    .map(|g| g.in_auto(st.mode == AgentPermissionMode::Auto)),
                 Self::read_only_caller(&st, &call),
             )
         };
@@ -909,6 +922,34 @@ impl StdioTransport {
                 .authors
                 .must_confine(call.tool_use_id.as_deref(), &is_read_only),
         }
+    }
+
+    /// Does a rule Writer keeps allow the call, before the CLI's mode is asked? The hook carries no
+    /// suggestion, so the adapter says what rule would allow the call (`ClaudeAdapter::rule_for`); what
+    /// it cannot say is left to the CLI, and its question to the chat. A read-only sub-agent gets
+    /// nothing from a rule given for the chat.
+    fn kept_rule_answers(&self, call: &HookCall) -> bool {
+        let (mode, read_only) = {
+            let st = self.state.lock();
+            (st.mode, Self::read_only_caller(&st, call))
+        };
+        if read_only || call.plan {
+            return false;
+        }
+        let tools = ClaudeAdapter.tool_table();
+        let suggestions = [ClaudeAdapter.rule_for(&call.tool_name, &call.tool_input, &self.cwd)];
+        let allow = KeptRules::of(&*self.approvals, tools, &self.root, &self.cwd, mode)
+            .is_some_and(|kept| {
+                kept.answers(&Request {
+                    tool: &call.tool_name,
+                    input: &call.tool_input,
+                    suggestions: &suggestions,
+                })
+            });
+        if allow {
+            log::info!(target: "agent", "agent: a saved rule allowed a tool call");
+        }
+        allow
     }
 
     /// The hook's `allow` on Writer's own tool `tool` (see `answer_hook`). A read-only caller gets
@@ -1192,7 +1233,7 @@ impl StdioTransport {
             st.mode_request = None;
             st.gate = gate.clone();
             st.saved = launch.shell_gate.clone();
-            st.auto = settings.permission_mode == AgentPermissionMode::Auto;
+            st.mode = settings.permission_mode;
             st.init_request = None;
             st.init_wait = None;
             if !(hook_failed || server_failed) {
@@ -1250,6 +1291,9 @@ impl StdioTransport {
                     if non_desktop {
                         let edits = table.names_of_kind(Kind::Edit).join("|");
                         gates.push((edits, EDIT_GATE_CALLBACK));
+                    }
+                    if self.approvals.tool_rules(&self.cwd).is_some() {
+                        gates.push((".*".into(), KEPT_GATE_CALLBACK));
                     }
                 }
                 let gates: Vec<(&str, &str)> = gates
@@ -1551,7 +1595,7 @@ impl Transport for StdioTransport {
         let mut st = self.state.lock();
         let id = st.next_id("mode");
         st.mode_request = Some(id.clone());
-        st.auto = mode == AgentPermissionMode::Auto;
+        st.mode = mode;
         // a process started again in this one's place starts in it
         if let Some(restart) = &mut st.restart {
             restart.launch.settings.permission_mode = mode;
