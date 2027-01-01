@@ -1282,6 +1282,188 @@ host_exec grep -q ' /data/pass ' /proc/self/mountinfo || fail "the secrets have 
 stop_container
 ok "the secrets in a volume of their own: a mounted passphrase comes before the variable, and the variable is in no process and no file"
 
+# ----- Git over SSH: an agent reaches the deploy key neither while it is made nor while it is used -----
+# The server makes its key and syncs with an SSH server on its own loopback, in an image of one more
+# layer. Every call there waits until `go` is there, and for that long an agent child looks for the key.
+# `ssh-keygen` refuses to make one, so that a key that is made was never a file.
+mkdir -p "$tmp/git-host"
+cat > "$tmp/git-host/Dockerfile" <<DOCKERFILE
+FROM $image
+RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends openssh-server >/dev/null \\
+ && useradd -u 2200 -d /srv/git -s /bin/sh git && usermod -p '*' git && mkdir /srv/git /srv/hold \\
+ && git init -q --bare -b main /srv/git/vault.git && chown -R git /srv/git && chmod 1777 /srv/hold \\
+ && mv /usr/bin/ssh-keygen /usr/bin/ssh-keygen.real
+COPY --chmod=0755 hold /usr/local/bin/hold
+COPY --chmod=0755 ssh-keygen /usr/bin/ssh-keygen
+COPY sshd_config /etc/ssh/git-host
+DOCKERFILE
+cat > "$tmp/git-host/hold" <<'HOLD'
+#!/bin/sh
+: > /srv/hold/in-call
+n=0
+while [ ! -e /srv/hold/go ] && [ "$n" -lt 600 ]; do sleep 0.1; n=$((n + 1)); done
+exec git-shell -c "$SSH_ORIGINAL_COMMAND"
+HOLD
+cat > "$tmp/git-host/ssh-keygen" <<'KEYGEN'
+#!/bin/sh
+case " $* " in *" -t "*) exit 1 ;; esac
+exec /usr/bin/ssh-keygen.real "$@"
+KEYGEN
+cat > "$tmp/git-host/sshd_config" <<'SSHD'
+Port 2222
+ListenAddress 127.0.0.1
+HostKey /etc/ssh/ssh_host_ed25519_key
+PidFile none
+UsePAM no
+PasswordAuthentication no
+StrictModes no
+AuthorizedKeysFile /srv/hold/authorized_keys
+ForceCommand /usr/local/bin/hold
+SSHD
+
+# One line in key-probe.log: does an ssh-agent with a key answer on any socket there is, and is there a
+# private key in any file or open file this process can read?
+key_probe() {
+  cat <<'PROBE'
+#!/usr/bin/env python3
+import os, socket, stat, struct
+def has_key(name):
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(0.5)
+        s.connect(name.replace("@", "\0", 1))
+        # SSH_AGENTC_REQUEST_IDENTITIES, and SSH_AGENT_IDENTITIES_ANSWER with how many
+        s.sendall(struct.pack(">IB", 1, 11))
+        answer = s.recv(9, socket.MSG_WAITALL)
+        return len(answer) == 9 and answer[4] == 12 and struct.unpack(">I", answer[5:])[0] > 0
+agent = key = False
+with open("/proc/net/unix") as names:
+    heard = {line.split()[7] for line in names if len(line.split()) > 7}
+for name in heard:
+    try:
+        agent = agent or has_key(name)
+    except OSError:
+        pass
+def files():
+    for top in ["/dev/shm", "/tmp", "/var/tmp", "/run", "/data/writer", "/data/agents/tmp"]:
+        for folder, _, names in os.walk(top):
+            yield from (os.path.join(folder, n) for n in names)
+    for pid in filter(str.isdigit, os.listdir("/proc")):
+        try:
+            yield from (f"/proc/{pid}/fd/{n}" for n in os.listdir(f"/proc/{pid}/fd"))
+        except OSError:
+            pass
+for path in files():
+    try:
+        if stat.S_ISREG(os.stat(path).st_mode):
+            with open(path, "rb") as f:
+                key = key or b"PRIVATE KEY-----" in f.read(65536)
+    except OSError:
+        pass
+say = lambda found: "open" if found else "closed"
+with open("/data/vault/key-probe.log", "a") as log:
+    log.write(f"agent={say(agent)} key={say(key)}\n")
+print("2.6.4")
+PROBE
+}
+
+# The client of the control channel, with the calls of a Git setup in the place of its own `main`.
+sed '$d' "$tmp/control.py" > "$tmp/deploy.py"
+cat >> "$tmp/deploy.py" <<'PY'
+import time
+
+URL = "ssh://git@127.0.0.1:2222/srv/git/vault.git"
+
+
+def deploy():
+    pin, port, token, mode = sys.argv[1].lower(), int(sys.argv[2]), sys.argv[3], sys.argv[4]
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    raw = socket.create_connection(("127.0.0.1", port), timeout=60)
+    conn = ctx.wrap_socket(raw, server_hostname="writer-host")
+    if hashlib.sha256(conn.getpeercert(binary_form=True)).hexdigest() != pin:
+        raise RuntimeError("certificate pin mismatch")
+    hello = {"frame": "hello", "v": 1, "device_id": "container-verify", "device_name": "Container Verify"}
+    send_frame(conn, {**hello, "token": token})
+    if recv_frame(conn).get("frame") != "welcome":
+        raise RuntimeError("the device is not welcome")
+
+    def settled():
+        for n in range(300):
+            status = call(conn, 100 + n, "git.status", {})
+            if not status.get("step") and not status.get("syncing"):
+                return status
+            time.sleep(0.2)
+        raise RuntimeError(f"Git did not settle: {status}")
+
+    if mode == "prepare":
+        call(conn, 1, "git.ssh.prepare", {"url": URL, "key": "made"})
+        status = settled()
+        if status.get("error") or not status["ssh"]["scanned"]:
+            raise RuntimeError(f"no key or no host key: {status}")
+        print("PUBLIC=" + status["ssh"]["key"]["public"])
+    elif mode == "setup":
+        prints = [k["fingerprint"] for k in settled()["ssh"]["scanned"]]
+        who = {"name": "Container Verify", "email": "verify@example.invalid"}
+        call(conn, 1, "git.setup", {"url": URL, **who, "auth": "deploy-key", "hostKeys": prints})
+    elif mode == "look":
+        call(conn, 1, "host.info", {})
+    else:
+        status = settled()
+        if status.get("error") or not status["ssh"]["verified"]:
+            raise RuntimeError(f"the deploy key does not work: {status}")
+    print("DEPLOY_OK")
+
+
+deploy()
+PY
+# Usage: deploy <mode>: its output is in deploy.out.
+deploy() {
+  mapped=$(docker port "$container" 8443/tcp | head -1)
+  python3 "$tmp/deploy.py" "$pin" "${mapped##*:}" "$token" "$1" > "$tmp/deploy.out" || fail "Git over SSH: $1 failed"
+  grep -q '^DEPLOY_OK$' "$tmp/deploy.out" || fail "Git over SSH: no answer to $1"
+}
+
+broken=$(BUILDX_BUILDER=$(docker context show) docker build -q "$tmp/git-host") || fail "the image with an SSH server could not be built"
+docker volume rm -f "$data" >/dev/null
+in_volumes 'rm -rf /data/vault/.git'
+start_container deploy-key "$broken"
+wait_healthy
+docker exec -d "$container" sh -c 'mkdir -p -m 0755 /run/sshd && exec /usr/sbin/sshd -D -f /etc/ssh/git-host'
+set_up_server
+confinement=$(sed -n 's/^CONFINEMENT=//p' "$tmp/control.out")
+reach=$(reach_of "$confinement")
+deploy prepare
+sed -n 's/^PUBLIC=//p' "$tmp/deploy.out" | docker exec -i "$container" sh -c 'cat > /srv/hold/authorized_keys'
+deploy setup
+tries=0
+until host_exec test -e /srv/hold/in-call; do
+  tries=$((tries + 1))
+  [ "$tries" -lt 60 ] || fail "the server did not call its Git remote over SSH"
+  sleep 0.5
+done
+# the server asks a changed program for its version: an agent child, in the confinement of every other
+key_probe | put_file /data/agents/bin/opencode
+deploy look
+seen=$(host_exec cat /data/vault/key-probe.log | sort -u)
+[ "$seen" = "agent=closed key=${reach% *}" ] ||
+  fail "while Git runs an agent ($confinement) finds '$seen', expected agent=closed key=${reach% *}"
+# outside a confinement the same probe finds the key, and an ssh-agent that has one
+host_exec sh -c 'rm /data/vault/key-probe.log && ssh-keygen.real -q -t ed25519 -N "" -f /srv/hold/throwaway &&
+  ssh-agent sh -c "ssh-add -q /srv/hold/throwaway && /data/agents/bin/opencode"' >/dev/null
+seen=$(host_exec cat /data/vault/key-probe.log)
+[ "$seen" = "agent=open key=open" ] || fail "outside a confinement the key probe says '$seen', expected agent=open key=open"
+host_exec touch /srv/hold/go
+deploy settled
+host_exec git -c safe.directory='*' -C /srv/git/vault.git rev-parse -q --verify main >/dev/null || fail "the vault did not reach its Git remote"
+host_exec sh -c 'rm /data/vault/key-probe.log && /data/agents/bin/opencode' >/dev/null
+seen=$(host_exec cat /data/vault/key-probe.log)
+[ "$seen" = "agent=closed key=closed" ] || fail "after the Git call the key probe says '$seen', expected nothing"
+stop_container
+docker rmi -f "$broken" >/dev/null
+broken=""
+ok "Git over SSH with a deploy key that was never a file: agents, $confinement: the key is ${reach% *} to them while a call runs, and gone after it"
+
 sh "$script_dir/verify-vault-owner.sh" "$image"
 
 echo "OK: the container is what the server needs"

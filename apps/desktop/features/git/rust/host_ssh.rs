@@ -472,7 +472,7 @@ fn prepare_now(
         GitKeySource::Made => match to_make(&known, url, new) {
             None => None,
             Some(slot) => {
-                let (private, public) = ssh::make_key(exec, root)?;
+                let (private, public) = ssh::make_key()?;
                 save(host, slot, &private)?;
                 log::info!(target: "git", "git: a deploy key was made");
                 Some((slot, key(public)))

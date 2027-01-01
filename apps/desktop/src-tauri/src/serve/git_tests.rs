@@ -743,7 +743,7 @@ impl Rig {
         let bin = self.s.dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let text = format!(
-            "#!/bin/sh\nfor a in \"$@\"; do last=$a; case \"$a\" in IdentityAgent=*) s=${{a#*=}};; esac; done\nSSH_AUTH_SOCK=\"$s\" ssh-add -L >> '{}'\n{first}\neval \"exec '{}/git' ${{last#git-}}\"\n",
+            "#!/bin/sh\nwas=\nfor a in \"$@\"; do last=$a; if [ \"$was\" = -i ]; then key=$a; fi; was=$a; done\nssh-keygen -y -P '' -f \"$key\" >> '{}'\n{first}\neval \"exec '{}/git' ${{last#git-}}\"\n",
             self.s.dir.path().join("held").display(),
             test_script::git_dir().unwrap().display()
         );

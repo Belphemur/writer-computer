@@ -47,7 +47,7 @@ const CONTENT: Table = &[
             ("git/location.rs", 2),
             ("git/signing.rs", 2),
             // the 0700 folder of one call of `ssh`
-            ("git/ssh.rs", 3),
+            ("git/ssh.rs", 2),
             ("git/vouch.rs", 3),
             ("hotkeys.rs", 6),
             ("index/schema.rs", 3),
@@ -187,7 +187,7 @@ const LOOKS: Table = &[
             ("features/skills/rust/manifests.rs", 2),
             ("git/location.rs", 8),
             // the vault's folder as the name of its mounted key, twice, and what `/dev/shm` is
-            ("git/ssh.rs", 3),
+            ("git/ssh.rs", 2),
             ("git/transport.rs", 3),
             ("hotkeys.rs", 3),
             ("index/exempt.rs", 5),

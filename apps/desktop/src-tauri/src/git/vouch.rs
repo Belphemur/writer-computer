@@ -98,7 +98,7 @@ pub trait Secrets: Send + Sync {
     fn token(&self) -> Option<String>;
     /// The forge CLI's token for a host: [`Forge::token`].
     fn cli(&self, forge: &Forge, host: &str) -> Option<String>;
-    /// The private half of a deploy key of a headless host, for an `ssh-agent` of one call.
+    /// The private half of a deploy key of a headless host, for the `ssh` of one call.
     fn deploy_key(&self, _slot: ssh::Slot) -> Option<String> {
         None
     }

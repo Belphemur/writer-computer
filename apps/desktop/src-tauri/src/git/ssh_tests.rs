@@ -1,6 +1,6 @@
-//! A host's calls over SSH with a fake `ssh` that writes down how it was started, asks the agent it was
-//! told of what it holds, and starts the asked `git-upload-pack` or `git-receive-pack` on a bare
-//! repository of this disk. Keys are made and held by the machine's own `ssh-keygen` and `ssh-agent`.
+//! A host's calls over SSH with a fake `ssh` that writes down how it was started, reads the key it was
+//! told of, and starts the asked `git-upload-pack` or `git-receive-pack` on a bare repository of this
+//! disk. Keys are read by the machine's own `ssh-keygen`.
 //! No host is contacted.
 
 use super::super::host_rig::Rig;
@@ -10,7 +10,7 @@ use super::*;
 use crate::features::scope::Spawner;
 use crate::ipc::peer::SystemProcesses;
 use crate::test_script::{openssh, write_program, HANG};
-use std::sync::Arc;
+use std::time::Instant;
 
 const BLOB: &str = "AAAAC3NzaC1lZDI1NTE5AAAAIFfov8/YijVUvWv1KwWEcflwlW3MEA9/PvxjjCjfZ4Rd";
 
@@ -60,7 +60,7 @@ fn world() -> World {
     let text = format!("ssh://git@forge.test:2222{}", bare.display());
     let url = RemoteUrl::for_server(&text).unwrap();
     config_write::set_remote(&rig.root, REMOTE, &text).unwrap();
-    let (private, public) = make_key(&plain(&bin), &rig.root).unwrap();
+    let (private, public) = make_key().unwrap();
     Known::update(&rig.root, |k| {
         let key = Key {
             public,
@@ -100,7 +100,24 @@ impl World {
         let git = crate::test_script::git_dir().unwrap().join("git");
         let out = self.rig.outside.display().to_string();
         let body = format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{out}/args'\nenv > '{out}/env'\nfor a in \"$@\"; do last=$a; case \"$a\" in IdentityAgent=*) s=${{a#*=}};; UserKnownHostsFile=*) cat \"${{a#*=}}\" > '{out}/hosts';; esac; done\necho \"$s\" > '{out}/socket'\nSSH_AUTH_SOCK=\"$s\" ssh-add -L > '{out}/held'\n{first}\ncase \"$last\" in git-upload-pack*|git-receive-pack*) eval \"exec '{}' ${{last#git-}}\";; esac\necho 'no such command' >&2; exit 1\n",
+            r#"#!/bin/sh
+printf '%s\n' "$@" > '{out}/args'
+env > '{out}/env'
+echo $$ > '{out}/pid'
+was=
+for a in "$@"; do
+  last=$a
+  if [ "$was" = -i ]; then key=$a; fi
+  case "$a" in UserKnownHostsFile=*) hosts=${{a#*=}};; esac
+  was=$a
+done
+cat "$hosts" > '{out}/hosts'
+printf '%s\n' "$key" "$hosts" > '{out}/files'
+ssh-keygen -y -P '' -f "$key" > '{out}/held'
+{first}
+case "$last" in git-upload-pack*|git-receive-pack*) eval "exec '{}' ${{last#git-}}";; esac
+echo 'no such command' >&2; exit 1
+"#,
             git.display()
         );
         write_program(&self.bin.join("ssh"), &body);
@@ -119,17 +136,23 @@ impl World {
         }
     }
 
-    /// The agent of the last call is gone, and its folder.
-    fn agent_gone(&self) {
-        let socket = PathBuf::from(self.seen("socket").trim());
-        assert!(socket.is_absolute(), "a call was made");
-        assert!(!socket.parent().unwrap().exists(), "{socket:?}");
-        assert!(std::os::unix::net::UnixStream::connect(&socket).is_err());
+    /// What the last call was handed is gone with it.
+    fn handed_is_gone(&self) {
+        let files = self.seen("files");
+        assert_eq!(files.lines().count(), 2, "a call was made: {files}");
+        for file in files.lines().map(Path::new) {
+            assert!(file.is_absolute() && !file.exists(), "{file:?}");
+            if cfg!(target_os = "linux") {
+                // in the shell before it, which a real `ssh` needs: that one closes its own files
+                let own = format!("/proc/{}/", self.seen("pid").trim());
+                assert!(file.starts_with("/proc") && !file.starts_with(own));
+            }
+        }
     }
 }
 
 #[test]
-fn a_call_has_the_key_in_an_agent_of_its_own() {
+fn a_call_is_handed_the_key_and_leaves_none() {
     if !openssh() {
         return;
     }
@@ -139,9 +162,9 @@ fn a_call_has_the_key_in_an_agent_of_its_own() {
         .public
         .clone();
     assert_eq!(w.seen("held").trim(), public);
-    w.agent_gone();
+    w.handed_is_gone();
     assert_eq!(w.over().fetch("main").unwrap(), Fetched::Updated);
-    w.agent_gone();
+    w.handed_is_gone();
     // exactly the options there are, and where to
     let args = w.seen("args");
     for option in OPTIONS {
@@ -149,7 +172,7 @@ fn a_call_has_the_key_in_an_agent_of_its_own() {
     }
     assert!(args.starts_with("-F\n/dev/null\n-i\n"), "{args}");
     assert!(args.contains("-p\n2222\ngit@forge.test\n"), "{args}");
-    assert_eq!(args.matches("-o\n").count(), OPTIONS.len() + 3, "{args}"); // SendEnv is git's
+    assert_eq!(args.matches("-o\n").count(), OPTIONS.len() + 2, "{args}"); // SendEnv is git's
     assert_eq!(
         w.seen("hosts"),
         format!("[forge.test]:2222 ssh-ed25519 {BLOB}\n")
@@ -166,17 +189,17 @@ fn a_call_has_the_key_in_an_agent_of_its_own() {
 }
 
 #[test]
-fn the_agent_ends_with_a_call_that_fails_or_is_cut() {
+fn the_key_goes_with_a_call_that_fails_or_is_cut() {
     if !openssh() {
         return;
     }
     let w = world();
     w.ssh("echo 'git@forge.test: Permission denied (publickey).' >&2; exit 255");
     assert_eq!(w.over().fetch("main").unwrap_err().kind, Kind::Auth);
-    w.agent_gone();
+    w.handed_is_gone();
     // cut by its deadline, once it runs
     w.ssh(HANG);
-    std::fs::remove_file(w.rig.outside.join("socket")).unwrap();
+    std::fs::remove_file(w.rig.outside.join("files")).unwrap();
     let cut = w.exec.run_git(
         &w.rig.root,
         None,
@@ -184,14 +207,14 @@ fn the_agent_ends_with_a_call_that_fails_or_is_cut() {
         Duration::from_secs(4),
     );
     assert_eq!(cut.unwrap_err().kind, Kind::Timeout);
-    if !w.seen("socket").is_empty() {
-        w.agent_gone();
+    if !w.seen("files").is_empty() {
+        w.handed_is_gone();
     }
 }
 
 /// The feature stops while a call runs.
 #[test]
-fn the_agent_ends_when_the_feature_stops() {
+fn the_key_goes_when_the_feature_stops() {
     if !openssh() {
         return;
     }
@@ -221,7 +244,7 @@ fn the_agent_ends_when_the_feature_stops() {
         assert_eq!(w.over().fetch("main").unwrap_err().kind, Kind::Cancelled);
         stop.join().unwrap();
     });
-    w.agent_gone();
+    w.handed_is_gone();
 }
 
 #[test]
@@ -330,37 +353,124 @@ fn append(w: &World, text: &str) {
     file.write_all(text.as_bytes()).unwrap();
 }
 
-/// The agent takes a while to start: what was looked at before it is looked at again.
+/// A store that takes a while to answer, in which somebody writes to the repository's config.
+struct Slow(Store, PathBuf);
+
+impl vouch::Secrets for Slow {
+    fn token(&self) -> Option<String> {
+        None
+    }
+    fn cli(&self, _: &super::super::forge::Forge, _: &str) -> Option<String> {
+        None
+    }
+    fn deploy_key(&self, slot: Slot) -> Option<String> {
+        let text = std::fs::read_to_string(&self.1).unwrap();
+        std::fs::write(&self.1, text + "[core]\n\tpager = x\n").unwrap();
+        self.0.deploy_key(slot)
+    }
+}
+
+/// What was looked at before the store answered is looked at again.
 #[test]
-fn a_config_that_changes_while_the_agent_starts_stops_the_call() {
+fn a_config_that_changes_while_the_key_is_read_stops_the_call() {
     if !openssh() {
         return;
     }
-    let w = world();
-    let real = w.exec.host_program(&w.rig.root, "ssh-add").unwrap();
-    let config = w.rig.git_dir().join("config");
-    write_program(
-        &w.bin.join("ssh-add"),
-        &format!(
-            "#!/bin/sh\nprintf '[core]\\n\\tpager = x\\n' >> '{}'\nexec '{}' \"$@\"\n",
-            config.display(),
-            real.display()
-        ),
-    );
+    let mut w = world();
+    let store = Store([(Slot::Made, w.private.clone())].into());
+    let ports = vouch::Ports {
+        secrets: Arc::new(Slow(store, w.rig.git_dir().join("config"))),
+        procs: Arc::new(SystemProcesses),
+    };
+    w.exec = plain(&w.bin).with_vouch_ports(ports);
     let err = w.over().fetch("main").unwrap_err();
     assert!(err.line.contains("config changed"), "{}", err.line);
     assert_eq!(w.seen("args"), "", "no ssh was started");
 }
 
-/// Where a new key is a file for an instant.
+/// `sh -c <script>` of a test, which prints.
+fn shell(script: &str) -> Command {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args(["-c", script]).stderr(std::process::Stdio::null());
+    cmd
+}
+
 #[test]
-fn a_server_makes_no_key_on_a_disk() {
-    let shm = Path::new("/dev/shm");
-    assert_eq!(key_folder(Some(shm), true).unwrap(), shm);
-    assert_eq!(key_folder(None, true).unwrap_err().line, NO_MEMORY_DIR);
-    // somebody tries a host on a Mac
-    assert_eq!(key_folder(None, false).unwrap(), std::env::temp_dir());
-    assert_eq!(memory_dir().is_some(), cfg!(target_os = "linux"));
+fn what_is_handed_over_is_read_by_the_child_it_is_given_to() {
+    let handed = Handed::new("a text").unwrap();
+    let script = format!("cat {}; exit 3", handed.name);
+    let mut cmd = shell(&script);
+    handed.give(&mut cmd);
+    let read = |mut cmd: Command| String::from_utf8(cmd.output().unwrap().stdout).unwrap();
+    assert_eq!(read(cmd), "a text");
+    if cfg!(target_os = "linux") {
+        assert!(matches!(handed.at, Place::Memory(_)), "no file on a server");
+        assert_eq!(read(shell(&script)), "", "another child has it not");
+    }
+    drop(handed);
+    assert_eq!(read(shell(&script)), "");
+
+    // a system without such memory
+    let tmp = tempfile::tempdir().unwrap();
+    let file = Handed::in_folder(tmp.path(), "a text").unwrap();
+    assert_eq!(std::fs::read_to_string(&file.name).unwrap(), "a text");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        let at = Path::new(&file.name);
+        assert_eq!((mode(at), mode(at.parent().unwrap())), (0o600, 0o700));
+    }
+    drop(file);
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+/// The kernel's own answer, under each confinement this machine has: an agent child does not read what
+/// a child outside was handed.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_agent_child_does_not_read_what_was_handed_over() {
+    use crate::agent_confinement::{tests_support::skip, Confinement};
+    use crate::spawn_identity::tests_support::{confined_identity, run_script};
+    use std::io::{BufRead, BufReader};
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().join("writer");
+    let Some(mut identity) = confined_identity(&data, "a handed key") else {
+        return;
+    };
+    let handed = Handed::new("the key").unwrap();
+    let mut holder = shell(&format!("echo {}; read -r end", handed.name));
+    handed.give(&mut holder);
+    let mut holder = holder
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut at = String::new();
+    BufReader::new(holder.stdout.take().unwrap())
+        .read_line(&mut at)
+        .unwrap();
+    let at = at.trim();
+    let mut all = vec![identity.rule.by.clone()];
+    match crate::pysandbox::landlock_sandbox::check() {
+        // also as a kernel before 6.12 has it
+        Ok(()) => all.extend([true, false].map(|scoped| Confinement::Landlock { scoped })),
+        Err(e) => skip(&e),
+    }
+    for by in all {
+        identity.rule.by = by.clone();
+        let script = "cat \"$1\"; echo looked";
+        let out = run_script(&identity, script, &[at.as_ref()]);
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("looked") && !text.contains("the key"),
+            "{by:?}"
+        );
+    }
+    // and the name is the right one: outside a confinement it is there
+    assert_eq!(std::fs::read_to_string(at).unwrap(), "the key");
+    drop(holder.stdin.take());
+    holder.wait().unwrap();
 }
 
 #[test]
@@ -371,6 +481,25 @@ fn a_made_key_leaves_no_file_and_has_the_fingerprint_openssh_prints() {
     let w = world();
     assert!(w.private.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----") && w.private.len() < 2048);
     assert!(!locked(&w.private));
+    // OpenSSH reads the public half out of it, and what the private one signs is the public one's
+    let file = w.rig.outside.join("made");
+    crate::plugins::write_atomic_private(&w.rig.outside, "made", w.private.as_bytes(), 0o600)
+        .unwrap();
+    let keygen = |args: &[&str], input: &str| {
+        let mut cmd = std::process::Command::new("ssh-keygen");
+        cmd.args(args).arg(&file);
+        cmd.stdout(std::process::Stdio::piped());
+        let text = Some(input.as_bytes().to_vec());
+        w.exec.run_with(cmd, KEYGEN_LIMIT, text).unwrap().stdout
+    };
+    let public = &Known::read(&w.rig.root).unwrap().keys[&Slot::Made].public;
+    assert_eq!(keygen(&["-y", "-P", "", "-f"], "").trim(), public);
+    let signed = keygen(&["-Y", "sign", "-q", "-n", "test", "-f"], "a text");
+    std::fs::write(&file, signed).unwrap();
+    let checks = ["-Y", "check-novalidate", "-n", "test", "-s"];
+    let good = keygen(&checks, "a text");
+    assert!(good.contains(&public_fingerprint(public)), "{good}");
+    assert_ne!(make_key().unwrap().1, *public, "each is a new one");
     for (path, bytes, _) in super::super::host_rig::snapshot(&w.rig.data) {
         let text = String::from_utf8_lossy(&bytes).into_owned();
         assert!(!text.contains("PRIVATE KEY"), "{path:?}");
@@ -386,7 +515,7 @@ fn a_made_key_leaves_no_file_and_has_the_fingerprint_openssh_prints() {
 }
 
 #[test]
-fn a_mounted_key_is_read_by_the_agent_and_a_passphrase_refused() {
+fn a_mounted_key_is_read_and_a_passphrase_refused() {
     if !openssh() {
         return;
     }
@@ -485,15 +614,18 @@ fn a_forges_greeting_tells_an_account_from_a_repository() {
     let hi = w.exec.ssh_greeting(&w.rig.root, &w.url);
     assert_eq!(hi.as_deref(), Some("ada/notes"));
     assert!(w.seen("args").ends_with("-T\n-p\n2222\ngit@forge.test\n"));
-    w.agent_gone();
+    w.handed_is_gone();
 }
 
+/// Of a key that is a file: a name is not quoted for `ssh`.
 #[test]
 fn a_path_ssh_would_read_otherwise_is_refused() {
-    let ok = Path::new("/tmp/wgc-1/a");
-    assert!(command(Path::new("/usr/bin/ssh"), ok, ok, ok).is_ok());
-    for bad in ["/tmp/a b", "/tmp/a'b", "/tmp/%h", "/tmp/a\"b", "/tmp/$x"] {
-        assert!(command(ok, ok, Path::new(bad), ok).is_err(), "{bad}");
+    let tmp = tempfile::tempdir().unwrap();
+    for bad in ["a b", "a'b", "%h", "a\"b", "$x"] {
+        let dir = tmp.path().join(bad);
+        std::fs::create_dir(&dir).unwrap();
+        assert!(Handed::in_folder(&dir, "x").is_err(), "{bad}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{bad}");
     }
 }
 
