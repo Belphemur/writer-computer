@@ -1382,8 +1382,9 @@ impl Transport<'_> {
     /// is only met by the first push.)
     pub fn check_access(&self, told: &dyn Fn(Access)) -> Result<(), TransportError> {
         let failed = |e: super::Error| config_error(self.root, &e);
+        let limit = crate::process_run::answer_limit(ACCESS_TIMEOUT);
         told(Access::Read);
-        let out = self.run(&["ls-remote", "--symref", REMOTE, "HEAD"], ACCESS_TIMEOUT)?;
+        let out = self.run(&["ls-remote", "--symref", REMOTE, "HEAD"], limit)?;
         if !out.ok() {
             return Err(self.fail(&out));
         }
@@ -1395,7 +1396,7 @@ impl Transport<'_> {
         let spec = format!("{commit}:{ACCESS_REF}");
         // (forced: a branch of this name that is there says nothing about the key)
         let args = ["push", "--dry-run", "--force", "--porcelain", REMOTE, &spec];
-        let out = self.run(&args, ACCESS_TIMEOUT)?;
+        let out = self.run(&args, limit)?;
         match out.ok() {
             true => Ok(()),
             false => Err(self.fail(&out)),

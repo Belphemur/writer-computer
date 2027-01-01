@@ -46,6 +46,17 @@ fn body(text: &str) -> &str {
         .map_or(text, |(_, body)| body)
 }
 
+/// What a command is refused with while a sync runs.
+const BUSY: &str = "already running";
+
+/// The arguments of `git.setup`, with who signs.
+fn signed(mut args: Value) -> Value {
+    let map = args.as_object_mut().unwrap();
+    map.entry("name").or_insert(json!("Ada"));
+    map.entry("email").or_insert(json!("ada@example.test"));
+    args
+}
+
 /// A host's folder with `notes` in its vault.
 fn folder(notes: &[(&str, &str)]) -> Arc<tempfile::TempDir> {
     let dir = crate::spawn_identity::tests_support::host_test_tempdir();
@@ -89,38 +100,71 @@ impl Rig {
         self.s.control("git.status", json!({})).unwrap()
     }
 
-    fn try_setup(&self, mut args: Value) -> Result<Value, String> {
-        let map = args.as_object_mut().unwrap();
-        map.entry("name").or_insert(json!("Ada"));
-        map.entry("email").or_insert(json!("ada@example.test"));
-        self.s.control("git.setup", args).map_err(|e| e.message)
+    /// A command that changes the history, and its own answer: the cadence may have begun a sync at any
+    /// moment, which is waited for. Every test asks through this, but one that is about being busy.
+    fn ask(&self, command: &str, args: Value) -> Result<Value, String> {
+        let end = Instant::now() + PATIENCE;
+        loop {
+            match self.s.control(command, args.clone()) {
+                Err(e) if e.message.contains(BUSY) => {
+                    assert!(Instant::now() < end, "{command}: the history is not idle");
+                    self.settled();
+                }
+                answer => return answer.map_err(|e| e.message),
+            }
+        }
+    }
+
+    fn try_setup(&self, args: Value) -> Result<Value, String> {
+        self.ask("git.setup", signed(args))
     }
 
     /// `git.setup`, and what it started is over.
     fn setup(&self, args: Value) -> Value {
-        // the cadence may have begun a sync of its own meanwhile
-        while let Err(line) = self.try_setup(args.clone()) {
-            assert!(line.contains("already running"), "{line}");
-            self.settled();
-        }
+        self.try_setup(args).unwrap();
         self.settled()
     }
 
+    /// A clone of `url` that hangs in its first call of the remote: what is played after this is met by
+    /// the next host only, never by this one, which would take a clone back that fails.
+    fn hung_clone(&self, url: &str) -> Value {
+        let calls = self.play(HANG);
+        self.hangs(json!({"url":url}), || {
+            let text = std::fs::read_to_string(&calls).unwrap_or_default();
+            text.contains(" ls-remote ") || text.contains(" fetch ")
+        })
+    }
+
+    /// [`Rig::hung_clone`] with any arguments: `called` says that the remote was asked.
+    fn hangs(&self, args: Value, called: impl Fn() -> bool) -> Value {
+        let first = self.try_setup(args).unwrap();
+        wait_for("the clone's call of the remote", called);
+        first
+    }
+
+    /// The status of a moment when nothing ran.
     fn settled(&self) -> Value {
         // a run is some twenty starts of `git`, and a busy machine takes seconds for each
         let end = Instant::now() + PATIENCE;
-        while self.status()["syncing"] == true {
+        loop {
+            // (this one, not one asked for after it: a run may begin in between)
+            let status = self.status();
+            if status["syncing"] != true {
+                return status;
+            }
             assert!(Instant::now() < end, "the history is not idle");
             std::thread::sleep(Duration::from_millis(50));
         }
-        self.status()
     }
 
     fn sync(&self) -> Value {
-        // a run of its own, not the end of one that began before
+        // a run that began after this call, not the end of one that began before
         self.settled();
-        let s = self.s.control("git.sync", json!({})).unwrap();
-        assert_eq!(s["syncing"], true, "the answer says that it runs");
+        let end = Instant::now() + PATIENCE;
+        // (the answer says that it runs, but for one of the cadence's that was joined and is over)
+        while self.ask("git.sync", json!({})).unwrap()["syncing"] != true {
+            assert!(Instant::now() < end, "no sync ran");
+        }
         self.settled()
     }
 
@@ -621,10 +665,11 @@ fn a_turn_reaches_the_remote_and_another_devices_push_comes_back() {
         .contains(&trailer));
     assert_eq!(*r.told.lock(), [SyncState::Clear]);
     // unlinked: versions go on
-    let s = r.s.control("git.remote.remove", json!({})).unwrap();
+    let s = r.ask("git.remote.remove", json!({})).unwrap();
     assert_eq!(s["remote"], Value::Null);
     r.turn_saved(3, &[("Plan.md", "x\n")]);
-    assert!(r.s.control("git.sync", json!({})).is_err());
+    let none = r.ask("git.sync", json!({})).unwrap_err();
+    assert_eq!(none, "Add a remote to sync");
 }
 
 #[test]
@@ -694,10 +739,7 @@ impl Rig {
     }
 
     fn prepare(&self, args: Value) -> Value {
-        while let Err(e) = self.s.control("git.ssh.prepare", args.clone()) {
-            assert!(e.message.contains("already running"), "{}", e.message);
-            self.settled();
-        }
+        self.ask("git.ssh.prepare", args).unwrap();
         self.settled()
     }
 
@@ -804,7 +846,7 @@ fn a_server_syncs_over_ssh_with_the_key_it_made() {
         assert!(r.s.control(command, args).is_err(), "{command}");
     }
     // unlinked, nothing of it is left
-    let s = r.s.control("git.remote.remove", json!({})).unwrap();
+    let s = r.ask("git.remote.remove", json!({})).unwrap();
     assert_eq!((&s["ssh"], &s["auth"]), (&Value::Null, &Value::Null));
     assert_eq!(r.stored("deploy-key"), None);
 }
@@ -897,8 +939,8 @@ fn a_vault_with_notes_waits_for_its_key_without_a_sync() {
     r.play_ssh(UNKNOWN);
     r.setup(json!({"url":url,"hostKeys":r.fingerprints()}));
     assert_eq!(r.commits(), 1, "the versions do not wait");
-    let refused = r.s.control("git.sync", json!({})).unwrap_err();
-    assert_eq!(refused.message, "Add the deploy key first");
+    let refused = r.ask("git.sync", json!({})).unwrap_err();
+    assert_eq!(refused, "Add the deploy key first");
     assert!(!sync::ready(&r.s.root, false));
     // https with a token instead. One that is refused is about the token, not about the key, which
     // stays for another try
@@ -1013,7 +1055,7 @@ fn a_key_that_waits_can_be_forgotten() {
     let r = Rig::new(&[("Plan.md", "one\n")]);
     let (_, url) = r.ssh_remote();
     let forgotten = || {
-        r.s.control("git.remote.remove", json!({})).unwrap();
+        r.ask("git.remote.remove", json!({})).unwrap();
         let s = r.settled();
         assert_eq!(
             (&s["ssh"], &s["remote"], &s["error"]),
@@ -1074,8 +1116,9 @@ fn a_clone_over_ssh_that_goes_on_without_a_network_is_tried_again() {
     r.push(&laptop, &[("Plan.md", "theirs\n")]);
     r.prepare(json!({"url":url,"key":"made"}));
     r.play_ssh(HANG);
-    r.try_setup(json!({"url":url,"hostKeys":r.fingerprints()}))
-        .unwrap();
+    r.held();
+    let args = json!({"url":url,"hostKeys":r.fingerprints()});
+    r.hangs(args, || r.s.dir.path().join("held").exists());
     r.play_ssh(SILENT);
     let r = r.restarted();
     wait_for("the reason", || r.status()["error"].is_string());
@@ -1135,14 +1178,14 @@ fn a_prepare_answers_while_the_host_is_silent() {
     let (_, url) = r.ssh_remote();
     let gate = test_script::Gate::new(r.s.dir.path().join("go"));
     r.play_scan(&format!("{}\nexit 1", gate.wait()));
-    let s =
-        r.s.control("git.ssh.prepare", json!({"url":url,"key":"made"}))
-            .unwrap();
+    let s = r
+        .ask("git.ssh.prepare", json!({"url":url,"key":"made"}))
+        .unwrap();
     assert_eq!((&s["syncing"], &s["step"]), (&json!(true), &json!("key")));
     wait_for("the scan", || r.status()["step"] == "host-key");
     let busy =
         r.s.control("git.ssh.prepare", json!({"url":url,"key":"made"}));
-    assert!(busy.unwrap_err().message.contains("already running"));
+    assert!(busy.unwrap_err().message.contains(BUSY));
     gate.open();
     let s = r.settled();
     assert_eq!(s["error"], "forge.test did not answer on port 22");
@@ -1152,9 +1195,8 @@ fn a_prepare_answers_while_the_host_is_silent() {
         ("git@work:a/b", "full address"),
         ("file:///x", "git@"),
     ] {
-        let e =
-            r.s.control("git.ssh.prepare", json!({"url":url,"key":"made"}));
-        assert!(e.unwrap_err().message.contains(why));
+        let e = r.ask("git.ssh.prepare", json!({"url":url,"key":"made"}));
+        assert!(e.unwrap_err().contains(why));
     }
 }
 
@@ -1166,8 +1208,8 @@ fn a_mounted_key_is_used_from_memory() {
     let r = Rig::new(&[("Plan.md", "one\n")]);
     let (_, url) = r.ssh_remote();
     let args = json!({"url":url,"key":"mounted"});
-    let none = r.s.control("git.ssh.prepare", args.clone()).unwrap_err();
-    assert_eq!(none.message, "This server has no key file");
+    let none = r.ask("git.ssh.prepare", args.clone()).unwrap_err();
+    assert_eq!(none, "This server has no key file");
     let file = r.home.path().join("key");
     let made = std::process::Command::new("ssh-keygen")
         .args(["-q", "-t", "ed25519", "-N", "", "-C", "mine", "-f"])
@@ -1288,7 +1330,7 @@ fn a_refused_login_ends_with_its_remote() {
     }
     assert_eq!(r.told.lock().last(), Some(&SyncState::NeedsLogin));
     r.settled();
-    let s = r.s.control("git.remote.remove", json!({})).unwrap();
+    let s = r.ask("git.remote.remove", json!({})).unwrap();
     assert_eq!((&s["remote"], &s["error"]), (&Value::Null, &Value::Null));
     assert_eq!(r.told.lock().last(), Some(&SyncState::Clear));
 }
@@ -1304,10 +1346,10 @@ fn a_remote_is_not_unlinked_under_a_sync() {
         r.settled();
     }
     let refused = r.s.control("git.remote.remove", json!({})).unwrap_err();
-    assert!(refused.message.contains("already running"));
+    assert!(refused.message.contains(BUSY));
     assert_eq!(r.status()["remote"], "forge.test/ada/vault");
     v.end_sync(SERVE_LABEL, |_| {});
-    let s = r.s.control("git.remote.remove", json!({})).unwrap();
+    let s = r.ask("git.remote.remove", json!({})).unwrap();
     assert_eq!((&s["remote"], &s["syncing"]), (&Value::Null, &json!(false)));
 }
 
@@ -1631,9 +1673,7 @@ fn a_clone_that_goes_on_without_a_network_is_tried_again() {
     let bare = r.bare("main");
     let device = r.device(&bare, "laptop");
     r.push(&device, &[("Plan.md", "one\n")]);
-    r.play(HANG);
-    let url = format!("file://{}", bare.display());
-    r.try_setup(json!({"url":url})).unwrap();
+    r.hung_clone(&format!("file://{}", bare.display()));
     r.play(AWAY);
     let r = r.restarted();
     // (each try is some ten starts of `git`)
@@ -1667,14 +1707,11 @@ fn a_clone_that_a_stop_cut_short_goes_on() {
     let bare = r.bare("main");
     let device = r.device(&bare, "laptop");
     r.push(&device, &[("Plan.md", "one\n")]);
-    r.play(HANG);
     let url = format!("file://{}", bare.display());
-    assert_eq!(r.try_setup(json!({"url":url})).unwrap()["cloning"], true);
+    assert_eq!(r.hung_clone(&url)["cloning"], true);
     // meanwhile nothing else starts
-    assert!(r
-        .try_setup(json!({"url":url}))
-        .unwrap_err()
-        .contains("already running"));
+    let busy = r.s.control("git.setup", signed(json!({"url":url})));
+    assert!(busy.unwrap_err().message.contains(BUSY));
     fake_git::set(r.s.data.clone(), None);
     let r = r.restarted();
     wait_for("the clone went on", || r.status()["cloning"] == false);
@@ -1757,7 +1794,7 @@ fn a_vault_that_comes_up_empty_is_never_versioned_as_one() {
 #[test]
 fn versions_wait_for_a_name_and_say_so() {
     let r = Rig::new(&[("Plan.md", "one\n")]);
-    r.s.control("git.setup", json!({})).unwrap();
+    r.ask("git.setup", json!({})).unwrap();
     let s = r.settled();
     assert_eq!(
         (&s["kind"], &s["identityError"]),
