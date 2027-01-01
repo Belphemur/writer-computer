@@ -51,6 +51,8 @@ pub enum Media {
     Endless(Vec<u8>),
     /// One byte, said to be this many.
     Says(u64),
+    /// No file: this status and body.
+    Status(u16, String),
     /// Each answer once, in order; the last one again and again.
     Turns(Vec<Media>),
 }
@@ -177,10 +179,6 @@ impl TestApi {
         self.state.lock().media.insert(id.to_string(), media);
     }
 
-    pub fn forget_media(&self, id: &str) {
-        self.state.lock().media.remove(id);
-    }
-
     /// The ids of what was uploaded, in no order.
     pub fn media_ids(&self) -> Vec<String> {
         self.state.lock().media.keys().cloned().collect()
@@ -300,36 +298,39 @@ fn download(
             other => other.cloned(),
         }
     };
+    let none = || {
+        Media::Status(
+            404,
+            r#"{"errcode":"M_NOT_FOUND","error":"no such file"}"#.into(),
+        )
+    };
     let head = "HTTP/1.1 200 X\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n";
-    match media {
-        Some(Media::Bytes(bytes)) => {
+    match media.unwrap_or_else(none) {
+        Media::Bytes(bytes) => {
             write!(stream, "{head}Content-Length: {}\r\n\r\n", bytes.len())?;
             stream.write_all(&bytes)
         }
-        Some(Media::Unsized(bytes)) => {
+        Media::Unsized(bytes) => {
             write!(stream, "{head}\r\n")?;
             stream.write_all(&bytes)
         }
-        Some(Media::Stalled) => {
+        Media::Stalled => {
             write!(stream, "{head}Content-Length: 1000\r\n\r\nx")?;
             until_it_goes(stream, reader)
         }
-        Some(Media::Endless(bytes)) => {
+        Media::Endless(bytes) => {
             write!(stream, "{head}\r\n")?;
             stream.write_all(&bytes)?;
             until_it_goes(stream, reader)
         }
-        Some(Media::Says(size)) => write!(stream, "{head}Content-Length: {size}\r\n\r\nx"),
-        Some(Media::Turns(_)) => unreachable!("no turns in turns"),
-        None => {
-            let text = r#"{"errcode":"M_NOT_FOUND","error":"no such file"}"#;
-            write!(
-                stream,
-                "HTTP/1.1 404 X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n\r\n{text}",
-                text.len()
-            )
-        }
+        Media::Says(size) => write!(stream, "{head}Content-Length: {size}\r\n\r\nx"),
+        Media::Turns(_) => unreachable!("no turns in turns"),
+        Media::Status(status, text) => write!(
+            stream,
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{text}",
+            text.len()
+        ),
     }
 }
 

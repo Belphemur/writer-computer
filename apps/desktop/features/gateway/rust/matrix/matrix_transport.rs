@@ -1,6 +1,6 @@
 //! The `matrix-sdk` 0.21 adapter behind the core's [`GatewayTransport`] seam
 //! (SPECs/server-mode-spec.md §6.2–§6.3, §6.10). This is the only module importing
-//! `matrix_sdk`; the core never sees the SDK types.
+//! `matrix_sdk` and `matrix_sdk_base`; the core never sees the SDK types.
 //!
 //! One `MatrixTransport` owns a current-thread tokio runtime and the SDK client (persisted in
 //! the sqlite store + `session.json` under `<data-dir>/gateway/matrix/`, 0700/0600). Its
@@ -30,20 +30,19 @@ use matrix_sdk::encryption::verification::{
     SasVerification, VerificationRequest, VerificationRequestState,
 };
 use matrix_sdk::encryption::LocalTrust;
-use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
 use matrix_sdk::ruma::api::auth_scheme::SendAccessToken;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{
     Request as CreateRoomRequest, RoomPreset,
 };
 use matrix_sdk::ruma::api::client::{authenticated_media, media};
-use matrix_sdk::ruma::api::error::ErrorKind as RumaErrorKind;
+use matrix_sdk::ruma::api::error::{ErrorKind as RumaErrorKind, StandardErrorBody};
 use matrix_sdk::ruma::api::{Metadata as _, OutgoingRequestExt as _};
 use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::relation::Annotation;
 use matrix_sdk::ruma::events::room::member::{MembershipState, OriginalSyncRoomMemberEvent};
 use matrix_sdk::ruma::events::room::message::{MessageType, Relation, SyncRoomMessageEvent};
 use matrix_sdk::ruma::events::room::redaction::SyncRoomRedactionEvent;
-use matrix_sdk::ruma::events::room::MediaSource;
+use matrix_sdk::ruma::events::room::{EncryptedFile, MediaSource};
 use matrix_sdk::ruma::events::{
     room::encryption::RoomEncryptionEventContent, AnyStrippedStateEvent, AnyToDeviceEvent,
     InitialStateEvent, SyncMessageLikeEvent,
@@ -53,9 +52,11 @@ use matrix_sdk::ruma::{
     OwnedUserId, UserId,
 };
 use matrix_sdk::{Client, EncryptionState, Room, RoomMemberships, RoomState};
+use matrix_sdk_base::crypto::AttachmentDecryptor;
 use parking_lot::{Mutex, RwLock};
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -464,29 +465,23 @@ fn clear_session_state(inner: &Inner) {
     *inner.creates.lock() = CreateWatch::default();
 }
 
-/// How much the homeserver has of the file at `source`, without keeping any of it: too much is a
-/// refusal, whether it says so or not. What the SDK reads has no limit that could be set, and its
-/// progress must not be observed: it then reserves as many bytes as the `Content-Length` says before the
-/// first one is here, and a wrong one ends the process.
-///
-/// What this leaves: the file is asked for again, by the SDK, and a homeserver that answers that
-/// differently can send without end until the time of the file is over. Closing that needs the SDK's
-/// `AttachmentDecryptor`, which `matrix-sdk` 0.21 does not export (`matrix-sdk-base` does): what is
-/// counted here could then be decrypted here, and not be asked for twice.
-///
-/// An answer that is no file is not looked at: the SDK's own request says what is wrong.
-async fn measure(client: &Client, source: &MediaSource, limit: u64) -> Result<(), FetchFailed> {
-    let failed = |e: matrix_sdk::Error| FetchFailed::Failed(map_sdk(&e));
+/// The most that is read of an answer that is no file: what it says went wrong is a few words.
+const REFUSAL_MAX: u64 = 64 * 1024;
+
+/// The request the SDK makes for the file at `source` (`media::DefaultMediaFetcher`). `within` is its
+/// whole time: without it the client's own [`REQUEST_TIMEOUT`] would cut a large file.
+async fn file_request(
+    client: &Client,
+    source: &MediaSource,
+    within: Duration,
+) -> Result<matrix_sdk::reqwest::Request, FetchFailed> {
     let bad = || FetchFailed::Failed(err(TransportErrorKind::Rejected, "no address of a file"));
     let uri = match source {
         MediaSource::Plain(uri) => uri,
         MediaSource::Encrypted(file) => &file.url,
     };
-    // the request the SDK makes (`media::DefaultMediaFetcher`)
-    let versions = client
-        .supported_versions()
-        .await
-        .map_err(|e| failed(e.into()))?;
+    let versions = client.supported_versions().await;
+    let versions = versions.map_err(|e| sdk_failed(e.into()))?;
     let (server, token) = (client.homeserver(), client.access_token());
     let token = SendAccessToken::IfRequired(token.as_deref().unwrap_or_default());
     let by = || Cow::Borrowed(&versions);
@@ -500,52 +495,82 @@ async fn measure(client: &Client, source: &MediaSource, limit: u64) -> Result<()
         request.try_into_http_request::<Vec<u8>>(server.as_str(), token, by())
     };
     let request = matrix_sdk::reqwest::Request::try_from(request.map_err(|_| bad())?);
-    let network = |_| FetchFailed::Failed(err(TransportErrorKind::Network, "network"));
-    let answer = client
-        .http_client()
-        .raw()
-        .execute(request.map_err(|_| bad())?);
-    let mut answer = answer.await.map_err(network)?;
-    if !answer.status().is_success() {
-        return Ok(());
-    }
-    match answer.content_length() {
-        Some(said) if said > limit => return Err(FetchFailed::TooLarge),
-        // no more than it said can come
-        Some(_) => return Ok(()),
-        None => {}
-    }
-    let mut came = 0;
-    while let Some(part) = answer.chunk().await.map_err(network)? {
-        came += part.len() as u64;
-        if came > limit {
-            return Err(FetchFailed::TooLarge);
-        }
-    }
-    Ok(())
+    let mut request = request.map_err(|_| bad())?;
+    *request.timeout_mut() = Some(within);
+    Ok(request)
 }
 
-/// Download and decrypt the file at `source`, which is [`measure`]d first. The SDK checks the hash of an
-/// encrypted one and keeps no copy (`use_cache` is off). `stop` is looked at while it runs, and leaving
-/// drops the connection.
+fn sdk_failed(e: matrix_sdk::Error) -> FetchFailed {
+    FetchFailed::Failed(map_sdk(&e))
+}
+
+/// An error of the connection has the address in its text: only its class is kept.
+fn network_failed(_: matrix_sdk::reqwest::Error) -> FetchFailed {
+    FetchFailed::Failed(err(TransportErrorKind::Network, "network"))
+}
+
+/// The body of `answer`, never more than `limit` bytes of it, whether it says how long it is or not.
+/// What it says reserves no memory.
+async fn body_within(
+    answer: &mut matrix_sdk::reqwest::Response,
+    limit: u64,
+) -> Result<Vec<u8>, FetchFailed> {
+    if answer.content_length().is_some_and(|said| said > limit) {
+        return Err(FetchFailed::TooLarge);
+    }
+    let mut bytes = Vec::new();
+    while let Some(part) = answer.chunk().await.map_err(network_failed)? {
+        if (bytes.len() + part.len()) as u64 > limit {
+            return Err(FetchFailed::TooLarge);
+        }
+        bytes.extend_from_slice(&part);
+    }
+    Ok(bytes)
+}
+
+/// What the homeserver says instead of a file, classified as every other answer of it.
+async fn refusal(mut answer: matrix_sdk::reqwest::Response) -> FetchFailed {
+    let body = body_within(&mut answer, REFUSAL_MAX).await;
+    let said: Option<StandardErrorBody> = body.ok().and_then(|b| serde_json::from_slice(&b).ok());
+    let kind = said.as_ref().map(|said| &said.kind);
+    FetchFailed::Failed(map_answer(answer.status().as_u16(), kind))
+}
+
+/// Decrypt what `file` names and check it against the hash its sender gave, as the SDK does.
+fn unsealed(sealed: &[u8], file: EncryptedFile) -> Result<Vec<u8>, FetchFailed> {
+    let mut reader = sealed;
+    let mut reader =
+        AttachmentDecryptor::new(&mut reader, file.into()).map_err(|e| sdk_failed(e.into()))?;
+    let mut bytes = Vec::with_capacity(sealed.len());
+    // the hash is checked at the end: nothing of a file that fails is given on
+    reader
+        .read_to_end(&mut bytes)
+        .map_err(|e| sdk_failed(e.into()))?;
+    Ok(bytes)
+}
+
+/// Download and decrypt the file at `source` with one request. The SDK's own download has no limit that
+/// could be set, and with its progress observed it reserves what the `Content-Length` says, so a wrong
+/// one ends the process: Writer reads the bytes itself and the SDK only decrypts them. They are in
+/// memory alone. `stop` is looked at while they come, and leaving drops the connection.
 async fn download(
     client: &Client,
     source: MediaSource,
     limit: u64,
+    within: Duration,
     stop: impl Fn() -> bool,
 ) -> Result<Vec<u8>, FetchFailed> {
     let bytes = async {
-        measure(client, &source, limit).await?;
-        let request = MediaRequestParameters {
-            source,
-            format: MediaFormat::File,
-        };
-        let media = client.media();
-        let bytes = media.get_media_content(&request, false).await;
-        let bytes = bytes.map_err(|e| FetchFailed::Failed(map_sdk(&e)))?;
-        match bytes.len() as u64 > limit {
-            true => Err(FetchFailed::TooLarge),
-            false => Ok(bytes),
+        let request = file_request(client, &source, within).await?;
+        let answer = client.http_client().raw().execute(request).await;
+        let mut answer = answer.map_err(network_failed)?;
+        if !answer.status().is_success() {
+            return Err(refusal(answer).await);
+        }
+        let bytes = body_within(&mut answer, limit).await?;
+        match source {
+            MediaSource::Plain(_) => Ok(bytes),
+            MediaSource::Encrypted(file) => unsealed(&bytes, *file),
         }
     };
     tokio::pin!(bytes);
@@ -695,34 +720,37 @@ fn err(kind: TransportErrorKind, detail: impl Into<String>) -> TransportError {
     TransportError::new(kind, detail)
 }
 
-/// The one place Matrix errors are classified (issue #121 G7/M1): only a token error is `Auth`
-/// and logs the bot out; a room-level 403 `M_FORBIDDEN` (an unlisted user's invite, a send the
-/// room refuses) is `Refused` and never ends the session. A 4xx is final only as the homeserver's
-/// own answer, which names an `errcode`: a proxy's page in front of it says nothing about the
-/// request.
+/// The one place the answers of a homeserver are classified (issue #121 G7/M1), by status and by the
+/// `errcode` in it: only a token error is `Auth` and logs the bot out; a room-level 403 `M_FORBIDDEN`
+/// (an unlisted user's invite, a send the room refuses) is `Refused` and never ends the session. A 4xx
+/// is final only as the homeserver's own answer, which names an `errcode`: a proxy's page in front of it
+/// says nothing about the request.
+fn map_answer(code: u16, kind: Option<&RumaErrorKind>) -> TransportError {
+    let token_error = matches!(
+        kind,
+        Some(RumaErrorKind::UnknownToken(_)) | Some(RumaErrorKind::MissingToken)
+    );
+    let own_answer = kind.is_some();
+    match code {
+        401 | 403 if token_error => err(TransportErrorKind::Auth, "token refused"),
+        401 => err(TransportErrorKind::Auth, "authentication refused"),
+        429 => err(TransportErrorKind::RateLimited, "rate limited"),
+        // a proxy's size limit is as final as the homeserver's
+        413 => err(TransportErrorKind::Rejected, "too large"),
+        408 => err(TransportErrorKind::Network, "timed out"),
+        403 if own_answer => err(TransportErrorKind::Refused, "forbidden"),
+        400..=499 if own_answer => err(TransportErrorKind::Rejected, "request rejected"),
+        _ => err(TransportErrorKind::Network, "homeserver error"),
+    }
+}
+
+/// The class of an error of the SDK: [`map_answer`] for what a homeserver answered.
 fn map_sdk(e: &matrix_sdk::Error) -> TransportError {
     if matches!(e, matrix_sdk::Error::AuthenticationRequired) {
         return err(TransportErrorKind::Auth, "authentication required");
     }
     if let Some(api) = e.as_client_api_error() {
-        let code = api.status_code.as_u16();
-        let kind = api.error_kind();
-        let token_error = matches!(
-            kind,
-            Some(RumaErrorKind::UnknownToken(_)) | Some(RumaErrorKind::MissingToken)
-        );
-        let own_answer = kind.is_some();
-        return match code {
-            401 | 403 if token_error => err(TransportErrorKind::Auth, "token refused"),
-            401 => err(TransportErrorKind::Auth, "authentication refused"),
-            429 => err(TransportErrorKind::RateLimited, "rate limited"),
-            // a proxy's size limit is as final as the homeserver's
-            413 => err(TransportErrorKind::Rejected, "too large"),
-            408 => err(TransportErrorKind::Network, "timed out"),
-            403 if own_answer => err(TransportErrorKind::Refused, "forbidden"),
-            400..=499 if own_answer => err(TransportErrorKind::Rejected, "request rejected"),
-            _ => err(TransportErrorKind::Network, "homeserver error"),
-        };
+        return map_answer(api.status_code.as_u16(), api.error_kind());
     }
     match e {
         matrix_sdk::Error::Timeout => err(TransportErrorKind::Network, "timed out"),
@@ -2515,7 +2543,7 @@ impl GatewayTransport for MatrixTransport {
         // a login waits for the lock this holds: it is let go when one begins
         let stop = || cancel.is_cancelled() || inner.lifecycle.is_switching();
         self.rt.block_on(async {
-            let bytes = download(&client, source, limit, stop);
+            let bytes = download(&client, source, limit, within, stop);
             match tokio::time::timeout(within, bytes).await {
                 Ok(done) => done,
                 Err(_) => Err(failed(
@@ -3081,10 +3109,10 @@ mod tests {
                 assert!(!seen.contains(marker) && !seen.contains("mxc"), "{seen}");
                 assert_eq!(dm.downloads(), before, "nothing comes by itself");
                 assert_eq!(dm.fetch(&file, 1_000).unwrap(), bytes);
-                assert_eq!(dm.downloads(), before + 2, "how much it is, then the file");
+                assert_eq!(dm.downloads(), before + 1, "one request");
                 // and again, as nothing of it is kept
                 assert_eq!(dm.fetch(&file, 1_000).unwrap(), bytes);
-                assert_eq!(dm.downloads(), before + 4);
+                assert_eq!(dm.downloads(), before + 2);
             }
         });
         let lines = serde_json::json!(lines).to_string();
@@ -3144,18 +3172,14 @@ mod tests {
         }
         let content = serde_json::json!({"msgtype": "m.image", "body": "a.png", "file": sealed});
         let (_, file) = dm.file(content);
-        let kind = failed(dm.fetch(&file, 1_000));
-        assert!(
-            !matches!(
-                kind,
-                TransportErrorKind::Network | TransportErrorKind::RateLimited
-            ),
-            "{kind:?}: it is not asked for again"
-        );
+        let before = dm.downloads();
+        // a class that `incoming::fetch` does not try again
+        assert_eq!(failed(dm.fetch(&file, 1_000)), TransportErrorKind::Internal);
+        assert_eq!(dm.downloads(), before + 1);
     }
 
-    /// The first look takes no more than the limit, whatever the homeserver says of the size, and what
-    /// is too large is not asked for again.
+    /// No more than the limit is taken, whatever the homeserver says of the size, and what is too large
+    /// is not asked for again.
     #[test]
     fn a_download_is_cut_at_the_limit_whatever_the_homeserver_says_of_its_size() {
         let dm = Dm::new();
@@ -3174,26 +3198,76 @@ mod tests {
             assert!(matches!(got, Err(FetchFailed::TooLarge)), "{id}");
             assert_eq!(dm.downloads(), before + 1, "{id}");
         }
-        let gone = dm.plain("gone", Media::Stalled);
-        dm.api.forget_media("gone");
-        // the body that says so is longer than the limit, and it is no file
-        assert_ne!(failed(dm.fetch(&gone, 10)), TransportErrorKind::Auth);
     }
 
-    /// A homeserver that says something else the second time: no header of it reserves memory. Were the
-    /// SDK's progress observed, this would end the test process.
     #[test]
-    fn a_size_that_is_a_lie_the_second_time_ends_nothing() {
+    fn an_encrypted_file_is_cut_at_the_limit_too() {
         let dm = Dm::new();
-        let lie = Media::Turns(vec![
-            Media::Bytes(b"x".to_vec()),
-            Media::Says(1_000_000_000_000_000),
-        ]);
-        let file = dm.plain("lie", lie);
-        assert_eq!(failed(dm.fetch(&file, 1_000)), TransportErrorKind::Network);
-        let larger = Media::Turns(vec![Media::Bytes(vec![7]), Media::Bytes(vec![7; 2_000])]);
-        let file = dm.plain("larger", larger);
-        assert!(matches!(dm.fetch(&file, 1_000), Err(FetchFailed::TooLarge)));
+        let sealed = dm.upload(&vec![7; 2_000]);
+        let content = serde_json::json!({"msgtype": "m.image", "body": "a.png", "file": sealed});
+        let (_, file) = dm.file(content);
+        let before = dm.downloads();
+        assert!(matches!(dm.fetch(&file, 1_999), Err(FetchFailed::TooLarge)));
+        assert_eq!(dm.downloads(), before + 1);
+        assert_eq!(dm.fetch(&file, 2_000).unwrap(), vec![7; 2_000]);
+        // one that never ends, in the place of the encrypted one
+        for id in dm.api.media_ids() {
+            dm.api.put_media(&id, Media::Endless(vec![7; 3_000]));
+        }
+        assert!(matches!(dm.fetch(&file, 2_000), Err(FetchFailed::TooLarge)));
+    }
+
+    /// An answer that is no file is classified as the SDK's own requests are, and its length says
+    /// nothing about the file.
+    #[test]
+    fn an_answer_that_is_no_file_says_why_and_is_never_too_large() {
+        use TransportErrorKind::{Auth, Network, RateLimited, Refused, Rejected};
+        let dm = Dm::new();
+        let own = |code: &str| format!(r#"{{"errcode":"{code}","error":"zqMARKERqz"}}"#);
+        let page = "<html>".repeat(20_000);
+        let lines = crate::git::log_tests::logged(|| {
+            for (status, body, kind) in [
+                (404, own("M_NOT_FOUND"), Rejected),
+                (403, own("M_FORBIDDEN"), Refused),
+                (401, own("M_UNKNOWN_TOKEN"), Auth),
+                (429, own("M_LIMIT_EXCEEDED"), RateLimited),
+                (404, "a proxy's page".into(), Network),
+                (502, page, Network),
+            ] {
+                let file = dm.plain("no", Media::Status(status, body));
+                let before = dm.downloads();
+                assert_eq!(failed(dm.fetch(&file, 10)), kind, "{status}");
+                assert_eq!(dm.downloads(), before + 1, "{status}");
+            }
+        });
+        let lines = serde_json::json!(lines).to_string();
+        assert!(!lines.contains("zqMARKERqz"), "{lines}");
+    }
+
+    /// The SDK's client gives every request [`REQUEST_TIMEOUT`]; a file has the time it was given.
+    #[test]
+    fn the_request_for_a_file_has_the_files_time() {
+        let dm = Dm::new();
+        let client = dm.t.inner.client.lock().clone().unwrap();
+        let source = MediaSource::Plain("mxc://m.example/x".into());
+        let within = REQUEST_TIMEOUT * 15;
+        let request = dm.t.rt.block_on(file_request(&client, &source, within));
+        assert_eq!(request.unwrap().timeout(), Some(&within));
+    }
+
+    /// What the homeserver would say the second time does not matter: it is asked once.
+    #[test]
+    fn a_homeserver_that_would_answer_the_second_time_differently_is_not_asked_twice() {
+        let dm = Dm::new();
+        for (id, second) in [
+            ("lie", Media::Says(1_000_000_000_000_000)),
+            ("endless", Media::Endless(vec![7; 2_000])),
+        ] {
+            let turns = Media::Turns(vec![Media::Bytes(b"x".to_vec()), second]);
+            let (file, before) = (dm.plain(id, turns), dm.downloads());
+            assert_eq!(dm.fetch(&file, 1_000).unwrap(), b"x", "{id}");
+            assert_eq!(dm.downloads(), before + 1, "{id}");
+        }
     }
 
     /// One that never ends stops at its time, when its chat ends, and when a login needs the client;
@@ -3214,7 +3288,7 @@ mod tests {
         let long = crate::test_script::PATIENCE * 10;
         std::thread::scope(|scope| {
             let fetching = scope.spawn(|| failed(dm.t.fetch_file(&file, 5_000, long, &cancel)));
-            running(started + 2);
+            running(started + 1);
             let said = dm.say(serde_json::json!({"msgtype": "m.text", "body": "meanwhile"}));
             assert!(
                 matches!(&said[..], [TransportEvent::Message(m)] if m.body == "meanwhile"),
@@ -3229,11 +3303,11 @@ mod tests {
                 let (dm, file) = (&dm, &file);
                 move || failed(dm.t.fetch_file(file, 5_000, long, &open))
             });
-            running(started + 4);
+            running(started + 2);
             dm.t.login(login_request(&dm.api, None)).unwrap();
             assert_eq!(fetching.join().unwrap(), TransportErrorKind::Network);
         });
-        assert_eq!(dm.downloads(), started + 4);
+        assert_eq!(dm.downloads(), started + 2);
     }
 
     /// The adapter keeps no way to a file: the key is in the handle alone, and a handle to nothing is

@@ -2577,6 +2577,22 @@ fn only_the_matrix_adapter_imports_matrix_sdk_and_the_core_is_tauri_free() {
         "use matrix_sdk::Client;".to_string(),
     )];
     assert!(!gateway_boundary_violations(&unstripped).is_empty());
+    let base_crate = vec![(
+        "rust/host.rs".to_string(),
+        "use matrix_sdk_base::crypto::AttachmentDecryptor;".to_string(),
+    )];
+    assert!(!gateway_boundary_violations(&base_crate).is_empty());
+    // and in the whole app: the SDK's second crate is there for the decryption of a file alone
+    let naming: Vec<String> = crate::path_inventory_tests::live_code()
+        .into_iter()
+        .filter(|(_, code)| code.contains("matrix_sdk::") || code.contains("matrix_sdk_base"))
+        .map(|(file, _)| file)
+        .collect();
+    let adapter = "features/gateway/rust/matrix/";
+    assert!(
+        !naming.is_empty() && naming.iter().all(|file| file.starts_with(adapter)),
+        "{naming:?}"
+    );
 }
 
 #[test]

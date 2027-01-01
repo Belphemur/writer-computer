@@ -2777,6 +2777,7 @@ dependencies = [
  "lingua",
  "log",
  "matrix-sdk",
+ "matrix-sdk-base",
  "notify",
  "objc2",
  "open",
