@@ -1586,20 +1586,23 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
                     part.changes.apply.clear();
                 }
             }
-            let (report, at_view) = active.finish(
-                &ctx.vault_root,
-                &work,
-                &write_grants,
-                apply && !stopped,
-                &|paths| {
-                    ctx.secrets
-                        .map(|a| a.before_vault_writes(paths))
-                        .unwrap_or_default()
-                },
-                &|bytes| scrub.contains(bytes),
-                skill_part.as_ref(),
-                &linked,
-            );
+            let ledger = ctx.secrets.and_then(|a| a.ledger());
+            let (report, at_view) = crate::vault_writes::reported(&ctx.vault_root, ledger, || {
+                active.finish(
+                    &ctx.vault_root,
+                    &work,
+                    &write_grants,
+                    apply && !stopped,
+                    &|paths| {
+                        ctx.secrets
+                            .map(|a| a.before_vault_writes(paths))
+                            .unwrap_or_default()
+                    },
+                    &|bytes| scrub.contains(bytes),
+                    skill_part.as_ref(),
+                    &linked,
+                )
+            });
             // what the layer changed at the skill's vault path is not the skill's (a script that
             // removed the view and wrote there): said in its own line
             skill_at_view = at_view;

@@ -12,7 +12,8 @@ use serde_json::{json, Value};
 /// of the request (the backend's, or Writer's proposal, `bash_rules`), never from UI input: `rules`, the
 /// rules the user kept ticked (each by its `ruleContent`, or as [`rule_text`] shows it, which is how
 /// a rule for a whole tool is named), only selects among the rules those suggestions already
-/// carry (`None` keeps all). `project` writes `<cwd>/.claude/settings.local.json` (verified).
+/// carry (`None` keeps all). On the desktop `project` writes `<cwd>/.claude/settings.local.json`
+/// (verified); on a server nothing is persisted so, Writer keeps the rule (`kept_rules`).
 pub fn updated_permissions(
     suggestions: &[Value],
     persist: Option<PermissionPersist>,
@@ -61,7 +62,7 @@ pub struct Offered {
 }
 
 /// A rule as a card shows it: `Edit(docs/**)`, or the tool alone for a rule of the whole tool.
-fn rule_text(r: &Value) -> Option<String> {
+pub(super) fn rule_text(r: &Value) -> Option<String> {
     let text = |key: &str| r.get(key).and_then(Value::as_str);
     let tool = text("toolName")?;
     Some(match text("ruleContent").filter(|c| !c.is_empty()) {
@@ -139,6 +140,18 @@ impl AllowRule {
 /// reading of a chosen suggestion for a backend that keeps rules itself (OpenCode); a `setMode`
 /// entry carries no rule. Pure, from the request's own suggestions, never from UI input.
 pub fn allow_rules(updated: &[Value]) -> Vec<AllowRule> {
+    allowed(updated)
+        .filter_map(|r| {
+            Some(AllowRule {
+                action: r.get("toolName")?.as_str()?.to_string(),
+                resource: r.get("ruleContent")?.as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The rules the `addRules` entries of `updated` allow.
+pub(super) fn allowed(updated: &[Value]) -> impl Iterator<Item = &Value> {
     updated
         .iter()
         .filter(|u| {
@@ -151,12 +164,15 @@ pub fn allow_rules(updated: &[Value]) -> Vec<AllowRule> {
                 .into_iter()
                 .flatten()
         })
-        .filter_map(|r| {
-            Some(AllowRule {
-                action: r.get("toolName")?.as_str()?.to_string(),
-                resource: r.get("ruleContent")?.as_str()?.to_string(),
-            })
-        })
+}
+
+/// The rules of [`updated_permissions`]' entries as the card shows them, a rule of a whole tool
+/// included: what Writer keeps of an "Always allow" where it keeps one itself
+/// (`ApprovalsPort::tool_rules`). None of the shell's, which has its own list and matcher.
+pub fn tool_rules(updated: &[Value], is_shell: &dyn Fn(&str) -> bool) -> Vec<String> {
+    allowed(updated)
+        .filter(|r| !r["toolName"].as_str().is_some_and(is_shell))
+        .filter_map(rule_text)
         .collect()
 }
 

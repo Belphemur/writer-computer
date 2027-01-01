@@ -564,6 +564,79 @@ fn auto_answers_the_requests_of_a_gateway_chat_as_the_desktop_does() {
     }
 }
 
+/// "Always" in a server's chat: OpenCode is told `once` and keeps nothing, the rule is in the server's
+/// store, and the next request it covers has no card. A folder's rule does not follow a link in it,
+/// also when the request comes from a Code Mode script.
+#[test]
+fn an_always_is_kept_by_the_server_and_answers_the_next_request() {
+    use crate::agent::cards::{CardChoice, CardEnd, CardPlace, CardReply};
+    let (s, program) = served(true);
+    let (gateway, (chat, _said), _env, server) = chatting(&s, &program);
+    let sessions = s.sessions();
+    let kept = s.root.with_file_name("kept");
+    std::fs::create_dir_all(kept.join("sub")).unwrap();
+    std::os::unix::fs::symlink("/etc", kept.join("link")).unwrap();
+    server.emit(&called("execute", "call_script", &json!({"code": "1"}))[0]);
+    server.emit(&called("execute", "call_script", &json!({"code": "1"}))[1]);
+    let ask = |id: &str, action: &str, resource: &str, call: &str| {
+        let ask = json!({"id": "e", "created": 1, "type": "permission.asked", "data": {
+            "id": id, "sessionID": SESSION, "action": action, "resources": [resource],
+            "save": [resource], "source": {"type": "tool", "messageID": "msg_1", "id": call}}});
+        server.emit(&ask.to_string());
+    };
+    let replies = |id: &str| server.find("POST", &format!("/permission/{id}/reply"));
+    let card = |id: &str| {
+        let open = || sessions.open_cards(SERVE_LABEL, &chat);
+        wait_for(id, || open().iter().any(|(_, c)| c.id == id));
+        let mut cards = open().into_iter().map(|(_, c)| c);
+        cards.find(|c| c.id == id).unwrap()
+    };
+    let give = |id: &str, choice| {
+        let reply = CardReply::Chose(choice);
+        sessions.answer_card(SERVE_LABEL, &chat, id, &reply, CardPlace::Room)
+    };
+    let folder = |of: &str| format!("{}/{of}*", kept.display());
+    let (all, sub, link) = (folder(""), folder("sub/"), folder("link/"));
+    for (first, next, action, resource, again) in [
+        (
+            "per_web",
+            "per_web2",
+            "webfetch",
+            "https://a.test/*",
+            "https://a.test/*",
+        ),
+        ("per_dir", "per_dir2", "external_directory", &*all, &*sub),
+    ] {
+        ask(first, action, resource, "call_1");
+        let shown = serde_json::to_string(&card(first).view).unwrap();
+        assert!(shown.contains(&format!("{action}({resource})")), "{shown}");
+        assert_eq!(
+            give(first, CardChoice::Always).unwrap(),
+            CardEnd::AlwaysAllowed
+        );
+        ask(next, action, again, "call_2");
+        for id in [first, next] {
+            wait_for(id, || !replies(id).is_empty());
+            assert_eq!(replies(id)[0].body, json!({"decision": "once"}), "{id}");
+        }
+        assert!(sessions.open_cards(SERVE_LABEL, &chat).is_empty());
+    }
+    for (id, call) in [("per_link", "call_3"), ("per_script", "call_script")] {
+        ask(id, "external_directory", &link, call);
+        let card = card(id);
+        let offers: Vec<_> = card.view.offers.iter().map(|o| o.choice).collect();
+        assert!(!offers.contains(&CardChoice::Always), "{id}: {offers:?}");
+        assert!(replies(id).is_empty());
+        give(id, CardChoice::No).unwrap();
+    }
+    // and a folder below the kept one asked about by the script is not a card
+    ask("per_script2", "external_directory", &sub, "call_script");
+    wait_for("the script's", || !replies("per_script2").is_empty());
+    assert_eq!(replies("per_script2")[0].body["decision"], "once");
+    assert!(server.find("POST", "/permission/saved").is_empty());
+    gateway.shutdown();
+}
+
 /// An agent can make a session of its own through OpenCode's API. Nobody sees what it asks, so it is
 /// refused with the reason: its call ends, and does not wait for good.
 #[test]

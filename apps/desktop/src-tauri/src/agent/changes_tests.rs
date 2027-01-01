@@ -24,6 +24,25 @@ fn cap(store: &ChangeStore, root: &Path, tool: &str, rel: &str) {
     store.capture(CHAT, root, root, tool, &json!({ key: path(root, rel) }));
 }
 
+/// A tool of Writer's changes `rels` by `work`, in the turn that runs.
+fn tool(store: &ChangeStore, root: &Path, rels: &[&str], work: impl FnOnce()) {
+    let change = Change {
+        files: rels.iter().map(|r| r.to_string()).collect(),
+        ..Change::default()
+    };
+    let (turn, looked) = (store.turn_of(CHAT), store.look(root, &change));
+    work();
+    assert!(
+        store.keep(CHAT, turn, root, looked).is_none(),
+        "the turn runs"
+    );
+}
+
+fn undo_of(store: &ChangeStore, root: &Path, s: &TurnChangesSummary, rel: &str) -> UndoState {
+    let d = store.detail(CHAT, &s.turn_id, root).unwrap();
+    d.files.iter().find(|f| f.summary.path == rel).unwrap().undo
+}
+
 fn finish(store: &ChangeStore) -> Option<TurnChangesSummary> {
     store.finish(store.close_turn(CHAT)?)
 }
@@ -687,7 +706,7 @@ fn a_file_changed_during_a_command_is_listed_with_no_diff_counts_or_undo() {
     let t = Instant::now();
     std::fs::write(root.join("n.md"), "before\n").unwrap();
     bash_in(&store, &root);
-    store.command_started(CHAT, "b1", None, t);
+    store.command_started(CHAT, &root, "b1", None, t);
     std::fs::write(root.join("n.md"), "after\n").unwrap();
     assert!(seen(
         &store,
@@ -727,7 +746,7 @@ fn a_file_a_command_deleted_is_listed_as_deleted() {
     let store = ChangeStore::default();
     let t = Instant::now();
     bash_in(&store, &root);
-    store.command_started(CHAT, "b1", None, t);
+    store.command_started(CHAT, &root, "b1", None, t);
     assert!(seen(
         &store,
         CHAT,
@@ -745,11 +764,12 @@ fn a_sub_agents_command_is_attributed_to_its_role_even_after_the_main_one_ended(
     let store = ChangeStore::default();
     let t = Instant::now();
     bash_in(&store, &root);
-    store.command_started(CHAT, "main", None, t);
+    store.command_started(CHAT, &root, "main", None, t);
     store.command_finished(CHAT, "main", t + Duration::from_millis(100));
     // the sub-agent's command outlives the main agent's result (a background run)
     store.command_started(
         CHAT,
+        &root,
         "sub",
         Some(&author("worker")),
         t + Duration::from_millis(50),
@@ -771,7 +791,7 @@ fn the_window_runs_from_the_call_until_its_result_plus_the_debounce_tail() {
         std::fs::write(root.join(f), "x\n").unwrap();
     }
     bash_in(&store, &root);
-    store.command_started(CHAT, "b1", None, t + Duration::from_millis(100));
+    store.command_started(CHAT, &root, "b1", None, t + Duration::from_millis(100));
     store.command_finished(CHAT, "b1", t + Duration::from_millis(200));
     assert!(!seen(
         &store,
@@ -827,7 +847,7 @@ fn what_writer_does_not_show_or_the_agent_keeps_to_itself_is_never_listed() {
         std::fs::write(root.join(f), "x\n").unwrap();
     }
     bash_in(&store, &root);
-    store.command_started(CHAT, "b1", None, t);
+    store.command_started(CHAT, &root, "b1", None, t);
     let skipped = [
         ".git/x.md",
         ".obsidian/x.md",
@@ -867,7 +887,7 @@ fn a_file_an_edit_call_already_tracked_keeps_its_diff_and_is_not_duplicated() {
     std::fs::write(root.join("a.md"), "one\n").unwrap();
     cap(&store, &root, "Edit", "a.md");
     bash_in(&store, &root);
-    store.command_started(CHAT, "b1", None, t);
+    store.command_started(CHAT, &root, "b1", None, t);
     std::fs::write(root.join("a.md"), "one\ntwo\n").unwrap();
     assert!(seen(
         &store,
@@ -897,7 +917,7 @@ fn a_second_batch_for_a_command_file_adds_no_second_row() {
     let store = ChangeStore::default();
     let t = Instant::now();
     bash_in(&store, &root);
-    store.command_started(CHAT, "b1", None, t);
+    store.command_started(CHAT, &root, "b1", None, t);
     std::fs::write(root.join("b.md"), "1\n").unwrap();
     seen(
         &store,
@@ -926,7 +946,7 @@ fn every_chat_with_a_command_in_flight_lists_the_change_and_the_others_do_not() 
     std::fs::write(root.join("shared.md"), "x\n").unwrap();
     for chat in [CHAT, "chat-2"] {
         store.capture(chat, &root, &root, "Bash", &json!({}));
-        store.command_started(chat, "b", None, t);
+        store.command_started(chat, &root, "b", None, t);
     }
     store.capture("chat-3", &root, &root, "Read", &json!({}));
     let at = t + Duration::from_millis(300);
@@ -946,7 +966,7 @@ fn a_late_change_after_the_turn_closed_reaches_the_session_only() {
     let store = ChangeStore::default();
     let t = Instant::now();
     bash_in(&store, &root);
-    store.command_started(CHAT, "b1", Some(&author("worker")), t);
+    store.command_started(CHAT, &root, "b1", Some(&author("worker")), t);
     // the card is finished while the sub-agent's command still runs
     assert!(finish(&store).is_none());
     std::fs::write(root.join("late.md"), "x\n").unwrap();
@@ -968,7 +988,7 @@ fn a_chat_ending_closes_its_windows() {
     let store = ChangeStore::default();
     let t = Instant::now();
     bash_in(&store, &root);
-    store.command_started(CHAT, "b1", None, t);
+    store.command_started(CHAT, &root, "b1", None, t);
     store.commands_ended(CHAT, t + Duration::from_millis(100));
     assert!(!seen(
         &store,
@@ -985,13 +1005,13 @@ fn a_command_waiting_for_approval_does_not_run_so_its_window_can_be_shut_and_reo
     let store = ChangeStore::default();
     let t = Instant::now();
     bash_in(&store, &root);
-    store.command_started(CHAT, "b1", None, t);
+    store.command_started(CHAT, &root, "b1", None, t);
     // permission request: shut
     store.command_finished(CHAT, "b1", t + Duration::from_millis(10));
     let waiting = t + Duration::from_secs(60);
     assert!(!seen(&store, CHAT, &root, &["a.md"], waiting));
     // allowed: opens again, under the same call id
-    store.command_started(CHAT, "b1", None, waiting);
+    store.command_started(CHAT, &root, "b1", None, waiting);
     assert!(seen(
         &store,
         CHAT,
@@ -1012,7 +1032,7 @@ fn a_command_changed_file_keeps_a_trusted_session_baseline_and_its_diff() {
     finish(&store).unwrap();
     // turn 2: a command changes it again
     bash_in(&store, &root);
-    store.command_started(CHAT, "b1", None, t);
+    store.command_started(CHAT, &root, "b1", None, t);
     std::fs::write(root.join("a.md"), "one\ntwo\nthree\n").unwrap();
     assert!(seen(
         &store,
@@ -1208,7 +1228,7 @@ fn txt(s: &str) -> Baseline {
 fn one_command(store: &ChangeStore, root: &Path) -> Instant {
     let t = Instant::now();
     bash_in(store, root);
-    store.command_started(CHAT, "b1", None, t);
+    store.command_started(CHAT, root, "b1", None, t);
     t
 }
 
@@ -1401,7 +1421,7 @@ fn a_path_writer_wrote_itself_since_the_turn_began_is_never_asked_about() {
     let store = ChangeStore::default();
     std::fs::write(root.join("mine.md"), "the user's edit, after the command\n").unwrap();
     std::fs::write(root.join("n.md"), "after\n").unwrap();
-    store.begin_turn(CHAT);
+    store.begin_turn(CHAT, 1);
     let t = one_command(&store, &root);
     // the editor saved mine.md after the turn began
     store.note_own_writes(CHAT, &root, &[root.join("mine.md")]);
@@ -1420,7 +1440,7 @@ fn a_path_writer_wrote_itself_since_the_turn_began_is_never_asked_about() {
     assert!(!file(&s, "n.md").no_diff);
     assert!(file(&s, "n.md").before_known);
     // a new turn forgets them
-    store.begin_turn(CHAT);
+    store.begin_turn(CHAT, 2);
     let t = one_command(&store, &root);
     std::fs::write(root.join("mine.md"), "later\n").unwrap();
     seen_asking(&store, &root, &["mine.md"], t, &answers);
@@ -1432,7 +1452,7 @@ fn a_path_writer_wrote_itself_since_the_turn_began_is_never_asked_about() {
 fn a_file_the_user_made_in_writer_is_never_the_commands_to_undo() {
     let (_d, root) = vault();
     let store = ChangeStore::default();
-    store.begin_turn(CHAT);
+    store.begin_turn(CHAT, 1);
     let t = one_command(&store, &root);
     let answers = [
         ("mine.base", Baseline::Absent),
@@ -1545,12 +1565,18 @@ fn a_copy_back_path_over_the_pre_image_budget_is_reported_so_it_is_not_written()
     let store = ChangeStore::with_cap(10);
     std::fs::write(root.join("a.md"), "12345678\n").unwrap();
     std::fs::write(root.join("b.md"), "12345678\n").unwrap();
-    let left = store.capture_paths(CHAT, &root, &["a.md".into(), "b.md".into()], None);
-    // the first fits the budget, the second keeps only a fingerprint: no Undo for it
+    let left = store.without_undo(CHAT, &root, &["a.md".into(), "b.md".into()]);
+    // the first fits the budget, the second would keep only a fingerprint: no Undo for it
     assert_eq!(left, ["b.md".to_string()]);
     // a path that does not exist yet needs no bytes and is always kept
-    let left = store.capture_paths(CHAT, &root, &["new.md".into()], None);
+    let left = store.without_undo(CHAT, &root, &["new.md".into()]);
     assert!(left.is_empty());
+    // what the turn holds already is as it was kept, whatever the file is now
+    store.begin_turn(CHAT, 1);
+    tool(&store, &root, &["a.md"], || {
+        std::fs::write(root.join("a.md"), [0, 1, 2]).unwrap()
+    });
+    assert!(store.without_undo(CHAT, &root, &["a.md".into()]).is_empty());
 }
 
 #[test]
@@ -1563,18 +1589,17 @@ fn a_skill_runs_copy_back_of_its_own_data_lands_in_the_changes_card_and_undo_res
     std::fs::create_dir_all(&refs).unwrap();
     std::fs::create_dir_all(root.join(".agents/skills/s/assets")).unwrap();
     std::fs::write(refs.join("t.md"), "a\n").unwrap();
-    let left = store.capture_paths(
-        CHAT,
-        &root,
-        &[
-            ".agents/skills/s/references/t.md".into(),
-            ".agents/skills/s/assets/new.txt".into(),
-        ],
-        None,
-    );
+    let rels = [
+        ".agents/skills/s/references/t.md",
+        ".agents/skills/s/assets/new.txt",
+    ];
+    let left = store.without_undo(CHAT, &root, &rels.map(String::from));
     assert!(left.is_empty(), "both are kept for Undo: {left:?}");
-    std::fs::write(refs.join("t.md"), "a\nb\n").unwrap();
-    std::fs::write(root.join(".agents/skills/s/assets/new.txt"), "n").unwrap();
+    store.begin_turn(CHAT, 1);
+    tool(&store, &root, &rels, || {
+        std::fs::write(refs.join("t.md"), "a\nb\n").unwrap();
+        std::fs::write(root.join(".agents/skills/s/assets/new.txt"), "n").unwrap();
+    });
     let s = finish(&store).unwrap();
     assert_eq!(
         file(&s, ".agents/skills/s/references/t.md").status,
@@ -1611,21 +1636,19 @@ fn a_scripts_copy_back_lands_in_the_changes_card_and_undo_restores_it() {
     std::fs::create_dir(root.join("Reports")).unwrap();
     std::fs::write(root.join("Reports/a.md"), "old\n").unwrap();
     std::fs::write(root.join("Reports/b.md"), "bye\n").unwrap();
-    store.capture_paths(
-        CHAT,
-        &root,
-        &[
-            "Reports/a.md".into(),
-            "Reports/b.md".into(),
-            "Reports/new.md".into(),
-            // never tracked: outside the vault
-            "../escape.md".into(),
-        ],
-        None,
-    );
-    std::fs::write(root.join("Reports/a.md"), "new\n").unwrap();
-    std::fs::remove_file(root.join("Reports/b.md")).unwrap();
-    std::fs::write(root.join("Reports/new.md"), "made\n").unwrap();
+    store.begin_turn(CHAT, 1);
+    let rels = [
+        "Reports/a.md",
+        "Reports/b.md",
+        "Reports/new.md",
+        // never tracked: outside the vault
+        "../escape.md",
+    ];
+    tool(&store, &root, &rels, || {
+        std::fs::write(root.join("Reports/a.md"), "new\n").unwrap();
+        std::fs::remove_file(root.join("Reports/b.md")).unwrap();
+        std::fs::write(root.join("Reports/new.md"), "made\n").unwrap();
+    });
     let s = finish(&store).unwrap();
     assert_eq!(s.files.len(), 3);
     assert_eq!(file(&s, "Reports/a.md").status, ChangeStatus::Modified);
@@ -1751,7 +1774,7 @@ fn a_note_a_shell_command_changed_with_no_baseline_is_stamped_too_keeping_create
     let t = Instant::now();
     std::fs::write(root.join("n.md"), FOUND).unwrap();
     bash_in(&store, &root);
-    store.command_started(CHAT, "b1", None, t);
+    store.command_started(CHAT, &root, "b1", None, t);
     std::fs::write(root.join("n.md"), FOUND.replace("Body", "Body, by sed")).unwrap();
     assert!(seen(
         &store,
@@ -1769,4 +1792,204 @@ fn a_note_a_shell_command_changed_with_no_baseline_is_stamped_too_keeping_create
         !text.contains("2026-12-10T09:00:00Z"),
         "updated_at moved: {text}"
     );
+}
+
+// ---- moves the store only sees, the user's own edits, late changes ------------------------------
+
+const PNG: &[u8] = &[0x89, b'P', b'N', b'G', 0, 1, 2, 3];
+
+/// A shell moved an image: what it made may be the only copy, whatever a baseline says of its path.
+#[test]
+fn a_made_file_has_no_undo_while_the_turn_holds_a_deleted_one_whose_content_was_not_kept() {
+    let (_d, root) = vault();
+    let store = ChangeStore::default();
+    std::fs::write(root.join("a.png"), PNG).unwrap();
+    let t = one_command(&store, &root);
+    std::fs::rename(root.join("a.png"), root.join("b.png")).unwrap();
+    std::fs::write(root.join("log.md"), "moved\n").unwrap();
+    let answers = [
+        ("a.png", Baseline::Bytes(PNG.to_vec())),
+        ("b.png", Baseline::Absent),
+        ("log.md", Baseline::Absent),
+    ];
+    seen_asking(&store, &root, &["a.png", "b.png", "log.md"], t, &answers);
+    end_command(&store, t);
+    let s = finish(&store).unwrap();
+    for made in ["b.png", "log.md"] {
+        assert_eq!(
+            undo_of(&store, &root, &s, made),
+            UndoState::Unavailable,
+            "{made}"
+        );
+    }
+    let all: Vec<String> = s.files.iter().map(|f| f.path.clone()).collect();
+    store.revert(CHAT, &s.turn_id, &root, &all).unwrap();
+    assert_eq!(std::fs::read(root.join("b.png")).unwrap(), PNG);
+}
+
+/// The same with a note nothing vouches for: the user saved it in the app during the turn.
+#[test]
+fn a_note_a_command_moved_has_no_undo_when_what_it_held_is_not_known() {
+    let (_d, root) = vault();
+    let store = ChangeStore::default();
+    store.begin_turn(CHAT, 1);
+    std::fs::write(root.join("a.md"), "the user's save\n").unwrap();
+    store.note_own_writes(CHAT, &root, &[root.join("a.md")]);
+    let t = one_command(&store, &root);
+    std::fs::rename(root.join("a.md"), root.join("b.md")).unwrap();
+    seen_asking(
+        &store,
+        &root,
+        &["a.md", "b.md"],
+        t,
+        &[("b.md", Baseline::Absent)],
+    );
+    end_command(&store, t);
+    let s = finish(&store).unwrap();
+    for rel in ["a.md", "b.md"] {
+        let undo = undo_of(&store, &root, &s, rel);
+        assert_eq!(undo, UndoState::Unavailable, "{rel}");
+    }
+    let all = ["a.md".to_string(), "b.md".to_string()];
+    store.revert(CHAT, &s.turn_id, &root, &all).unwrap();
+    let text = std::fs::read_to_string(root.join("b.md")).unwrap();
+    assert!(text.contains("the user's save"), "{text}");
+}
+
+/// The old name was in a folder the turn does not list: no deleted file says where it came from.
+#[test]
+fn a_file_a_command_left_that_is_not_text_has_no_undo() {
+    let (_d, root) = vault();
+    let store = ChangeStore::default();
+    let t = one_command(&store, &root);
+    std::fs::write(root.join("b.png"), PNG).unwrap();
+    seen_asking(&store, &root, &["b.png"], t, &[("b.png", Baseline::Absent)]);
+    end_command(&store, t);
+    let s = finish(&store).unwrap();
+    assert_eq!(undo_of(&store, &root, &s, "b.png"), UndoState::Unavailable);
+}
+
+/// Two records of one file, by its two spellings, on a disk that ignores case (elsewhere they are two
+/// files, and a deleted and a made one with one text are a rename all the same).
+#[test]
+fn two_spellings_of_one_file_are_one_rename() {
+    let (_d, root) = vault();
+    let store = ChangeStore::default();
+    std::fs::write(root.join("plan.md"), "precious\n").unwrap();
+    cap(&store, &root, "Edit", "plan.md");
+    std::fs::rename(root.join("plan.md"), root.join("aside")).unwrap();
+    cap(&store, &root, "Write", "Plan.md");
+    std::fs::rename(root.join("aside"), root.join("Plan.md")).unwrap();
+    let s = finish(&store).unwrap();
+    assert_eq!(s.files.len(), 1, "{s:?}");
+    assert_eq!(s.files[0].status, ChangeStatus::Renamed);
+    assert_eq!(s.files[0].old_path.as_deref(), Some("plan.md"));
+    store
+        .revert(CHAT, &s.turn_id, &root, &[s.files[0].path.clone()])
+        .unwrap();
+    let names: Vec<_> = std::fs::read_dir(&root)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .filter(|n| n.to_str().is_some_and(|n| n.ends_with("md")))
+        .collect();
+    assert_eq!(names, ["plan.md"]);
+    let text = std::fs::read_to_string(root.join("plan.md")).unwrap();
+    assert_eq!(text, "precious\n");
+}
+
+#[test]
+fn a_file_the_user_saved_after_the_tool_wrote_it_has_no_undo() {
+    let (_d, root) = vault();
+    let store = ChangeStore::default();
+    store.begin_turn(CHAT, 1);
+    std::fs::write(root.join("a.md"), "one\n").unwrap();
+    let write = |rel: &str, text: &str| std::fs::write(root.join(rel), text).unwrap();
+    tool(&store, &root, &["a.md"], || write("a.md", "one\ntool\n"));
+    tool(&store, &root, &["made.md"], || write("made.md", "tool\n"));
+    write("a.md", "one\ntool\nuser\n");
+    write("other.md", "the user's own\n");
+    store.note_own_writes(CHAT, &root, &[root.join("a.md"), root.join("other.md")]);
+    let s = finish(&store).unwrap();
+    assert_eq!(s.files.len(), 2, "the row is there");
+    assert_eq!(undo_of(&store, &root, &s, "a.md"), UndoState::Unavailable);
+    // a save elsewhere takes no other file's Undo
+    assert_eq!(undo_of(&store, &root, &s, "made.md"), UndoState::Available);
+    let out = store
+        .revert(CHAT, &s.turn_id, &root, &["a.md".into()])
+        .unwrap();
+    assert_eq!(out[0].result, RevertResult::Unavailable);
+    let now = std::fs::read_to_string(root.join("a.md")).unwrap();
+    assert_eq!(now, "one\ntool\nuser\n");
+}
+
+/// The watcher says it a moment after the turn ended: the end image holds the user's line too.
+#[test]
+fn a_save_reported_after_the_turns_end_takes_the_undo_too() {
+    let (_d, root) = vault();
+    let store = ChangeStore::default();
+    store.begin_turn(CHAT, 1);
+    let write = |text: &str| std::fs::write(root.join("a.md"), text).unwrap();
+    tool(&store, &root, &["a.md"], || write("tool\n"));
+    write("tool\nuser\n");
+    let s = finish(&store).unwrap();
+    assert_eq!(undo_of(&store, &root, &s, "a.md"), UndoState::Available);
+    store.note_own_writes(CHAT, &root, &[root.join("a.md")]);
+    assert_eq!(undo_of(&store, &root, &s, "a.md"), UndoState::Unavailable);
+}
+
+/// What a call changes belongs to the turn it was made in, or to no turn.
+#[test]
+fn a_change_made_after_its_turn_closed_is_a_record_of_its_own_with_no_undo() {
+    let (_d, root) = vault();
+    let store = ChangeStore::default();
+    let change = |rel: &str| Change {
+        files: vec![rel.into()],
+        ..Change::default()
+    };
+    let write = |rel: &str, text: &str| std::fs::write(root.join(rel), text).unwrap();
+    // the call starts in turn 1, and its turn closes between the look and the write
+    store.begin_turn(CHAT, 1);
+    let call = store.turn_of(CHAT);
+    let looked = store.look(&root, &change("a.md"));
+    assert!(store.close_turn(CHAT).is_none(), "nothing was made in it");
+    write("a.md", "late\n");
+    let late = store
+        .keep(CHAT, call, &root, looked)
+        .expect("turn 1 is over");
+    // turn 2 runs by then
+    store.begin_turn(CHAT, 2);
+    let s = store.finish_late(CHAT, &root, vec![late]).unwrap();
+    assert_eq!(file(&s, "a.md").status, ChangeStatus::Added);
+    assert_eq!(undo_of(&store, &root, &s, "a.md"), UndoState::Unavailable);
+    assert!(finish(&store).is_none(), "turn 2 changed nothing");
+    // a call that starts while no turn runs is not the next one's either
+    let call = store.turn_of(CHAT);
+    store.begin_turn(CHAT, 3);
+    let looked = store.look(&root, &change("b.md"));
+    write("b.md", "idle\n");
+    assert!(store.keep(CHAT, call, &root, looked).is_some());
+    assert!(finish(&store).is_none());
+    // the chat's list holds the one that was kept as late
+    let all = store.session_summary(CHAT, &root).unwrap();
+    assert!(all.files.iter().any(|f| f.path == "a.md"));
+}
+
+/// A card kept open for a background sub-agent takes the changes of the turn that began meanwhile.
+#[test]
+fn an_open_card_takes_the_calls_of_every_turn_it_spans() {
+    let (_d, root) = vault();
+    let store = ChangeStore::default();
+    store.begin_turn(CHAT, 1);
+    let first = store.turn_of(CHAT);
+    store.begin_turn(CHAT, 2);
+    for (turn, rel) in [(first, "a.md"), (2, "b.md")] {
+        let change = Change {
+            files: vec![rel.into()],
+            ..Change::default()
+        };
+        let looked = store.look(&root, &change);
+        std::fs::write(root.join(rel), "x\n").unwrap();
+        assert!(store.keep(CHAT, turn, &root, looked).is_none());
+    }
+    assert_eq!(finish(&store).unwrap().files.len(), 2);
 }

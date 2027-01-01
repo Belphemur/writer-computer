@@ -17,6 +17,7 @@ pub mod binary;
 mod boundary_tests;
 pub mod branch;
 pub mod branch_notes;
+pub(crate) mod call_changes;
 pub mod card_note;
 pub mod cards;
 pub mod changes;
@@ -41,6 +42,7 @@ pub(crate) mod golden_tests;
 pub mod handoff;
 pub mod host_chats;
 pub mod host_settings;
+pub mod kept_rules;
 pub mod live_runs;
 pub mod mcp_auth;
 pub mod mcp_menu;
@@ -76,8 +78,11 @@ pub mod title;
 pub mod tool_keys;
 pub mod tool_route;
 pub mod tool_table;
+#[cfg(test)]
+mod tool_turn_tests;
 pub mod transport;
 #[cfg(test)]
 pub(crate) mod transport_tests;
+pub mod vault_config;
 pub mod vault_identity;
 pub mod writer_prompt;

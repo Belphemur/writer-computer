@@ -14,13 +14,15 @@
 
 use super::api;
 use super::backend::Backend;
+use super::call_changes::CallChanges;
 use super::card_note::{CardNote, ReviewOutcome};
 use super::changes::{ChangeStore, ClosedTurn};
 use super::chat_store::{self, id8};
 use super::config_sync::{self, Decision, McpWatch, Msg, Reason, StaleView};
 use super::events::*;
 use super::files::Outgoing;
-use super::permission_update::{allow_rules, updated_permissions};
+use super::kept_rules::{KeptRules, Request};
+use super::permission_update::{self, allow_rules, tool_rules, updated_permissions, Offered};
 use super::ports::{AgentPorts, ChatSessionInfo, FreshStart};
 use super::route_memory;
 use super::session::{EventLog, Shared, Sink, Timing};
@@ -229,6 +231,7 @@ impl SubModels {
 }
 
 struct PendingPerm {
+    tool: String,
     input: Value,
     suggestions: Vec<Value>,
     /// A `Bash` call waiting for approval: it is not running yet, so its command window
@@ -918,6 +921,7 @@ impl Session {
             spawner: spawner.clone(),
             inbound: inbound_tx,
             app_link: shared.ports.app_link(),
+            approvals: shared.ports.approvals(),
         })?;
         let log =
             EventLog::new(init.chat_id.clone(), init.sink, &spawner).map_err(|e| e.to_string())?;
@@ -1707,12 +1711,13 @@ impl Session {
         // a turn ended on this line (the model of its usage report, if any): `agent.turn-finished`
         let mut turn_over: Option<Vec<String>> = None;
         let mut finished_turn = 0;
-        // a call began whose changes only the watcher sees: the turn is there to take them
-        let mut watched = false;
         // an edit call ended: the session's counts may have changed
         let mut edit_ended = false;
         // an answer to a card came while the turn ran: the agent hears it now that the turn ended
         let mut resume = false;
+        // requests a kept rule answers, with no card (after the snapshots: the tool runs then)
+        let covered = self.covered_by_kept_rules(&out.events);
+        let mut answers: Vec<(String, Value)> = Vec::new();
         {
             let mut g = self.inner.lock();
             if g.live_gen != Some(gen) {
@@ -1793,6 +1798,7 @@ impl Session {
                             let by = g.subs.author_of(Some(tool_call_id));
                             self.changes.command_started(
                                 &self.chat_id,
+                                &self.root,
                                 tool_call_id,
                                 by.as_ref(),
                                 Instant::now(),
@@ -1829,7 +1835,6 @@ impl Session {
                         }
                         if let Some(tool) = g.tool_names.get(tool_call_id) {
                             let by = g.subs.author_of(Some(tool_call_id));
-                            watched |= self.changes_unseen(&g, tool);
                             captures.push((tool.clone(), input.clone(), by));
                         }
                     }
@@ -1850,7 +1855,6 @@ impl Session {
                     } => {
                         let by = g.subs.author_of(tool_call_id.as_deref());
                         captures.push((tool.clone(), input.clone(), by));
-                        watched |= self.changes_unseen(&g, tool);
                         if let Some(call) = tool_call_id
                             .as_deref()
                             .filter(|_| self.changes_unseen(&g, tool))
@@ -1895,6 +1899,10 @@ impl Session {
                             g.tool_names.clear();
                             // taken before `apply` flushes a queued message that starts the next turn
                             closed = self.changes.close_turn(&self.chat_id);
+                            // calls that began and ended in this very batch (a resync) ran long
+                            // ago: what is on disk now is not what they found, and the next turn
+                            // must not hold it
+                            captures.clear();
                         }
                     }
                     _ => {}
@@ -1925,14 +1933,16 @@ impl Session {
                 for r in resumes {
                     self.apply(&mut g, r, &mut started);
                 }
-                self.apply(&mut g, ev, &mut started);
+                match ev {
+                    AgentEvent::PermissionRequest {
+                        request_id, input, ..
+                    } if covered.contains(&request_id) => answers.push((request_id, input)),
+                    ev => self.apply(&mut g, ev, &mut started),
+                }
                 for ev in extra {
                     self.apply(&mut g, ev, &mut started);
                 }
             }
-        }
-        if watched {
-            self.changes.open_turn(&self.chat_id, &self.root);
         }
         for (tool, input, by) in captures {
             self.changes.capture_by(
@@ -1944,6 +1954,19 @@ impl Session {
                 &input,
                 by.as_ref(),
             );
+        }
+        if !answers.is_empty() {
+            let g = self.inner.lock();
+            for (request_id, input) in answers.iter().filter(|_| g.live_gen == Some(gen)) {
+                log::info!(target: "agent", "agent: a saved rule allowed a tool call");
+                let reply = PermissionReply::Allow {
+                    input,
+                    persist: None,
+                    rules: None,
+                    suggestions: &[],
+                };
+                self.transport.answer_permission(request_id, reply);
+            }
         }
         let ended_turn = closed.is_some();
         let mut finished_summary = None;
@@ -2189,6 +2212,7 @@ impl Session {
                 g.pending.insert(
                     request_id.clone(),
                     PendingPerm {
+                        tool: tool.clone(),
                         input: input.clone(),
                         suggestions: suggestions.clone(),
                         command_call: tool_call_id
@@ -2210,6 +2234,7 @@ impl Session {
                 g.pending.insert(
                     request_id.clone(),
                     PendingPerm {
+                        tool: String::new(),
                         // the mapper keeps the CLI's own input, the answer is built from it
                         input: Value::Null,
                         suggestions: vec![],
@@ -3316,7 +3341,7 @@ impl Session {
             turn_in_session(g.turn_seq),
             g.queue.len()
         ));
-        self.changes.begin_turn(&self.chat_id);
+        self.changes.begin_turn(&self.chat_id, turn);
         g.last_activity = Instant::now();
         if g.state == AgentSessionState::Idle || g.state == AgentSessionState::Reconnecting {
             self.set_state(g, AgentSessionState::Running, "flush_queue");
@@ -4106,6 +4131,83 @@ impl Session {
         answer(true)
     }
 
+    /// The rules Writer keeps for this project (`kept_rules`), `None` on the desktop. Reads the store
+    /// and what it decides reads the disk, so not under the session's lock.
+    fn kept_rules(&self) -> Option<KeptRules<'_>> {
+        let mode = self.inner.lock().launch.settings.permission_mode;
+        let approvals = self.ports.approvals();
+        let tools = self.backend.tools();
+        KeptRules::of(&*approvals, tools, &self.root, &self.cwd, mode)
+    }
+
+    /// The requests of `events` that those rules answer.
+    fn covered_by_kept_rules(&self, events: &[AgentEvent]) -> HashSet<String> {
+        let tools = self.backend.tools();
+        let mut asks = events
+            .iter()
+            .filter_map(|ev| match ev {
+                AgentEvent::PermissionRequest {
+                    request_id,
+                    tool,
+                    input,
+                    suggestions,
+                    ..
+                } if !tools.is_shell(tool) => Some((
+                    request_id,
+                    Request {
+                        tool,
+                        input,
+                        suggestions,
+                    },
+                )),
+                _ => None,
+            })
+            .peekable();
+        let Some(kept) = asks.peek().is_some().then(|| self.kept_rules()).flatten() else {
+            return HashSet::new();
+        };
+        asks.filter(|(_, ask)| kept.answers(ask))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// A rule was saved: the requests that were open already and that it answers are answered too.
+    fn answer_covered(&self) {
+        let open: Vec<(String, String, Value, Vec<Value>)> = {
+            let g = self.inner.lock();
+            let asks = g.pending.iter();
+            asks.filter(|(_, p)| !p.shell && p.question.is_none())
+                .map(|(id, p)| {
+                    let (input, suggestions) = (p.input.clone(), p.suggestions.clone());
+                    (id.clone(), p.tool.clone(), input, suggestions)
+                })
+                .collect()
+        };
+        let Some(kept) = (!open.is_empty()).then(|| self.kept_rules()).flatten() else {
+            return;
+        };
+        for (id, tool, input, suggestions) in &open {
+            let ask = Request {
+                tool,
+                input,
+                suggestions,
+            };
+            if kept.answers(&ask) {
+                // one that ended or was answered meanwhile is over: nothing is left to do
+                let _ = self.permission(id, PermissionDecision::Allow, None, None, None);
+            }
+        }
+    }
+
+    /// The lasting answers a card of this chat offers for a request.
+    pub(crate) fn offered(&self, ask: &Request<'_>) -> Offered {
+        let tools = self.backend.tools();
+        match self.kept_rules() {
+            Some(kept) => kept.offered(ask),
+            None => permission_update::offered(ask.suggestions, &|t| tools.is_shell(t)),
+        }
+    }
+
     pub(crate) fn permission(
         &self,
         request_id: &str,
@@ -4114,6 +4216,9 @@ impl Session {
         rules: Option<Vec<String>>,
         message: Option<String>,
     ) -> Result<(), String> {
+        // on a server every tool's "Always allow" is Writer's own, not the shell's alone
+        let keeps_all = persist == Some(PermissionPersist::Project)
+            && self.ports.approvals().tool_rules(&self.cwd).is_some();
         let mut g = self.inner.lock();
         if g.live_gen.is_none() {
             return Err("this chat has no running process".into());
@@ -4137,14 +4242,26 @@ impl Session {
         // memory, matched by Writer's one matcher, the command answered once. Neither Claude's
         // settings file, nor its session rules, nor OpenCode's saved rules hold them, and a later
         // call still meets the gate first. The store is written outside the lock; one that cannot
-        // be written leaves the card open.
+        // be written leaves the card open. On a server the same holds for the "Always allow" of every
+        // other tool: what the backend would keep it in is a file its agents can write.
+        let shell = pending.shell;
         let own_rule = decision == PermissionDecision::Allow
-            && pending.shell
-            && matches!(
-                persist,
-                Some(PermissionPersist::Project | PermissionPersist::Session)
-            );
-        if own_rule {
+            && match persist {
+                Some(PermissionPersist::Project) => shell || keeps_all,
+                Some(PermissionPersist::Session) => shell,
+                _ => false,
+            };
+        if own_rule && !shell {
+            let tools = self.backend.tools();
+            let saved = tool_rules(&perms, &|t| tools.is_shell(t));
+            drop(g);
+            self.ports
+                .approvals()
+                .allow_tools(&self.cwd, &saved)
+                .map_err(approval_error("always", &saved))?;
+            log::info!(target: "agent", "agent: saved {} tool rule(s) for a project", saved.len());
+            g = self.live_request(request_id)?;
+        } else if own_rule {
             let tools = self.backend.tools();
             // only rules of the shell tool (a suggestion may carry another's)
             let saved: Vec<String> = allow_rules(&perms)
@@ -4169,13 +4286,7 @@ impl Session {
                     log::info!(target: "agent", "agent: saved {} shell rule(s) for a project", saved.len());
                 }
             }
-            g = self.inner.lock();
-            if g.live_gen.is_none() {
-                return Err("this chat has no running process".into());
-            }
-            if !g.pending.contains_key(request_id) {
-                return Err("unknown or already resolved permission request".into());
-            }
+            g = self.live_request(request_id)?;
             if persist == Some(PermissionPersist::Session) {
                 let mut added = false;
                 for rule in saved {
@@ -4227,8 +4338,13 @@ impl Session {
         if let (PermissionResolution::Allowed, Some(call)) = (resolution, &p.command_call) {
             // the command runs from now
             let by = g.subs.author_of(Some(call));
-            self.changes
-                .command_started(&self.chat_id, call, by.as_ref(), Instant::now());
+            self.changes.command_started(
+                &self.chat_id,
+                &self.root,
+                call,
+                by.as_ref(),
+                Instant::now(),
+            );
         }
         self.transport.answer_permission(request_id, reply);
         self.log.push(AgentEvent::PermissionResolved {
@@ -4238,7 +4354,23 @@ impl Session {
         if g.pending.is_empty() && g.state == AgentSessionState::AwaitingPermission {
             self.set_state(&mut g, AgentSessionState::Running, "permission");
         }
+        drop(g);
+        if own_rule && !shell {
+            self.answer_covered();
+        }
         Ok(())
+    }
+
+    /// The session with the request `request_id` still open, after its rule was saved off the lock.
+    fn live_request(&self, request_id: &str) -> Result<StateGuard<'_>, String> {
+        let g = self.inner.lock();
+        if g.live_gen.is_none() {
+            return Err("this chat has no running process".into());
+        }
+        if !g.pending.contains_key(request_id) {
+            return Err("unknown or already resolved permission request".into());
+        }
+        Ok(g)
     }
 
     /// Answers an open question card: `answers` `None` declines it. The reply is the transport's
@@ -4959,11 +5091,37 @@ impl Session {
         true
     }
 
-    /// A script's copy-back (ADR 2026-12-10) or a tool of Writer's is about to write `rels`: their
-    /// pre-images go to the turn's Changes card, so the writes show there with Undo.
-    pub(crate) fn note_vault_writes(&self, rels: &[String]) -> Vec<String> {
+    /// Of `rels`, the files Undo could not bring back once they are changed: a script's copy-back
+    /// (ADR 2026-12-10) leaves those alone.
+    pub(crate) fn without_undo(&self, rels: &[String]) -> Vec<String> {
         self.changes
-            .capture_paths(&self.chat_id, self.root_dir(), rels, None)
+            .without_undo(&self.chat_id, self.root_dir(), rels)
+    }
+
+    /// The turn a call that starts now is made in.
+    pub(crate) fn turn_of_call(&self) -> u64 {
+        self.changes.turn_of(&self.chat_id)
+    }
+
+    /// Hears what a call made in the turn `turn` changes in the vault.
+    pub(crate) fn call_changes(self: &Arc<Self>, turn: u64) -> CallChanges {
+        let me = Arc::clone(self);
+        CallChanges::new(
+            Arc::clone(&self.changes),
+            &self.chat_id,
+            self.root_dir().to_path_buf(),
+            turn,
+            move |summary| me.late_changes(turn, summary),
+        )
+    }
+
+    /// What a call of turn `turn` changed after that turn was over: a record of its own, under the
+    /// chat's name.
+    fn late_changes(&self, turn: u64, summary: TurnChangesSummary) {
+        log::info!(target: "agent", "agent: {} file(s) changed after their turn was over", summary.files.len());
+        self.log.push(AgentEvent::TurnChanges(summary.clone()));
+        self.emit_turn_finished_for(turn, Some(&summary), Vec::new());
+        self.push_session_changes();
     }
 
     /// The outcome of a call that answered "still waiting" (`ipc::finish_later`): the agent hears

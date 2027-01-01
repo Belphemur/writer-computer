@@ -67,6 +67,8 @@ const changesEvent = (s: TurnChangesSummary): AgentEvent => ({ type: "turn-chang
 const FILE_A = { path: "Notes/a.md", status: "modified", added: 2, removed: 1 } as const;
 
 // ---------------------------------------------------------------------------------------------
+const FOOTER = "Some files were changed by a command or a tool and are listed without a diff.";
+
 describe("diff rows", () => {
   const row = (kind: DiffRow["kind"], n: number): DiffRow => ({
     kind,
@@ -666,7 +668,7 @@ describe("TurnChangesCard", () => {
     expect(container.textContent).toContain("Changed while a shell command was running");
     await act(async () => button("Show diff of raced.md").click());
     expect(container.textContent).toContain("the text from before is not known");
-    expect(container.textContent).toContain("Files it changed are listed without a diff");
+    expect(container.textContent).toContain(FOOTER);
   });
 
   it("says files are listed without a diff only when a command file has no before", async () => {
@@ -678,12 +680,36 @@ describe("TurnChangesCard", () => {
       noDiff: true,
       origin: "command",
     };
-    await mount(turn(summaryOf([FILE_A, noBefore], true)));
-    expect(container.textContent).toContain("A shell command ran in this turn");
-    await mount(turn(summaryOf([FILE_A], true)));
-    expect(container.textContent).not.toContain("A shell command ran");
-    await mount(turn(summaryOf([FILE_A], false)));
-    expect(container.textContent).not.toContain("A shell command ran");
+    // a tool in a server process of its own has no command in the turn (`bash: false`)
+    for (const bash of [true, false]) {
+      await mount(turn(summaryOf([FILE_A, noBefore], bash)));
+      expect(container.textContent).toContain(FOOTER);
+      expect(container.textContent).not.toContain("shell command ran");
+      await mount(turn(summaryOf([FILE_A], bash)));
+      expect(container.textContent).not.toContain(FOOTER);
+    }
+  });
+
+  it("a moved file shows what also changed in it, and says so when nothing did", async () => {
+    const moved = { ...FILE_A, status: "renamed" as const, oldPath: "Old/a.md" };
+    turnChanges.mockResolvedValue({
+      turnId: "t1",
+      files: [{ ...moved, rows, undo: "available" }],
+    });
+    await mount(turn(summaryOf([moved])));
+    expect($$("[data-diff-row]").length).toBeGreaterThan(0);
+    expect(container.textContent).not.toContain("content equal");
+
+    act(() => root.unmount());
+    root = createRoot(container);
+    useTurnChangesStore.setState({ entries: {} });
+    const same = { ...moved, added: 0, removed: 0 };
+    turnChanges.mockResolvedValue({
+      turnId: "t1",
+      files: [{ ...same, rows: [], undo: "available" }],
+    });
+    await mount(turn(summaryOf([same])));
+    expect(container.textContent).toContain("Renamed from Old/a.md, content equal");
   });
 
   it("reads a vouched before from beforeKnown, not from noDiff", async () => {
@@ -704,7 +730,7 @@ describe("TurnChangesCard", () => {
     );
     expect(row.textContent).toContain("Modified");
     expect(row.textContent).not.toContain("Changed");
-    expect(container.textContent).not.toContain("A shell command ran");
+    expect(container.textContent).not.toContain(FOOTER);
   });
 
   it("a command file with a vouched before keeps the marker and shows counts, a diff and Undo", async () => {

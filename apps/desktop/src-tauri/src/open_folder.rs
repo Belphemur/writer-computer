@@ -11,15 +11,114 @@
 //! macOS): only the system can put a link in `/`.
 
 use crate::features::HostKind;
-use crate::vault_writes::{about_to_change, about_to_move};
-use std::ffi::OsStr;
+use crate::vault_writes::{changing, changing_when, making_folders, moving};
+use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata, Permissions};
 use std::io::{Error, ErrorKind, Read, Result};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-pub use imp::Folder;
+/// A folder held open. What changes it says so to whoever listens (`vault_writes`), here and nowhere
+/// else: the calls of the system are `imp`'s, and no other code makes them.
+pub struct Folder {
+    dir: imp::Dir,
+    /// How it was reached: what a change is told by, never how anything is opened.
+    path: PathBuf,
+}
 
 impl Folder {
+    /// The folder at `dir`, an absolute path whose links are resolved.
+    pub fn open(dir: &Path) -> Result<Folder> {
+        Ok(Folder {
+            dir: imp::Dir::open(dir)?,
+            path: dir.to_path_buf(),
+        })
+    }
+
+    /// [`Self::open`] that makes the folders that are missing.
+    pub fn make(dir: &Path) -> Result<Folder> {
+        let missing = || {
+            let up = dir.ancestors().take_while(|d| !d.exists());
+            let mut missing: Vec<PathBuf> = up.map(Path::to_path_buf).collect();
+            missing.reverse();
+            missing
+        };
+        let made = making_folders(missing, || imp::Dir::make(dir))?;
+        Ok(Folder {
+            dir: made,
+            path: dir.to_path_buf(),
+        })
+    }
+
+    /// What the system says of this very folder.
+    pub fn stat(&self) -> Result<Metadata> {
+        self.dir.stat()
+    }
+
+    /// The regular file `name`, for reading (a pipe is refused, not waited on).
+    pub fn open_file(&self, name: &OsStr) -> Result<File> {
+        self.dir.open_file(name)
+    }
+
+    /// The permissions of the regular file `name`; `None` for anything else, a link included.
+    pub fn permissions(&self, name: &OsStr) -> Option<Permissions> {
+        self.dir.permissions(name)
+    }
+
+    /// The names in this folder.
+    pub fn names(&self) -> Result<Vec<OsString>> {
+        self.dir.names()
+    }
+
+    /// A file `name` that must not exist, for writing.
+    pub fn create_file(&self, name: &OsStr) -> Result<File> {
+        changing(&self.path.join(name), || self.dir.create_file(name))
+    }
+
+    /// Renames `name` of this folder over `to` in the folder `other`: a link at `to` is replaced.
+    pub fn rename(&self, name: &OsStr, other: &Folder, to: &OsStr) -> Result<()> {
+        moving(&self.path.join(name), &other.path.join(to), || {
+            self.dir.rename(name, &other.dir, to)
+        })
+    }
+
+    /// Gives the file `name` of this folder a second name, `to` in the folder `other`; an error
+    /// when anything is there.
+    pub fn link(&self, name: &OsStr, other: &Folder, to: &OsStr) -> Result<()> {
+        changing(&other.path.join(to), || self.dir.link(name, &other.dir, to))
+    }
+
+    /// Makes `name`, which must not exist, a link that says `target`. Not told: no tool makes one
+    /// (the links of Writer's own skills are no change of the vault's content).
+    #[cfg(unix)]
+    pub fn symlink(&self, target: &Path, name: &OsStr) -> Result<()> {
+        self.dir.symlink(target, name)
+    }
+
+    /// Removes the file `name`.
+    pub fn remove(&self, name: &OsStr) -> Result<()> {
+        changing(&self.path.join(name), || self.dir.remove(name))
+    }
+
+    /// Makes the folder `name`, which must not exist.
+    pub fn create_dir(&self, name: &OsStr) -> Result<()> {
+        making_folders(|| vec![self.path.join(name)], || self.dir.create_dir(name))
+    }
+
+    /// Removes the empty folder `name`.
+    pub fn remove_dir(&self, name: &OsStr) -> Result<()> {
+        self.dir.remove_dir(name)
+    }
+
+    /// Removes `name`, a folder with everything in it; a link goes itself.
+    pub fn remove_tree(&self, name: &OsStr) -> Result<()> {
+        // one that failed half way took files with it
+        changing_when(
+            &self.path.join(name),
+            || self.dir.remove_tree(name),
+            |_| true,
+        )
+    }
+
     /// The folder that holds `path`, which must be there, and the name of `path` in it.
     pub fn of(path: &Path) -> Result<(Folder, &OsStr)> {
         let (dir, name) = split(path)?;
@@ -78,7 +177,6 @@ fn capped(file: File, cap: u64) -> Result<Vec<u8>> {
 /// Removes the file at `path`; a link there goes itself, never what it leads to.
 pub fn remove(path: &Path) -> Result<()> {
     let (folder, name) = Folder::of(path)?;
-    about_to_change(path);
     folder.remove(name)
 }
 
@@ -86,7 +184,6 @@ pub fn remove(path: &Path) -> Result<()> {
 /// anywhere below it, goes itself.
 pub fn remove_tree(path: &Path) -> Result<()> {
     let (folder, name) = Folder::of(path)?;
-    about_to_change(path);
     folder.remove_tree(name)
 }
 
@@ -140,7 +237,6 @@ fn host_trash_in(vault: &Path, path: &Path) -> Result<()> {
     let now = std::time::UNIX_EPOCH.elapsed().unwrap_or_default();
     let own = format!("{}-{}", now.as_millis(), uuid::Uuid::new_v4());
     let into = vault.join(OWN_TRASH).join(own);
-    about_to_change(path);
     let moved = Folder::make(&into).and_then(|into| folder.rename(name, &into, name));
     if moved.is_err() {
         let _ = remove_dir(&into);
@@ -148,13 +244,12 @@ fn host_trash_in(vault: &Path, path: &Path) -> Result<()> {
     moved
 }
 
-fn trash_by(
+pub(crate) fn trash_by(
     path: &Path,
     to_trash: impl FnOnce(&Path) -> std::result::Result<(), String>,
 ) -> std::result::Result<(), String> {
     Folder::of(path).map_err(|e| e.to_string())?;
-    about_to_change(path);
-    to_trash(path)
+    changing(path, || to_trash(path))
 }
 
 /// Makes `path`, where nothing may be, a link that says `target` (written as it is, never followed).
@@ -167,7 +262,6 @@ pub fn symlink(target: &Path, path: &Path) -> Result<()> {
 /// Gives the file or folder at `from` the path `to`, whose folder must be there.
 pub fn rename(from: &Path, to: &Path) -> Result<()> {
     let ((folder, name), (into, as_name)) = (Folder::of(from)?, Folder::of(to)?);
-    about_to_move(from, to);
     folder.rename(name, &into, as_name)
 }
 
@@ -187,7 +281,7 @@ fn regular(file: File) -> Result<File> {
 mod imp {
     use super::*;
     use crate::pysandbox::{nofollow, read_names};
-    use std::ffi::{CStr, CString, OsString};
+    use std::ffi::{CStr, CString};
     use std::os::fd::{AsRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::os::unix::fs::PermissionsExt;
@@ -202,7 +296,7 @@ mod imp {
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     const STEP: libc::c_int = libc::O_RDONLY | libc::O_DIRECTORY;
 
-    pub struct Folder(OwnedFd);
+    pub struct Dir(OwnedFd);
 
     fn c(name: &OsStr) -> Result<CString> {
         CString::new(name.as_bytes()).map_err(|_| ErrorKind::InvalidInput.into())
@@ -216,18 +310,16 @@ mod imp {
         }
     }
 
-    impl Folder {
-        /// The folder at `dir`, an absolute path whose links are resolved.
-        pub fn open(dir: &Path) -> Result<Folder> {
-            Folder::walk(dir, false)
+    impl Dir {
+        pub fn open(dir: &Path) -> Result<Dir> {
+            Dir::walk(dir, false)
         }
 
-        /// [`Self::open`] that makes the folders that are missing.
-        pub fn make(dir: &Path) -> Result<Folder> {
-            Folder::walk(dir, true)
+        pub fn make(dir: &Path) -> Result<Dir> {
+            Dir::walk(dir, true)
         }
 
-        fn walk(dir: &Path, make: bool) -> Result<Folder> {
+        fn walk(dir: &Path, make: bool) -> Result<Dir> {
             let not_plain = || Error::new(ErrorKind::InvalidInput, "not an absolute, plain path");
             let mut parts = dir.components();
             if parts.next() != Some(Component::RootDir) {
@@ -264,19 +356,18 @@ mod imp {
                     other => other?,
                 };
             }
-            Ok(Folder(at))
+            Ok(Dir(at))
         }
 
         fn fd(&self) -> RawFd {
             self.0.as_raw_fd()
         }
 
-        /// What the system says of this very folder.
         pub fn stat(&self) -> Result<Metadata> {
             File::from(self.0.try_clone()?).metadata()
         }
 
-        /// The regular file `name`, for reading (`O_NONBLOCK`: a pipe is refused, not waited on).
+        /// (`O_NONBLOCK`: a pipe is refused, not waited on.)
         pub fn open_file(&self, name: &OsStr) -> Result<File> {
             let flags = libc::O_RDONLY | libc::O_NONBLOCK;
             let fd = nofollow::open_at(self.fd(), &c(name)?, flags, 0)
@@ -284,7 +375,6 @@ mod imp {
             regular(File::from(fd))
         }
 
-        /// A file `name` that must not exist, for writing.
         pub fn create_file(&self, name: &OsStr) -> Result<File> {
             let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL;
             nofollow::open_at(self.fd(), &c(name)?, flags, 0o666)
@@ -292,7 +382,6 @@ mod imp {
                 .map_err(Error::from_raw_os_error)
         }
 
-        /// The permissions of the regular file `name`; `None` for anything else, a link included.
         #[allow(clippy::useless_conversion)] // the mode is a `u16` on macOS, a `u32` on Linux
         pub fn permissions(&self, name: &OsStr) -> Option<Permissions> {
             let name = c(name).ok()?;
@@ -306,48 +395,40 @@ mod imp {
                 .then(|| Permissions::from_mode(u32::from(st.st_mode) & 0o7777))
         }
 
-        /// Renames `name` of this folder over `to` in the folder `other`: a link at `to` is replaced.
-        pub fn rename(&self, name: &OsStr, other: &Folder, to: &OsStr) -> Result<()> {
+        pub fn rename(&self, name: &OsStr, other: &Dir, to: &OsStr) -> Result<()> {
             let (name, to) = (c(name)?, c(to)?);
             // SAFETY: names we own, relative to open descriptors
             done(unsafe { libc::renameat(self.fd(), name.as_ptr(), other.fd(), to.as_ptr()) })
         }
 
-        /// Gives the file `name` of this folder a second name, `to` in the folder `other`; an error
-        /// when anything is there.
-        pub fn link(&self, name: &OsStr, other: &Folder, to: &OsStr) -> Result<()> {
+        pub fn link(&self, name: &OsStr, other: &Dir, to: &OsStr) -> Result<()> {
             let (name, to) = (c(name)?, c(to)?);
             // SAFETY: names we own, relative to open descriptors
             done(unsafe { libc::linkat(self.fd(), name.as_ptr(), other.fd(), to.as_ptr(), 0) })
         }
 
-        /// Makes `name`, which must not exist, a link that says `target`.
         pub fn symlink(&self, target: &Path, name: &OsStr) -> Result<()> {
             let (target, name) = (c(target.as_os_str())?, c(name)?);
             // SAFETY: names we own, relative to an open descriptor
             done(unsafe { libc::symlinkat(target.as_ptr(), self.fd(), name.as_ptr()) })
         }
 
-        /// Removes the file `name`.
         pub fn remove(&self, name: &OsStr) -> Result<()> {
             let name = c(name)?;
             // SAFETY: a name we own, relative to an open descriptor
             done(unsafe { libc::unlinkat(self.fd(), name.as_ptr(), 0) })
         }
 
-        /// Makes the folder `name`, which must not exist.
         pub fn create_dir(&self, name: &OsStr) -> Result<()> {
             let name = c(name)?;
             // SAFETY: a name we own, relative to an open descriptor
             done(unsafe { libc::mkdirat(self.fd(), name.as_ptr(), 0o777) })
         }
 
-        /// Removes the empty folder `name`.
         pub fn remove_dir(&self, name: &OsStr) -> Result<()> {
             rmdir(self.fd(), &c(name)?)
         }
 
-        /// The names in this folder.
         pub fn names(&self) -> Result<Vec<OsString>> {
             let names = list(&listable(self.fd(), c".")?)?;
             Ok(names
@@ -356,7 +437,6 @@ mod imp {
                 .collect())
         }
 
-        /// Removes `name`, a folder with everything in it; a link goes itself.
         pub fn remove_tree(&self, name: &OsStr) -> Result<()> {
             remove_tree_at(self.fd(), &c(name)?, 0)
         }
@@ -411,18 +491,16 @@ mod imp {
 #[cfg(not(unix))]
 mod imp {
     use super::*;
-    use std::path::PathBuf;
+    pub struct Dir(PathBuf);
 
-    pub struct Folder(PathBuf);
-
-    impl Folder {
-        pub fn open(dir: &Path) -> Result<Folder> {
-            Ok(Folder(dir.to_path_buf()))
+    impl Dir {
+        pub fn open(dir: &Path) -> Result<Dir> {
+            Ok(Dir(dir.to_path_buf()))
         }
 
-        pub fn make(dir: &Path) -> Result<Folder> {
+        pub fn make(dir: &Path) -> Result<Dir> {
             std::fs::create_dir_all(dir)?;
-            Folder::open(dir)
+            Dir::open(dir)
         }
 
         pub fn stat(&self) -> Result<Metadata> {
@@ -445,11 +523,11 @@ mod imp {
             meta.is_file().then(|| meta.permissions())
         }
 
-        pub fn rename(&self, name: &OsStr, other: &Folder, to: &OsStr) -> Result<()> {
+        pub fn rename(&self, name: &OsStr, other: &Dir, to: &OsStr) -> Result<()> {
             std::fs::rename(self.0.join(name), other.0.join(to))
         }
 
-        pub fn link(&self, name: &OsStr, other: &Folder, to: &OsStr) -> Result<()> {
+        pub fn link(&self, name: &OsStr, other: &Dir, to: &OsStr) -> Result<()> {
             std::fs::hard_link(self.0.join(name), other.0.join(to))
         }
 
@@ -465,7 +543,7 @@ mod imp {
             std::fs::remove_dir(self.0.join(name))
         }
 
-        pub fn names(&self) -> Result<Vec<std::ffi::OsString>> {
+        pub fn names(&self) -> Result<Vec<OsString>> {
             std::fs::read_dir(&self.0)?
                 .map(|e| e.map(|e| e.file_name()))
                 .collect()

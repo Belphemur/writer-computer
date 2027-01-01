@@ -1,5 +1,5 @@
 //! The `matrix-sdk` 0.21 adapter behind the core's [`GatewayTransport`] seam
-//! (SPECs/server-mode-spec.md §6.2–§6.3, §6.10). This is the only module importing
+//! (SPECs/server-mode-spec.md §6.2–§6.3, §6.10). Only the modules here import
 //! `matrix_sdk`; the core never sees the SDK types.
 //!
 //! One `MatrixTransport` owns a current-thread tokio runtime and the SDK client (persisted in
@@ -10,6 +10,7 @@
 //! `EncryptionInfo.sender`/`sender_device` and `encryption().get_device(...).is_verified()`
 //! agree (never `verification_state`, which stayed Unverified after SAS in the phase-6 spike).
 
+use super::download::download;
 use super::gate::{
     invite_encrypted, invite_is_direct, invite_sender, joined_gate, require_encrypted,
 };
@@ -30,14 +31,10 @@ use matrix_sdk::encryption::verification::{
     SasVerification, VerificationRequest, VerificationRequestState,
 };
 use matrix_sdk::encryption::LocalTrust;
-use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
-use matrix_sdk::ruma::api::auth_scheme::SendAccessToken;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{
     Request as CreateRoomRequest, RoomPreset,
 };
-use matrix_sdk::ruma::api::client::{authenticated_media, media};
 use matrix_sdk::ruma::api::error::ErrorKind as RumaErrorKind;
-use matrix_sdk::ruma::api::{Metadata as _, OutgoingRequestExt as _};
 use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::relation::Annotation;
 use matrix_sdk::ruma::events::room::member::{MembershipState, OriginalSyncRoomMemberEvent};
@@ -54,7 +51,6 @@ use matrix_sdk::ruma::{
 };
 use matrix_sdk::{Client, EncryptionState, Room, RoomMemberships, RoomState};
 use parking_lot::{Mutex, RwLock};
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -85,9 +81,28 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// bound it stays below what the desktop waits for the answer.
 const CROSS_SIGNING_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// How often a file on its way is asked whether it is still wanted: a stop, a new login and a chat that
-/// ended wait no longer than this for it.
-const FETCH_LOOK: Duration = Duration::from_millis(50);
+/// How often a homeserver may send a request of Writer's own elsewhere: a file may be at a CDN.
+const REDIRECTS_MAX: usize = 3;
+
+/// The client of the requests Writer makes itself, for a file and for the owner of a token. TLS and the
+/// name are those of the SDK's client (`HttpSettings::make_client`). Nothing is decompressed: the limit
+/// of a file counts what comes over the wire, and a stream that decodes to nothing would never reach it.
+/// Where a request is sent on to does not hear where it came from.
+fn own_http_client() -> reqwest::Result<reqwest::Client> {
+    crate::tls::install_default_provider();
+    reqwest::Client::builder()
+        .user_agent("matrix-rust-sdk")
+        .min_tls_version(reqwest::tls::Version::TLS_1_2)
+        .timeout(REQUEST_TIMEOUT)
+        .connect_timeout(REQUEST_TIMEOUT)
+        .no_gzip()
+        .no_brotli()
+        .no_zstd()
+        .no_deflate()
+        .referer(false)
+        .redirect(reqwest::redirect::Policy::limited(REDIRECTS_MAX))
+        .build()
+}
 
 /// The SDK client's request limits: one bounded timeout and one attempt (`retry_limit(1)` means no
 /// retry). The core's outbox is the one place that tries again.
@@ -464,103 +479,6 @@ fn clear_session_state(inner: &Inner) {
     *inner.creates.lock() = CreateWatch::default();
 }
 
-/// How much the homeserver has of the file at `source`, without keeping any of it: too much is a
-/// refusal, whether it says so or not. What the SDK reads has no limit that could be set, and its
-/// progress must not be observed: it then reserves as many bytes as the `Content-Length` says before the
-/// first one is here, and a wrong one ends the process.
-///
-/// What this leaves: the file is asked for again, by the SDK, and a homeserver that answers that
-/// differently can send without end until the time of the file is over. Closing that needs the SDK's
-/// `AttachmentDecryptor`, which `matrix-sdk` 0.21 does not export (`matrix-sdk-base` does): what is
-/// counted here could then be decrypted here, and not be asked for twice.
-///
-/// An answer that is no file is not looked at: the SDK's own request says what is wrong.
-async fn measure(client: &Client, source: &MediaSource, limit: u64) -> Result<(), FetchFailed> {
-    let failed = |e: matrix_sdk::Error| FetchFailed::Failed(map_sdk(&e));
-    let bad = || FetchFailed::Failed(err(TransportErrorKind::Rejected, "no address of a file"));
-    let uri = match source {
-        MediaSource::Plain(uri) => uri,
-        MediaSource::Encrypted(file) => &file.url,
-    };
-    // the request the SDK makes (`media::DefaultMediaFetcher`)
-    let versions = client
-        .supported_versions()
-        .await
-        .map_err(|e| failed(e.into()))?;
-    let (server, token) = (client.homeserver(), client.access_token());
-    let token = SendAccessToken::IfRequired(token.as_deref().unwrap_or_default());
-    let by = || Cow::Borrowed(&versions);
-    type Authenticated = authenticated_media::get_content::v1::Request;
-    let request = if Authenticated::PATH_BUILDER.is_supported(&versions) {
-        let request = Authenticated::from_uri(uri).map_err(|_| bad())?;
-        request.try_into_http_request::<Vec<u8>>(server.as_str(), token, by())
-    } else {
-        #[allow(deprecated)]
-        let request = media::get_content::v3::Request::from_url(uri).map_err(|_| bad())?;
-        request.try_into_http_request::<Vec<u8>>(server.as_str(), token, by())
-    };
-    let request = matrix_sdk::reqwest::Request::try_from(request.map_err(|_| bad())?);
-    let network = |_| FetchFailed::Failed(err(TransportErrorKind::Network, "network"));
-    let answer = client
-        .http_client()
-        .raw()
-        .execute(request.map_err(|_| bad())?);
-    let mut answer = answer.await.map_err(network)?;
-    if !answer.status().is_success() {
-        return Ok(());
-    }
-    match answer.content_length() {
-        Some(said) if said > limit => return Err(FetchFailed::TooLarge),
-        // no more than it said can come
-        Some(_) => return Ok(()),
-        None => {}
-    }
-    let mut came = 0;
-    while let Some(part) = answer.chunk().await.map_err(network)? {
-        came += part.len() as u64;
-        if came > limit {
-            return Err(FetchFailed::TooLarge);
-        }
-    }
-    Ok(())
-}
-
-/// Download and decrypt the file at `source`, which is [`measure`]d first. The SDK checks the hash of an
-/// encrypted one and keeps no copy (`use_cache` is off). `stop` is looked at while it runs, and leaving
-/// drops the connection.
-async fn download(
-    client: &Client,
-    source: MediaSource,
-    limit: u64,
-    stop: impl Fn() -> bool,
-) -> Result<Vec<u8>, FetchFailed> {
-    let bytes = async {
-        measure(client, &source, limit).await?;
-        let request = MediaRequestParameters {
-            source,
-            format: MediaFormat::File,
-        };
-        let media = client.media();
-        let bytes = media.get_media_content(&request, false).await;
-        let bytes = bytes.map_err(|e| FetchFailed::Failed(map_sdk(&e)))?;
-        match bytes.len() as u64 > limit {
-            true => Err(FetchFailed::TooLarge),
-            false => Ok(bytes),
-        }
-    };
-    tokio::pin!(bytes);
-    loop {
-        tokio::select! {
-            done = &mut bytes => return done,
-            () = tokio::time::sleep(FETCH_LOOK) => {}
-        }
-        if stop() {
-            let stopped = err(TransportErrorKind::Network, "the download was stopped");
-            return Err(FetchFailed::Failed(stopped));
-        }
-    }
-}
-
 /// Rooms the homeserver may have made although its answer never came (`createRoom` has no
 /// transaction id to repeat). The engine was told the room failed, so one that turns up later is
 /// left instead of staying as an invitation to a room nobody answers in.
@@ -633,6 +551,8 @@ struct Inner {
     session: HostSecret,
     homeserver_file: PathBuf,
     host_name: String,
+    /// For what Writer asks the homeserver itself ([`own_http_client`]).
+    http: reqwest::Client,
     client: Mutex<Option<Client>>,
     status: Mutex<TransportStatus>,
     events: Mutex<VecDeque<TransportEvent>>,
@@ -691,38 +611,41 @@ fn new_store_passphrase() -> String {
     format!("{}{}", half(), half())
 }
 
-fn err(kind: TransportErrorKind, detail: impl Into<String>) -> TransportError {
+pub(super) fn err(kind: TransportErrorKind, detail: impl Into<String>) -> TransportError {
     TransportError::new(kind, detail)
 }
 
-/// The one place Matrix errors are classified (issue #121 G7/M1): only a token error is `Auth`
-/// and logs the bot out; a room-level 403 `M_FORBIDDEN` (an unlisted user's invite, a send the
-/// room refuses) is `Refused` and never ends the session. A 4xx is final only as the homeserver's
-/// own answer, which names an `errcode`: a proxy's page in front of it says nothing about the
-/// request.
-fn map_sdk(e: &matrix_sdk::Error) -> TransportError {
+/// The one place the answers of a homeserver are classified (issue #121 G7/M1), by status and by the
+/// `errcode` in it: only a token error is `Auth` and logs the bot out; a room-level 403 `M_FORBIDDEN`
+/// (an unlisted user's invite, a send the room refuses) is `Refused` and never ends the session. A 4xx
+/// is final only as the homeserver's own answer, which names an `errcode`: a proxy's page in front of it
+/// says nothing about the request.
+pub(super) fn map_answer(code: u16, kind: Option<&RumaErrorKind>) -> TransportError {
+    let token_error = matches!(
+        kind,
+        Some(RumaErrorKind::UnknownToken(_)) | Some(RumaErrorKind::MissingToken)
+    );
+    let own_answer = kind.is_some();
+    match code {
+        401 | 403 if token_error => err(TransportErrorKind::Auth, "token refused"),
+        401 => err(TransportErrorKind::Auth, "authentication refused"),
+        429 => err(TransportErrorKind::RateLimited, "rate limited"),
+        // a proxy's size limit is as final as the homeserver's
+        413 => err(TransportErrorKind::Rejected, "too large"),
+        408 => err(TransportErrorKind::Network, "timed out"),
+        403 if own_answer => err(TransportErrorKind::Refused, "forbidden"),
+        400..=499 if own_answer => err(TransportErrorKind::Rejected, "request rejected"),
+        _ => err(TransportErrorKind::Network, "homeserver error"),
+    }
+}
+
+/// The class of an error of the SDK: [`map_answer`] for what a homeserver answered.
+pub(super) fn map_sdk(e: &matrix_sdk::Error) -> TransportError {
     if matches!(e, matrix_sdk::Error::AuthenticationRequired) {
         return err(TransportErrorKind::Auth, "authentication required");
     }
     if let Some(api) = e.as_client_api_error() {
-        let code = api.status_code.as_u16();
-        let kind = api.error_kind();
-        let token_error = matches!(
-            kind,
-            Some(RumaErrorKind::UnknownToken(_)) | Some(RumaErrorKind::MissingToken)
-        );
-        let own_answer = kind.is_some();
-        return match code {
-            401 | 403 if token_error => err(TransportErrorKind::Auth, "token refused"),
-            401 => err(TransportErrorKind::Auth, "authentication refused"),
-            429 => err(TransportErrorKind::RateLimited, "rate limited"),
-            // a proxy's size limit is as final as the homeserver's
-            413 => err(TransportErrorKind::Rejected, "too large"),
-            408 => err(TransportErrorKind::Network, "timed out"),
-            403 if own_answer => err(TransportErrorKind::Refused, "forbidden"),
-            400..=499 if own_answer => err(TransportErrorKind::Rejected, "request rejected"),
-            _ => err(TransportErrorKind::Network, "homeserver error"),
-        };
+        return map_answer(api.status_code.as_u16(), api.error_kind());
     }
     match e {
         matrix_sdk::Error::Timeout => err(TransportErrorKind::Network, "timed out"),
@@ -1739,11 +1662,14 @@ impl MatrixTransport {
         crate::features::gateway::core::store::refuse_symlink(&replay_path)
             .map_err(|_| "the matrix store must not be a symlink".to_string())?;
         let replay = load_replay(&replay_path);
+        let http = own_http_client()
+            .map_err(|_| "the matrix http client could not be built".to_string())?;
         let inner = Arc::new(Inner {
             session: HostSecret::new(MATRIX_SESSION, data_dir, store),
             homeserver_file: store_dir.join("homeserver"),
             store_dir,
             host_name,
+            http,
             client: Mutex::new(None),
             status: Mutex::new(TransportStatus::default()),
             events: Mutex::new(VecDeque::new()),
@@ -1886,90 +1812,88 @@ impl GatewayTransport for MatrixTransport {
                 // tokio timeout cannot cancel, so the client build is outside the homeserver
                 // timeout; the bound covers the network work only.
                 let client = build_client_at(&temp_store, &homeserver, &passphrase).await?;
-                let result =
-                    tokio::time::timeout(LOGIN_TIMEOUT, async {
-                        let display_name = format!("Writer {}", inner.host_name);
-                        if let Some(password) = &request.password {
-                            client
-                                .matrix_auth()
-                                .login_username(&user, password)
-                                .initial_device_display_name(&display_name)
-                                .send()
-                                .await
-                                .map(|_| ())
-                                .map_err(|e| map_login_sdk(&e))?;
-                        } else if let Some(token) = &request.access_token {
-                            // access-token login needs the device id: ask the homeserver's whoami
-                            let url = format!(
-                                "{}/_matrix/client/v3/account/whoami",
-                                homeserver.trim_end_matches('/')
-                            );
-                            let http = reqwest::Client::builder()
-                                .timeout(REQUEST_TIMEOUT)
-                                .connect_timeout(REQUEST_TIMEOUT)
-                                .build()
-                                .map_err(|_| err(TransportErrorKind::Internal, "whoami client"))?;
-                            let response =
-                                http.get(url).bearer_auth(token).send().await.map_err(|_| {
-                                    err(TransportErrorKind::Network, "whoami failed")
-                                })?;
-                            if !response.status().is_success() {
-                                return Err(if matches!(response.status().as_u16(), 401 | 403) {
-                                    err(TransportErrorKind::Auth, "token refused")
-                                } else {
-                                    err(TransportErrorKind::Refused, "whoami refused")
-                                });
-                            }
-                            let body: serde_json::Value = response
-                                .json()
-                                .await
-                                .map_err(|_| err(TransportErrorKind::Internal, "whoami answer"))?;
-                            let user_id: OwnedUserId = body
-                                .get("user_id")
-                                .and_then(|v| v.as_str())
-                                .ok_or_else(|| err(TransportErrorKind::Auth, "no user id"))?
-                                .parse()
-                                .map_err(|_| err(TransportErrorKind::Auth, "invalid user id"))?;
-                            if !token_user_matches(&user, user_id.as_str()) {
-                                return Err(err(
-                                    TransportErrorKind::Refused,
-                                    "token belongs to another user",
-                                ));
-                            }
-                            let device_id: OwnedDeviceId = body
-                                .get("device_id")
-                                .and_then(|v| v.as_str())
-                                .ok_or_else(|| err(TransportErrorKind::Auth, "no device id"))?
-                                .into();
-                            let session = MatrixSession {
-                                meta: matrix_sdk::SessionMeta { user_id, device_id },
-                                tokens: matrix_sdk::SessionTokens {
-                                    access_token: token.clone(),
-                                    refresh_token: None,
-                                },
-                            };
-                            client
-                                .restore_session(session)
-                                .await
-                                .map_err(|e| map_sdk(&e))?;
-                        } else {
-                            return Err(err(TransportErrorKind::Refused, "missing credential"));
+                let result = tokio::time::timeout(LOGIN_TIMEOUT, async {
+                    let display_name = format!("Writer {}", inner.host_name);
+                    if let Some(password) = &request.password {
+                        client
+                            .matrix_auth()
+                            .login_username(&user, password)
+                            .initial_device_display_name(&display_name)
+                            .send()
+                            .await
+                            .map(|_| ())
+                            .map_err(|e| map_login_sdk(&e))?;
+                    } else if let Some(token) = &request.access_token {
+                        // access-token login needs the device id: ask the homeserver's whoami
+                        let url = format!(
+                            "{}/_matrix/client/v3/account/whoami",
+                            homeserver.trim_end_matches('/')
+                        );
+                        let response = inner
+                            .http
+                            .get(url)
+                            .bearer_auth(token)
+                            .send()
+                            .await
+                            .map_err(|_| err(TransportErrorKind::Network, "whoami failed"))?;
+                        if !response.status().is_success() {
+                            return Err(if matches!(response.status().as_u16(), 401 | 403) {
+                                err(TransportErrorKind::Auth, "token refused")
+                            } else {
+                                err(TransportErrorKind::Refused, "whoami refused")
+                            });
                         }
-                        let session = client.matrix_auth().session().ok_or_else(|| {
-                            err(TransportErrorKind::Auth, "no session after login")
-                        })?;
-                        let user_id = client
-                            .user_id()
-                            .map(|u| u.to_string())
-                            .ok_or_else(|| err(TransportErrorKind::Auth, "no user id"))?;
-                        let device_id = client
-                            .device_id()
-                            .map(|d| d.to_string())
-                            .ok_or_else(|| err(TransportErrorKind::Auth, "no device id"))?;
-                        Ok::<_, TransportError>((session, user_id, device_id))
-                    })
-                    .await
-                    .unwrap_or_else(|_| Err(err(TransportErrorKind::Network, "login timed out")));
+                        let body: serde_json::Value = response
+                            .json()
+                            .await
+                            .map_err(|_| err(TransportErrorKind::Internal, "whoami answer"))?;
+                        let user_id: OwnedUserId = body
+                            .get("user_id")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| err(TransportErrorKind::Auth, "no user id"))?
+                            .parse()
+                            .map_err(|_| err(TransportErrorKind::Auth, "invalid user id"))?;
+                        if !token_user_matches(&user, user_id.as_str()) {
+                            return Err(err(
+                                TransportErrorKind::Refused,
+                                "token belongs to another user",
+                            ));
+                        }
+                        let device_id: OwnedDeviceId = body
+                            .get("device_id")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| err(TransportErrorKind::Auth, "no device id"))?
+                            .into();
+                        let session = MatrixSession {
+                            meta: matrix_sdk::SessionMeta { user_id, device_id },
+                            tokens: matrix_sdk::SessionTokens {
+                                access_token: token.clone(),
+                                refresh_token: None,
+                            },
+                        };
+                        client
+                            .restore_session(session)
+                            .await
+                            .map_err(|e| map_sdk(&e))?;
+                    } else {
+                        return Err(err(TransportErrorKind::Refused, "missing credential"));
+                    }
+                    let session = client
+                        .matrix_auth()
+                        .session()
+                        .ok_or_else(|| err(TransportErrorKind::Auth, "no session after login"))?;
+                    let user_id = client
+                        .user_id()
+                        .map(|u| u.to_string())
+                        .ok_or_else(|| err(TransportErrorKind::Auth, "no user id"))?;
+                    let device_id = client
+                        .device_id()
+                        .map(|d| d.to_string())
+                        .ok_or_else(|| err(TransportErrorKind::Auth, "no device id"))?;
+                    Ok::<_, TransportError>((session, user_id, device_id))
+                })
+                .await
+                .unwrap_or_else(|_| Err(err(TransportErrorKind::Network, "login timed out")));
                 drop(client);
                 result
             };
@@ -2515,7 +2439,7 @@ impl GatewayTransport for MatrixTransport {
         // a login waits for the lock this holds: it is let go when one begins
         let stop = || cancel.is_cancelled() || inner.lifecycle.is_switching();
         self.rt.block_on(async {
-            let bytes = download(&client, source, limit, stop);
+            let bytes = download(&inner.http, &client, source, limit, within, stop);
             match tokio::time::timeout(within, bytes).await {
                 Ok(done) => done,
                 Err(_) => Err(failed(
@@ -2651,6 +2575,7 @@ impl GatewayTransport for MatrixTransport {
 #[cfg(test)]
 mod tests {
     use super::super::api_tests::{self, Media, TestApi};
+    use super::super::download::file_request;
     use super::*;
 
     fn session_file(t: &MatrixTransport) -> PathBuf {
@@ -3081,10 +3006,10 @@ mod tests {
                 assert!(!seen.contains(marker) && !seen.contains("mxc"), "{seen}");
                 assert_eq!(dm.downloads(), before, "nothing comes by itself");
                 assert_eq!(dm.fetch(&file, 1_000).unwrap(), bytes);
-                assert_eq!(dm.downloads(), before + 2, "how much it is, then the file");
+                assert_eq!(dm.downloads(), before + 1, "one request");
                 // and again, as nothing of it is kept
                 assert_eq!(dm.fetch(&file, 1_000).unwrap(), bytes);
-                assert_eq!(dm.downloads(), before + 4);
+                assert_eq!(dm.downloads(), before + 2);
             }
         });
         let lines = serde_json::json!(lines).to_string();
@@ -3144,18 +3069,14 @@ mod tests {
         }
         let content = serde_json::json!({"msgtype": "m.image", "body": "a.png", "file": sealed});
         let (_, file) = dm.file(content);
-        let kind = failed(dm.fetch(&file, 1_000));
-        assert!(
-            !matches!(
-                kind,
-                TransportErrorKind::Network | TransportErrorKind::RateLimited
-            ),
-            "{kind:?}: it is not asked for again"
-        );
+        let before = dm.downloads();
+        // a class that `incoming::fetch` does not try again
+        assert_eq!(failed(dm.fetch(&file, 1_000)), TransportErrorKind::Internal);
+        assert_eq!(dm.downloads(), before + 1);
     }
 
-    /// The first look takes no more than the limit, whatever the homeserver says of the size, and what
-    /// is too large is not asked for again.
+    /// No more than the limit is taken, whatever the homeserver says of the size, and what is too large
+    /// is not asked for again.
     #[test]
     fn a_download_is_cut_at_the_limit_whatever_the_homeserver_says_of_its_size() {
         let dm = Dm::new();
@@ -3174,26 +3095,156 @@ mod tests {
             assert!(matches!(got, Err(FetchFailed::TooLarge)), "{id}");
             assert_eq!(dm.downloads(), before + 1, "{id}");
         }
-        let gone = dm.plain("gone", Media::Stalled);
-        dm.api.forget_media("gone");
-        // the body that says so is longer than the limit, and it is no file
-        assert_ne!(failed(dm.fetch(&gone, 10)), TransportErrorKind::Auth);
     }
 
-    /// A homeserver that says something else the second time: no header of it reserves memory. Were the
-    /// SDK's progress observed, this would end the test process.
     #[test]
-    fn a_size_that_is_a_lie_the_second_time_ends_nothing() {
+    fn an_encrypted_file_is_cut_at_the_limit_too() {
         let dm = Dm::new();
-        let lie = Media::Turns(vec![
-            Media::Bytes(b"x".to_vec()),
-            Media::Says(1_000_000_000_000_000),
-        ]);
-        let file = dm.plain("lie", lie);
-        assert_eq!(failed(dm.fetch(&file, 1_000)), TransportErrorKind::Network);
-        let larger = Media::Turns(vec![Media::Bytes(vec![7]), Media::Bytes(vec![7; 2_000])]);
-        let file = dm.plain("larger", larger);
-        assert!(matches!(dm.fetch(&file, 1_000), Err(FetchFailed::TooLarge)));
+        let sealed = dm.upload(&vec![7; 2_000]);
+        let content = serde_json::json!({"msgtype": "m.image", "body": "a.png", "file": sealed});
+        let (_, file) = dm.file(content);
+        let before = dm.downloads();
+        assert!(matches!(dm.fetch(&file, 1_999), Err(FetchFailed::TooLarge)));
+        assert_eq!(dm.downloads(), before + 1);
+        assert_eq!(dm.fetch(&file, 2_000).unwrap(), vec![7; 2_000]);
+        // one that never ends, in the place of the encrypted one
+        for id in dm.api.media_ids() {
+            dm.api.put_media(&id, Media::Endless(vec![7; 3_000]));
+        }
+        assert!(matches!(dm.fetch(&file, 2_000), Err(FetchFailed::TooLarge)));
+    }
+
+    /// An answer that is no file is classified as the SDK's own requests are, and its length says
+    /// nothing about the file.
+    #[test]
+    fn an_answer_that_is_no_file_says_why_and_is_never_too_large() {
+        use TransportErrorKind::{Auth, Network, RateLimited, Refused, Rejected};
+        let dm = Dm::new();
+        let own = |code: &str| format!(r#"{{"errcode":"{code}","error":"zqMARKERqz"}}"#);
+        let page = "<html>".repeat(20_000);
+        let lines = crate::git::log_tests::logged(|| {
+            for (status, body, kind) in [
+                (404, own("M_NOT_FOUND"), Rejected),
+                (403, own("M_FORBIDDEN"), Refused),
+                (401, own("M_UNKNOWN_TOKEN"), Auth),
+                (429, own("M_LIMIT_EXCEEDED"), RateLimited),
+                (404, "a proxy's page".into(), Network),
+                (502, page, Network),
+            ] {
+                let file = dm.plain("no", Media::Status(status, body));
+                let before = dm.downloads();
+                assert_eq!(failed(dm.fetch(&file, 10)), kind, "{status}");
+                assert_eq!(dm.downloads(), before + 1, "{status}");
+            }
+        });
+        let lines = serde_json::json!(lines).to_string();
+        assert!(!lines.contains("zqMARKERqz"), "{lines}");
+    }
+
+    /// Endless bytes that decode to nothing are bytes: what is counted is what comes.
+    #[test]
+    fn a_compressed_answer_is_counted_and_given_on_as_it_came() {
+        let dm = Dm::new();
+        let head = "HTTP/1.1 200 X\r\nContent-Encoding: gzip\r\nConnection: close\r\n\r\n";
+        // a file name that never ends, and empty stored blocks without end
+        let named = b"\x1f\x8b\x08\x08\0\0\0\0\0\xff".to_vec();
+        let plain = b"\x1f\x8b\x08\x00\0\0\0\0\0\xff".to_vec();
+        for (id, start, again) in [
+            ("name", named, vec![b'a'; 4_096]),
+            ("blocks", plain.clone(), b"\0\0\0\xff\xff".repeat(800)),
+        ] {
+            let pours = Media::Raw(head.into(), start, again);
+            let got = dm.fetch(&dm.plain(id, pours), 1_000);
+            assert!(matches!(got, Err(FetchFailed::TooLarge)), "{id}");
+        }
+        // 45 bytes that decode to 10,000 zeros
+        let bomb = [
+            &plain[..8],
+            b"\x02\xff\xed\xc1\x01\x0d\0\0\0\xc2\xa0\xf7\x4f\x6d\x0e\x37\xa0\0\0\0\0\0\0\0\0\0",
+            b"\xe0\xdf\0\x2e\xca\x3b\x4d\x10\x27\0\0",
+        ]
+        .concat();
+        assert_eq!(bomb.len(), 45);
+        let file = dm.plain("bomb", Media::Raw(head.into(), bomb.clone(), Vec::new()));
+        assert_eq!(dm.fetch(&file, 1_000).unwrap(), bomb);
+    }
+
+    fn sent_on(to: &str) -> Media {
+        let head = format!(
+            "HTTP/1.1 307 X\r\nLocation: {to}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        Media::Raw(head, Vec::new(), Vec::new())
+    }
+
+    fn has_header(heard: &[String], name: &str) -> bool {
+        heard
+            .iter()
+            .any(|line| line.starts_with(&format!("{name}:")))
+    }
+
+    /// A file may be at a CDN, which learns neither the token nor where the request came from.
+    #[test]
+    fn another_host_a_file_is_at_hears_no_token_and_no_referer() {
+        let (dm, cdn) = (Dm::new(), TestApi::start());
+        cdn.put_media("there", Media::Bytes(b"x".to_vec()));
+        let path = "_matrix/client/v1/media/download/m.example";
+        let file = dm.plain("away", sent_on(&format!("{}/{path}/there", cdn.url)));
+        assert_eq!(dm.fetch(&file, 10).unwrap(), b"x");
+        let (here, there) = (dm.api.last_download(), cdn.last_download());
+        assert!(has_header(&here, "authorization"), "{here:?}");
+        for heard in [&here, &there] {
+            assert!(heard.contains(&"user-agent: matrix-rust-sdk".to_string()));
+            assert!(!has_header(heard, "accept-encoding"), "{heard:?}");
+        }
+        assert!(!has_header(&there, "authorization"), "{there:?}");
+        assert!(!has_header(&there, "referer"), "{there:?}");
+
+        let around = dm.plain("loop", sent_on(&format!("{}/{path}/loop", dm.api.url)));
+        let before = dm.downloads();
+        assert_eq!(failed(dm.fetch(&around, 10)), TransportErrorKind::Network);
+        assert_eq!(dm.downloads(), before + 1 + REDIRECTS_MAX);
+    }
+
+    /// A homeserver from before Matrix 1.11 has the old address of a file, which takes no token.
+    #[test]
+    fn an_old_homeserver_is_asked_at_the_old_address_without_the_token() {
+        let dm = Dm::new();
+        let old = Some(("versions", 200, r#"{"versions":["v1.1","v1.5"]}"#));
+        dm.api.fail(old);
+        let client = dm.t.inner.client.lock().clone().unwrap();
+        dm.t.rt.block_on(client.reset_supported_versions()).unwrap();
+        let file = dm.plain("old", Media::Bytes(b"x".to_vec()));
+        assert_eq!(dm.fetch(&file, 10).unwrap(), b"x");
+        let asked = dm.api.count("GET /_matrix/media/v3/download/m.example/old");
+        assert_eq!((asked, dm.downloads()), (1, 0));
+        let heard = dm.api.last_download();
+        assert!(!has_header(&heard, "authorization"), "{heard:?}");
+    }
+
+    /// The client gives every request [`REQUEST_TIMEOUT`]; a file has the time it was given.
+    #[test]
+    fn the_request_for_a_file_has_the_files_time() {
+        let dm = Dm::new();
+        let client = dm.t.inner.client.lock().clone().unwrap();
+        let source = MediaSource::Plain("mxc://m.example/x".into());
+        let within = REQUEST_TIMEOUT * 15;
+        let request = dm.t.rt.block_on(file_request(&client, &source, within));
+        assert_eq!(request.unwrap().timeout(), Some(&within));
+    }
+
+    /// What the homeserver would say the second time does not matter: it is asked once.
+    #[test]
+    fn a_homeserver_that_would_answer_the_second_time_differently_is_not_asked_twice() {
+        let dm = Dm::new();
+        for (id, second) in [
+            ("lie", Media::Says(1_000_000_000_000_000)),
+            ("endless", Media::Endless(vec![7; 2_000])),
+        ] {
+            let turns = Media::Turns(vec![Media::Bytes(b"x".to_vec()), second]);
+            let (file, before) = (dm.plain(id, turns), dm.downloads());
+            assert_eq!(dm.fetch(&file, 1_000).unwrap(), b"x", "{id}");
+            assert_eq!(dm.downloads(), before + 1, "{id}");
+        }
     }
 
     /// One that never ends stops at its time, when its chat ends, and when a login needs the client;
@@ -3214,7 +3265,7 @@ mod tests {
         let long = crate::test_script::PATIENCE * 10;
         std::thread::scope(|scope| {
             let fetching = scope.spawn(|| failed(dm.t.fetch_file(&file, 5_000, long, &cancel)));
-            running(started + 2);
+            running(started + 1);
             let said = dm.say(serde_json::json!({"msgtype": "m.text", "body": "meanwhile"}));
             assert!(
                 matches!(&said[..], [TransportEvent::Message(m)] if m.body == "meanwhile"),
@@ -3229,11 +3280,11 @@ mod tests {
                 let (dm, file) = (&dm, &file);
                 move || failed(dm.t.fetch_file(file, 5_000, long, &open))
             });
-            running(started + 4);
+            running(started + 2);
             dm.t.login(login_request(&dm.api, None)).unwrap();
             assert_eq!(fetching.join().unwrap(), TransportErrorKind::Network);
         });
-        assert_eq!(dm.downloads(), started + 4);
+        assert_eq!(dm.downloads(), started + 2);
     }
 
     /// The adapter keeps no way to a file: the key is in the handle alone, and a handle to nothing is

@@ -207,6 +207,8 @@ async fn render(call: Call, args: RenderArgs, command: Render) -> Result<RenderR
         }
     };
     let scale = scale_of(args.scale, format)?;
+    // asked for now: the picture is the turn's that asked for it, however long the window draws
+    let chat = call.in_app_chat();
     let to = match (command.to, args.overwrite) {
         (to, false) => to,
         (Destination::Create, true) => Destination::Replace,
@@ -240,7 +242,6 @@ async fn render(call: Call, args: RenderArgs, command: Render) -> Result<RenderR
         )
         .await?;
     let wanted = call.wanted.clone();
-    let chat = call.in_app_chat();
     let path = on_disk(move || {
         let bytes = image_of(&answer, format)?;
         // the drawing took a while: a folder of the path may be a link by now, or gone
@@ -270,17 +271,7 @@ async fn render(call: Call, args: RenderArgs, command: Render) -> Result<RenderR
                 vault_ops::create_bytes_in_place(&target, &bytes)
             }
         };
-        let written = match chat {
-            Some(chat) => vault_writes::reported(
-                &root,
-                move |rels| {
-                    chat.note_vault_writes(rels);
-                },
-                write,
-            ),
-            None => write(),
-        };
-        written?
+        vault_writes::reported(&root, chat.and_then(|chat| chat.ledger()), write)?
             .then_some(image.clone())
             .ok_or_else(|| already_exists(&image))
     })

@@ -797,18 +797,18 @@ fn the_in_app_link_dispatches_like_the_socket_and_a_gone_chat_ends_its_wait() {
         host,
     ));
     let alive = Arc::new(AtomicBool::new(true));
-    let link = server::DirectLink {
+    let link = server::DirectLink::new(
         dispatcher,
-        runtime: rt.handle().clone(),
-        caller: super::InAppCaller {
+        rt.handle().clone(),
+        crate::agent::ports::InAppCall {
             chat: "chat-a".into(),
             tool_call: None,
+            alive: {
+                let alive = Arc::clone(&alive);
+                Arc::new(move || alive.load(Ordering::SeqCst))
+            },
         },
-        alive: {
-            let alive = Arc::clone(&alive);
-            Arc::new(move || alive.load(Ordering::SeqCst))
-        },
-    };
+    );
     let data = tempfile::tempdir().unwrap();
     let env = crate::cli::Env::for_chat(
         data.path().to_path_buf(),

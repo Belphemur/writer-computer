@@ -286,7 +286,7 @@ pub enum NotReplaced {
 /// The most "Always allow" entries kept, outside [`MAX_SECRETS`].
 pub const MAX_SKILL_RUNS: usize = 200;
 
-/// The most saved shell rules kept in all projects. The longest one (a rule is a prefix, a glob
+/// The most saved rules (the shell's and the other tools') kept in all projects. The longest one (a rule is a prefix, a glob
 /// or one command's text as a card offered it) is `shellRuleMaxChars` of `shared/secret-rules.json`,
 /// which the permission card reads too and offers no "Always allow" for a rule over it.
 pub const MAX_SHELL_RULES: usize = 300;
@@ -398,7 +398,7 @@ fn check_project(project: &str) -> Result<(), String> {
 
 /// A folder choice's own budget (its lists are capped by `Choices::MAX`), apart from the shell rules'.
 const MAX_FOLDER_CHOICE_CHARS: usize = 1024;
-/// The bytes the saved shell rules (and their project keys) may take in the document: a quarter of
+/// The bytes the saved rules (and their project keys) may take in the document: a quarter of
 /// it, so they can never crowd out the secrets the document is for.
 const MAX_SHELL_RULE_BYTES: usize = MAX_DOC_BYTES / 4;
 
@@ -432,6 +432,11 @@ struct State {
     /// that do, and a server's agents are confined away from it (`agent_confinement`). The gate runs
     /// first, so a rule never beats a deny or a rewrite.
     shell_rules: Lists,
+    /// `tool_rules`: the same for every other tool, each rule as its card shows it
+    /// (`WebFetch(domain:example.com)`, matched by `agent::kept_rules`). A server's only: on
+    /// the desktop the backend keeps them. Apart from `shell_rules`, so that a command that reads
+    /// like a tool's rule never allows the tool.
+    tool_rules: Lists,
     /// `skill_trust_seeded`: the skills that were switched on when no-secret trust shipped were
     /// trusted, once (ADR 2026-12-02, addendum "an enabled skill without secrets runs without a
     /// card"). In the document so that no file the agent's shell can write sets or clears it.
@@ -475,6 +480,8 @@ struct Doc {
     skill_runs: SkillRuns,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     shell_rules: Lists,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    tool_rules: Lists,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     skill_trust_seeded: bool,
     #[serde(default, skip_serializing_if = "choices_empty")]
@@ -675,6 +682,7 @@ fn encode(state: &State) -> Result<String, String> {
         agent_projects: state.agent_projects.clone(),
         skill_runs: state.skill_runs.clone(),
         shell_rules: state.shell_rules.clone(),
+        tool_rules: state.tool_rules.clone(),
         skill_trust_seeded: state.skill_trust_seeded,
         folder_choices: state.folder_choices.clone(),
     })
@@ -787,7 +795,7 @@ impl State {
         self.secrets.remove(id).is_some()
     }
 
-    /// Is this state back to a fresh store: no secrets, grants, approvals, skill runs, shell
+    /// Is this state back to a fresh store: no secrets, grants, approvals, skill runs, saved
     /// rules or folder choices, and the trust flag at its fresh-store value (`true`)?
     fn is_empty(&self) -> bool {
         self.secrets.is_empty()
@@ -796,6 +804,7 @@ impl State {
             && self.agent_projects.is_empty()
             && self.skill_runs.is_empty()
             && self.shell_rules.is_empty()
+            && self.tool_rules.is_empty()
             && choices_empty(&self.folder_choices)
             && self.skill_trust_seeded
     }
@@ -848,6 +857,7 @@ impl PluginSecrets {
                         agent_projects: d.agent_projects,
                         skill_runs: d.skill_runs,
                         shell_rules: d.shell_rules,
+                        tool_rules: d.tool_rules,
                         skill_trust_seeded: d.skill_trust_seeded,
                         folder_choices: d.folder_choices,
                     },
@@ -1242,6 +1252,13 @@ impl PluginSecrets {
             .unwrap_or_default())
     }
 
+    /// The saved rules of `project` for the other tools ([`State::tool_rules`]).
+    pub fn tool_rules(&self, project: &str) -> Result<Vec<String>, String> {
+        let mut g = self.cache.lock();
+        let rules = self.loaded(&mut g)?.tool_rules.get(project).cloned();
+        Ok(rules.unwrap_or_default())
+    }
+
     /// Every saved shell rule as `(project, rule)`, for Settings.
     pub fn shell_rule_list(&self) -> Result<Vec<(String, String)>, String> {
         let mut g = self.cache.lock();
@@ -1257,6 +1274,21 @@ impl PluginSecrets {
     /// there is kept once; an empty or over-long one, or too many rules, is refused and nothing is
     /// written. Committed with the whole document.
     pub fn shell_rules_allow(&self, project: &str, rules: &[String]) -> Result<(), String> {
+        self.rules_allow(|s| &mut s.shell_rules, project, rules)
+    }
+
+    /// [`PluginSecrets::shell_rules_allow`] for the rules of the other tools, within the same limits:
+    /// the two lists share them.
+    pub fn tool_rules_allow(&self, project: &str, rules: &[String]) -> Result<(), String> {
+        self.rules_allow(|s| &mut s.tool_rules, project, rules)
+    }
+
+    fn rules_allow(
+        &self,
+        of: impl Fn(&mut State) -> &mut Lists,
+        project: &str,
+        rules: &[String],
+    ) -> Result<(), String> {
         check_project(project)?;
         if rules.is_empty() || rules.iter().any(|r| r.trim().is_empty()) {
             return Err(Refusal::RuleEmpty.into());
@@ -1267,7 +1299,7 @@ impl PluginSecrets {
         }
         let mut g = self.cache.lock();
         let mut next = self.loaded(&mut g)?.clone();
-        let list = next.shell_rules.entry(project.to_string()).or_default();
+        let list = of(&mut next).entry(project.to_string()).or_default();
         let before = list.len();
         for r in rules {
             if !list.contains(r) {
@@ -1277,12 +1309,11 @@ impl PluginSecrets {
         if list.len() == before {
             return Ok(());
         }
-        if next.shell_rules.values().map(Vec::len).sum::<usize>() > MAX_SHELL_RULES {
+        let saved = || next.shell_rules.iter().chain(&next.tool_rules);
+        if saved().map(|(_, rules)| rules.len()).sum::<usize>() > MAX_SHELL_RULES {
             return Err(Refusal::RulesTooMany.into());
         }
-        let bytes: usize = next
-            .shell_rules
-            .iter()
+        let bytes: usize = saved()
             .map(|(p, rules)| p.len() + rules.iter().map(String::len).sum::<usize>())
             .sum();
         if bytes > MAX_SHELL_RULE_BYTES {
@@ -2430,6 +2461,33 @@ mod tests {
         assert_eq!(s.shell_rules("/v/P").unwrap().len(), MAX_SHELL_RULES);
         // a rule already there is not "one more"
         s.shell_rules_allow("/v/P", &["cmd0:*".into()]).unwrap();
+    }
+
+    /// The rules of the other tools are a list of their own beside the shell's: neither answers for
+    /// the other, and both share the limits.
+    #[test]
+    fn saved_tool_rules_are_apart_from_the_shells_and_share_their_limits() {
+        let (s, f) = secrets();
+        s.tool_rules_allow("/v/P", &["WebSearch".into()]).unwrap();
+        s.tool_rules_allow("/v/P", &["WebSearch".into()]).unwrap();
+        assert_eq!(s.tool_rules("/v/P").unwrap(), ["WebSearch"]);
+        assert!(s.tool_rules("/v/Q").unwrap().is_empty());
+        assert!(s.shell_rules("/v/P").unwrap().is_empty());
+        assert!(s.shell_rule_list().unwrap().is_empty());
+        assert_eq!(
+            doc(&f)["tool_rules"],
+            serde_json::json!({"/v/P": ["WebSearch"]})
+        );
+        // another process reads them, and a write of the other list keeps them
+        let again = PluginSecrets::new(Box::new(f.clone()));
+        assert_eq!(again.tool_rules("/v/P").unwrap(), ["WebSearch"]);
+        for i in 1..MAX_SHELL_RULES {
+            s.shell_rules_allow("/v/P", &[format!("c{i}:*")]).unwrap();
+        }
+        let full = Refusal::RulesTooMany.sentence();
+        assert_eq!(s.tool_rules_allow("/v/P", &["WebFetch".into()]), Err(full));
+        assert!(s.tool_rules_allow("/v/P", &[]).is_err());
+        assert_eq!(s.tool_rules("/v/P").unwrap(), ["WebSearch"]);
     }
 
     /// The Keychain is the only store: a keyring that cannot be read or written refuses every

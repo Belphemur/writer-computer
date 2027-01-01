@@ -88,7 +88,7 @@ export function FileDiffBody({
         Binary or very large file: listed without a diff
       </p>
     );
-  if (f.status === "renamed")
+  if (f.status === "renamed" && d.rows.length === 0)
     return <p className="text-[11.5px] text-text-muted">Renamed from {f.oldPath}, content equal</p>;
   return <TextDiffView diff={d} label={`Diff of ${f.path}`} />;
 }

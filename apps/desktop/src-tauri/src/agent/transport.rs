@@ -425,4 +425,7 @@ pub struct TransportInit {
     /// How a tool Writer serves in-process on the backend's channel asks the app (ADR 2026-12-15;
     /// `AgentPorts::app_link`). A backend with no in-process server ignores it.
     pub app_link: std::sync::Arc<dyn super::ports::AppLinkPort>,
+    /// The rules Writer keeps (`kept_rules`), for a backend that asks before its permission mode
+    /// decides. One that asks nothing so ignores it: the chat answers its requests.
+    pub approvals: std::sync::Arc<dyn super::ports::ApprovalsPort>,
 }

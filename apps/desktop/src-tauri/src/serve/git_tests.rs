@@ -472,9 +472,8 @@ fn a_turn_of_a_chat_of_the_host_is_one_version() {
 /// turn below is one `agent(...)` version with its chat, which holds every file the tool changed.
 #[test]
 fn what_writers_tools_write_in_a_turn_is_the_agents_version() {
-    let Some(h) = super::agent_host_tests::agent_host() else {
-        return;
-    };
+    // (never skipped: what it proves is shown nowhere else)
+    let h = super::agent_host_tests::agent_host().expect("the fake agent needs `node`");
     let chat = h.chat();
     let r = Rig::of(h.served);
     write(&r.s.root, "Notes/Link.md", "see [[Plan]]\n");
@@ -556,9 +555,18 @@ fn what_writers_tools_write_in_a_turn_is_the_agents_version() {
     let first = versions("Done/Goal.md");
     let rev = first.lines().last().unwrap();
     write(&r.s.root, "Done/Goal.md", "mine\n");
-    let args = json!({"path": "Done/Goal.md", "rev": rev});
-    super::agent_host_tests::tool_of(&r.s, &chat, "git_restore", args);
-    std::thread::sleep(Duration::from_secs(3));
+    let tool = |name: &str, args: Value| super::agent_host_tests::tool_of(&r.s, &chat, name, args);
+    let answer = tool("git_restore", json!({"path": "Done/Goal.md", "rev": rev}));
+    assert!(answer.contains("restored Done/Goal.md"), "{answer}");
+    let now = std::fs::read_to_string(r.s.root.join("Done/Goal.md")).unwrap();
+    assert_eq!(now, r.git(&["show", &format!("{rev}:Done/Goal.md")]));
+    let own = r.git(&["log", "-1", "--format=%s", "--", "Done/Goal.md"]);
+    assert!(own.starts_with("user(restore)"), "{own}");
+    // (the version of the turn after it is there: the restore's turn has made what it makes)
+    tool("create", json!({"path": "After.md", "content": "x"}));
+    wait_for("the version of the next turn", || {
+        !versions("After.md").is_empty()
+    });
     assert_eq!(versions("Done/Goal.md"), first);
 }
 

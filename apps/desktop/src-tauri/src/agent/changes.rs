@@ -32,6 +32,20 @@
 //! within [`RACE_WINDOW`] of the capture, so an old file never looks raced.
 //! Undo exists only for a trusted pre-image: read from disk before the tool ran, or reconstructed.
 //!
+//! Writer's own tools say what they change (`vault_writes`, `call_changes.rs`): what each change finds
+//! is read before it ([`ChangeStore::look`]) and kept once it was made ([`ChangeStore::keep`]), in the
+//! turn the call was made in. A change made after that turn closed is never the next turn's: the call's
+//! late changes become a record of their own ([`ChangeStore::finish_late`]), listed with no Undo.
+//!
+//! A move. The record follows its file ([`follow`]): one row, "Renamed", whatever the file holds, and
+//! Undo gives the file its old path back, which needs no kept text. Two records are made one when they
+//! are two spellings of one file. Where only the files are seen (a shell's `mv`), a deleted and a made
+//! file with equal text are read as a rename, and a made file has no Undo while the turn holds a deleted
+//! one whose text was not kept: it may be the only copy.
+//!
+//! The user's own edits. A file Writer's editor saved after the turn first touched it has no Undo: the
+//! end image holds both, and Undo would take the user's with the agent's.
+//!
 //! Limits. Memory only: snapshots are never written to disk, never into the vault and never
 //! logged. A file over [`MAX_FILE_BYTES`], a binary one or one that no longer fits in
 //! [`MAX_TOTAL_BYTES`] keeps only a fingerprint: it is listed but has no diff and no Undo. When
@@ -54,8 +68,10 @@ use super::events::*;
 use super::memory;
 use super::sub_tracker::Author;
 use super::tool_table::ToolTable;
+use crate::relocate;
 use crate::text_diff::{self, TextDiff};
 use crate::vault_ops;
+use crate::vault_writes::Change;
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{HashMap, VecDeque};
@@ -108,6 +124,52 @@ impl Snap {
     fn exists(&self) -> bool {
         !matches!(self, Snap::Text(None) | Snap::Opaque(None))
     }
+    fn is_opaque(&self) -> bool {
+        matches!(self, Snap::Opaque(_))
+    }
+}
+
+/// Where a file of the vault is: its vault-relative path, and the same one on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Place {
+    rel: String,
+    abs: PathBuf,
+}
+
+/// What was read of a file before a change: its text, and the fingerprint that is kept instead when
+/// the text does not fit.
+#[derive(Clone)]
+struct Found {
+    at: Place,
+    snap: Snap,
+    print: Snap,
+}
+
+impl Found {
+    fn read(at: Place) -> Found {
+        Found {
+            snap: read_snap(&at.abs, true),
+            print: read_snap(&at.abs, false),
+            at,
+        }
+    }
+
+    /// What is kept with `room` bytes left.
+    fn within(&self, room: usize) -> Snap {
+        if self.snap.bytes() <= room {
+            self.snap.clone()
+        } else {
+            self.print.clone()
+        }
+    }
+}
+
+/// What a change of a tool's found ([`ChangeStore::look`]), to be kept once it was made.
+pub struct Looked {
+    files: Vec<Found>,
+    /// What moves, where to, and what was at that place.
+    moves: Vec<(Found, Found)>,
+    folders: Vec<PathBuf>,
 }
 
 /// Modified within [`RACE_WINDOW`] before now: the only files a tool can have just written.
@@ -161,33 +223,57 @@ struct FileRec {
     command: bool,
     /// The sub-agent role that made the first edit of this file in the turn (`None`: the main agent).
     by: Option<Author>,
-    rel: String,
-    abs: PathBuf,
+    at: Place,
+    /// Where the file was when the turn began, when a move brought it to `at`.
+    from: Option<Place>,
+    /// What the turn found: the file at `from`, or at `at`.
     pre: Snap,
     end: Snap,
+    /// Another file took this one's path: what is there now is not an edit of `pre`.
+    mixed: bool,
+    /// Undo would take something that is not the agent's.
+    no_undo: AtomicBool,
     reverted: AtomicBool,
 }
 
 impl FileRec {
-    fn new(by: Option<Author>, rel: &str, abs: &Path, pre: Snap) -> Self {
+    fn new(by: Option<Author>, at: &Place, pre: Snap) -> Self {
         Self {
             command: false,
             by,
-            rel: rel.to_string(),
-            abs: abs.to_path_buf(),
+            at: at.clone(),
+            from: None,
             pre,
             end: Snap::Opaque(None),
+            mixed: false,
+            no_undo: AtomicBool::new(false),
             reverted: AtomicBool::new(false),
         }
     }
 
+    /// The same record, its end not read yet.
+    fn copy(&self) -> Self {
+        Self {
+            command: self.command,
+            from: self.from.clone(),
+            mixed: self.mixed,
+            ..Self::new(self.by.clone(), &self.at, self.pre.clone())
+        }
+    }
+
     /// A file a shell command changed, with the pre-image it is known to have had, if any.
-    fn by_command(by: Option<Author>, rel: &str, abs: &Path, pre: Option<Snap>) -> Self {
+    fn by_command(by: Option<Author>, at: &Place, pre: Option<Snap>) -> Self {
         let pre = pre.unwrap_or(Snap::Unknown(Unknown::Command));
         Self {
             command: true,
-            ..Self::new(by, rel, abs, pre)
+            ..Self::new(by, at, pre)
         }
+    }
+
+    /// The file as it is now. One whose text from before was not kept is compared by its
+    /// fingerprint, which a move leaves as it is.
+    fn read_end(&self, keep_text: bool) -> Snap {
+        read_snap(&self.at.abs, keep_text && !self.pre.is_opaque())
     }
 
     fn origin(&self) -> ChangeOrigin {
@@ -200,14 +286,134 @@ impl FileRec {
 
     /// Compare the disk to the end image the way it was taken.
     fn keeps_text(&self) -> bool {
-        !matches!(self.end, Snap::Opaque(_))
+        !self.end.is_opaque()
     }
+}
+
+/// Is the file at `abs` one of `files`, where it is now or, while nothing took its old path, where it
+/// was?
+fn tracks(files: &[FileRec], abs: &Path) -> bool {
+    files.iter().any(|f| {
+        f.at.abs == abs || (f.from.as_ref().is_some_and(|p| p.abs == abs) && !vault_ops::taken(abs))
+    })
+}
+
+/// The file of record `i` is no longer where its move put it (deleted, or replaced by another): the
+/// record is again that of its first path. What was made there since becomes its end.
+fn send_home(files: &mut Vec<FileRec>, i: usize) {
+    let Some(home) = files[i].from.take() else {
+        return;
+    };
+    if let Some(j) = files.iter().position(|f| f.at == home) {
+        files[i].mixed = true;
+        files[i].at = home;
+        files.remove(j);
+    } else {
+        files[i].at = home;
+    }
+}
+
+/// A file moved: its record goes with it, so the turn knows where it came from. The one place that
+/// says so. A record stands for one path at a time, whatever moved over what.
+fn follow(files: &mut Vec<FileRec>, from: &Place, to: &Place) {
+    let at = |files: &[FileRec], p: &Place| files.iter().position(|f| f.at == *p);
+    // what the turn knows of the new path first: that file is gone, or is replaced now
+    if let Some(j) = at(files, to) {
+        if files[j].from.is_some() {
+            send_home(files, j);
+        } else if !files[j].pre.exists() {
+            files.remove(j);
+        }
+    }
+    let Some(i) = at(files, from) else { return };
+    if let Some(j) = at(files, to) {
+        // the turn found another file there, whose text is the one to go back to
+        files[j].mixed = true;
+        send_home(files, i);
+        return;
+    }
+    let rec = &mut files[i];
+    let came_from = std::mem::replace(&mut rec.at, to.clone());
+    if rec.pre.exists() {
+        rec.from = rec.from.take().or(Some(came_from)).filter(|p| p != to);
+    }
+}
+
+/// What a change found joins `files`: the first thing known of a path wins, a move takes its record
+/// along. `kept` is what the caller's budget keeps of a file.
+fn join(files: &mut Vec<FileRec>, looked: &Looked, kept: &mut dyn FnMut(&Found) -> Snap) {
+    let mut add = |files: &mut Vec<FileRec>, found: &Found| {
+        if !files.iter().any(|f| f.at == found.at) {
+            files.push(FileRec::new(None, &found.at, kept(found)));
+        }
+    };
+    for found in &looked.files {
+        add(files, found);
+    }
+    for (from, to) in &looked.moves {
+        add(files, from);
+        if to.snap.exists() {
+            add(files, to);
+        }
+        follow(files, &from.at, &to.at);
+    }
+}
+
+/// The records as they are once their ends are read: a moved file that is gone is missed at its first
+/// path, and two spellings of one file are one record.
+fn settle_places(files: &mut Vec<FileRec>) {
+    while let Some(i) = files
+        .iter()
+        .position(|f| f.from.is_some() && !f.end.exists())
+    {
+        send_home(files, i);
+        files[i].end = files[i].read_end(true);
+    }
+    let twins = |files: &[FileRec]| {
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let there = |f: &FileRec| f.from.is_none() && f.end.exists();
+        for (j, f) in files.iter().enumerate().filter(|(_, f)| there(f)) {
+            let spelled = crate::index::resolve::lower(&f.at.rel);
+            let i = *seen.entry(spelled).or_insert(j);
+            if i != j && relocate::same_entry(&files[i].at.abs, &f.at.abs) {
+                return Some((i, j));
+            }
+        }
+        None
+    };
+    while let Some((i, j)) = twins(files) {
+        // the one with a text from before is the file the turn found
+        let (old, new) = if files[i].pre.exists() {
+            (i, j)
+        } else {
+            (j, i)
+        };
+        let other = files[new].at.clone();
+        let both = files[new].pre.exists();
+        let command = files[new].command;
+        let rec = &mut files[old];
+        rec.command |= command;
+        rec.mixed |= both;
+        if rec.pre.exists() && is_spelled(&other) {
+            rec.from = Some(std::mem::replace(&mut rec.at, other));
+        }
+        files.remove(new);
+    }
+}
+
+/// Is this the spelling the folder lists?
+fn is_spelled(at: &Place) -> bool {
+    crate::open_folder::Folder::of(&at.abs)
+        .and_then(|(folder, name)| Ok(folder.names()?.iter().any(|n| n == name)))
+        .unwrap_or(false)
 }
 
 struct OpenTurn {
     id: String,
     root: PathBuf,
     files: Vec<FileRec>,
+    /// Folders the turn's tools made, in the order they were.
+    folders: Vec<PathBuf>,
     bash: bool,
     bytes: usize,
 }
@@ -218,8 +424,10 @@ pub struct TurnRec {
     id: String,
     root: PathBuf,
     files: Vec<FileRec>,
+    folders: Vec<PathBuf>,
     bash: bool,
     bytes: usize,
+    finished_at: Instant,
 }
 
 /// What a closed turn needs to be finished (moved out of the store under its lock, so the file
@@ -236,19 +444,22 @@ impl ClosedTurn {
     }
 }
 
-/// A chat's first-touch version of one path.
-struct SessionFile {
-    command: bool,
-    by: Option<Author>,
-    rel: String,
-    abs: PathBuf,
-    base: Snap,
-}
-
 struct Session {
     root: PathBuf,
-    /// In first-touch order.
-    files: Vec<SessionFile>,
+    /// The chat's first-touch version of each file, in that order; an end is read when it is asked
+    /// for.
+    files: Vec<FileRec>,
+}
+
+/// The chat's turns as the runner numbers them.
+struct Turns {
+    /// The first and the last turn whose changes the open record takes (a card kept open for a
+    /// background sub-agent outlives its turn), or the last ones that did.
+    first: u64,
+    last: u64,
+    running: bool,
+    /// The vault files Writer itself wrote since the last one began.
+    own: OwnWrites,
 }
 
 struct Inner {
@@ -262,8 +473,7 @@ struct Inner {
     used: usize,
     counter: u64,
     windows: CommandWindows,
-    /// Per chat, the vault files Writer itself wrote since the chat's turn started.
-    own_writes: HashMap<String, OwnWrites>,
+    turns: HashMap<String, Turns>,
 }
 
 /// The files Writer wrote itself (the editor's saves) since a chat's turn began: a shell command
@@ -275,6 +485,10 @@ struct OwnWrites {
     overflow: bool,
 }
 
+/// How long after a turn's end a save is still reported that was made before it (the watcher gathers
+/// its events, and macOS hands them over late under load).
+const LATE_REPORT: Duration = Duration::from_secs(10);
+
 /// How many own writes a turn remembers before it stops vouching for anything.
 const OWN_WRITES_MAX: usize = 10_000;
 /// Paths asked about at once, and the most paths asked about per batch of changes: a mass change
@@ -283,41 +497,63 @@ const ASK_CHUNK: usize = 8;
 const ASK_MAX: usize = 256;
 
 impl Inner {
-    /// Adds `f` to its chat's session baselines unless the chat has the path already (the
-    /// first-touch version wins). Returns whether it was added.
-    fn track_in_session(
-        &mut self,
-        chat_id: &str,
-        root: &Path,
-        f: &FileRec,
-        max_total: usize,
-    ) -> bool {
-        let session = self
-            .sessions
+    /// The chat's session in the vault at `root`.
+    fn session(&mut self, chat_id: &str, root: &Path) -> &mut Session {
+        self.sessions
             .entry(chat_id.to_string())
             .or_insert_with(|| Session {
                 root: root.to_path_buf(),
                 files: Vec::new(),
-            });
-        if session.files.iter().any(|s| s.abs == f.abs) {
-            return false;
+            })
+    }
+
+    /// Adds `rec` to its chat's session baselines unless the chat has the path already (the
+    /// first-touch version wins). `print` is kept instead of a text that does not fit.
+    fn track_in_session(
+        &mut self,
+        chat_id: &str,
+        root: &Path,
+        rec: FileRec,
+        print: &Snap,
+        max_total: usize,
+    ) {
+        let room = max_total.saturating_sub(self.session_used);
+        let session = self.session(chat_id, root);
+        if tracks(&session.files, &rec.at.abs) {
+            return;
         }
-        let base = if matches!(f.pre, Snap::Unknown(_))
-            || self.session_used + f.pre.bytes() <= max_total
-        {
-            f.pre.clone()
-        } else {
-            read_snap(&f.abs, false)
+        let pre = match &rec.pre {
+            p if p.bytes() > room => print.clone(),
+            p => p.clone(),
         };
-        self.session_used += base.bytes();
-        session.files.push(SessionFile {
-            command: f.command,
-            by: f.by.clone(),
-            rel: f.rel.clone(),
-            abs: f.abs.clone(),
-            base,
+        let bytes = pre.bytes();
+        session.files.push(FileRec { pre, ..rec });
+        self.session_used += bytes;
+    }
+
+    /// A change joins the chat's session, as it joins a turn.
+    fn join_session(&mut self, chat_id: &str, root: &Path, looked: &Looked, max_total: usize) {
+        let mut used = self.session_used;
+        let session = self.session(chat_id, root);
+        join(&mut session.files, looked, &mut |found| {
+            let snap = found.within(max_total.saturating_sub(used));
+            used += snap.bytes();
+            snap
         });
-        true
+        self.session_used = used;
+    }
+
+    /// What of `found` the turns' budget keeps, the oldest turns dropped for it.
+    fn make_room(&mut self, found: &Found, max_total: usize) -> Snap {
+        while self.used + found.snap.bytes() > max_total {
+            let Some(old) = self.finished.pop_front() else {
+                break;
+            };
+            self.used = self.used.saturating_sub(old.bytes);
+        }
+        let snap = found.within(max_total.saturating_sub(self.used));
+        self.used += snap.bytes();
+        snap
     }
 
     /// The chat's open turn, which begins with its first change or the first call that may make one.
@@ -329,6 +565,7 @@ impl Inner {
                 id,
                 root: root.to_path_buf(),
                 files: Vec::new(),
+                folders: Vec::new(),
                 bash: false,
                 bytes: 0,
             })
@@ -357,10 +594,10 @@ impl Default for ChangeStore {
     }
 }
 
-/// One row of the card: a file, or a rename (two records).
+/// One row of the card: a file, or a rename the store only guesses (two records).
 struct Entry {
     main: usize,
-    /// The old side of a rename.
+    /// The old side of a guessed rename.
     from: Option<usize>,
     status: ChangeStatus,
 }
@@ -371,6 +608,8 @@ fn plan(files: &[FileRec]) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     for (i, f) in files.iter().enumerate() {
         let status = match (f.pre.exists(), f.end.exists()) {
+            // the turn moved it, whatever it holds now
+            _ if f.from.is_some() => ChangeStatus::Renamed,
             // no usable "before": listed whenever the file is there or gone now
             _ if matches!(f.pre, Snap::Unknown(_)) => {
                 if f.end.exists() {
@@ -434,19 +673,20 @@ fn diff_of(rel: &str, pre: &Snap, end: &Snap, rendered: bool) -> Option<TextDiff
 
 fn summary_of(files: &[FileRec], e: &Entry) -> FileChangeSummary {
     let f = &files[e.main];
-    let (added, removed, no_diff) = match e.status {
-        ChangeStatus::Renamed => (0, 0, false),
-        _ => match diff_of(&f.rel, &f.pre, &f.end, false) {
+    let (added, removed, no_diff) = match content_changed(f, e) {
+        false => (0, 0, false),
+        true => match diff_of(&f.at.rel, &f.pre, &f.end, false) {
             Some(d) => (d.added, d.removed, false),
             None => (0, 0, true),
         },
     };
+    let old = e.from.map(|i| &files[i].at).or(f.from.as_ref());
     FileChangeSummary {
-        path: f.rel.clone(),
+        path: f.at.rel.clone(),
         status: e.status,
         added,
         removed,
-        old_path: e.from.map(|i| files[i].rel.clone()),
+        old_path: old.map(|p| p.rel.clone()),
         no_diff,
         before_known: f.command && matches!(f.pre, Snap::Text(_)),
         origin: f.origin(),
@@ -455,15 +695,17 @@ fn summary_of(files: &[FileRec], e: &Entry) -> FileChangeSummary {
     }
 }
 
-/// The shown diff of an entry (none for a rename, whose content is equal).
+/// Does the file of an entry hold something else than the turn found? A rename may be only that.
+fn content_changed(f: &FileRec, e: &Entry) -> bool {
+    e.status != ChangeStatus::Renamed || (e.from.is_none() && f.pre != f.end)
+}
+
+/// The shown diff of an entry (none for a rename whose content is equal).
 fn diff_for(files: &[FileRec], e: &Entry) -> Option<TextDiff> {
-    match e.status {
-        ChangeStatus::Renamed => None,
-        _ => {
-            let f = &files[e.main];
-            diff_of(&f.rel, &f.pre, &f.end, true)
-        }
-    }
+    let f = &files[e.main];
+    content_changed(f, e)
+        .then(|| diff_of(&f.at.rel, &f.pre, &f.end, true))
+        .flatten()
 }
 
 /// The parts of a diff the wire types carry; nothing for a file listed without one.
@@ -474,9 +716,25 @@ fn shown(d: Option<TextDiff>) -> (Vec<DiffRow>, bool, Option<text_diff::note::No
     }
 }
 
-/// Whether `f` could be reverted if the disk still matched the end image.
+/// Whether `f` could be reverted if the disk still matched the end image: what the turn found was
+/// kept, or the file was only moved and is still what it was.
 fn restorable(f: &FileRec) -> bool {
-    matches!(f.pre, Snap::Text(_)) && !matches!(f.end, Snap::Opaque(None))
+    let kept = match &f.pre {
+        Snap::Text(_) => !matches!(f.end, Snap::Opaque(None)),
+        Snap::Opaque(_) => f.from.is_some() && f.pre == f.end,
+        Snap::Unknown(_) => false,
+    };
+    kept && !f.mixed && !f.no_undo.load(Ordering::SeqCst)
+}
+
+/// Undo of a file the turn made deletes it. It may be the only copy of one the turn took from
+/// elsewhere, which only its text could tell: so not while a deleted file's text was not kept, nor for
+/// one a command left that has no text itself.
+fn may_be_moved_here(files: &[FileRec], e: &Entry) -> bool {
+    let lost = |f: &FileRec| f.pre.exists() && !f.end.exists() && !matches!(f.pre, Snap::Text(_));
+    let made = &files[e.main];
+    e.status == ChangeStatus::Added
+        && (files.iter().any(lost) || (made.command && made.end.is_opaque()))
 }
 
 fn undo_state(files: &[FileRec], e: &Entry) -> UndoState {
@@ -487,13 +745,20 @@ fn undo_state(files: &[FileRec], e: &Entry) -> UndoState {
     if recs.iter().all(|f| f.reverted.load(Ordering::SeqCst)) {
         return UndoState::Reverted;
     }
-    if !recs.iter().all(|f| restorable(f)) {
+    if !recs.iter().all(|f| restorable(f)) || may_be_moved_here(files, e) {
         return UndoState::Unavailable;
     }
-    // each record is checked against the end image, a deleted one against "still absent"
+    // each record is checked against the end image, a deleted one against "still absent"; the old path
+    // of a moved one must be free
+    let free = |f: &FileRec| {
+        f.from.as_ref().is_none_or(|old| {
+            !vault_ops::taken(&old.abs) || relocate::same_entry(&old.abs, &f.at.abs)
+        })
+    };
+    let as_left = |f: &FileRec| read_snap(&f.at.abs, f.keeps_text()) == f.end && free(f);
     if recs
         .iter()
-        .all(|f| f.reverted.load(Ordering::SeqCst) || read_snap(&f.abs, f.keeps_text()) == f.end)
+        .all(|f| f.reverted.load(Ordering::SeqCst) || as_left(f))
     {
         UndoState::Available
     } else {
@@ -503,11 +768,18 @@ fn undo_state(files: &[FileRec], e: &Entry) -> UndoState {
 
 /// A watcher path that may be listed as "changed by a command": inside the vault, a file Writer
 /// shows (see the module doc), not the agent's memory.
-fn trackable_change(root: &Path, path: &Path) -> Option<vault_ops::Confined> {
+fn trackable_change(root: &Path, path: &Path) -> Option<Place> {
     let c = vault_ops::confine(root, &path.to_string_lossy()).ok()?;
     let rel = Path::new(&c.rel);
     let shown = !memory::is_memory_rel(&c.rel) && crate::code_files::rel_is_listed(rel);
-    (shown && !c.abs.is_dir()).then_some(c)
+    (shown && !c.abs.is_dir()).then(|| place(c))
+}
+
+fn place(c: vault_ops::Confined) -> Place {
+    Place {
+        rel: c.rel,
+        abs: c.abs,
+    }
 }
 
 impl ChangeStore {
@@ -521,7 +793,7 @@ impl ChangeStore {
                 used: 0,
                 counter: 0,
                 windows: CommandWindows::default(),
-                own_writes: HashMap::new(),
+                turns: HashMap::new(),
             }),
             max_total,
             revert_lock: Mutex::new(()),
@@ -560,7 +832,7 @@ impl ChangeStore {
         let Ok(root) = root.canonicalize() else {
             return;
         };
-        let mut targets: Vec<vault_ops::Confined> = Vec::new();
+        let mut targets: Vec<Place> = Vec::new();
         if !shell {
             let Some(rec) = input.as_object() else { return };
             for key in tools.path_keys(tool) {
@@ -576,129 +848,211 @@ impl ChangeStore {
                 // nor is the agent's own memory (`memory.rs`): saving a fact is not a note edit
                 if let Ok(c) = vault_ops::confine(&root, &joined) {
                     if !memory::is_memory_rel(&c.rel) {
-                        targets.push(c);
+                        targets.push(place(c));
                     }
                 }
                 break;
             }
         }
-        self.track(chat_id, &root, targets, shell, by, &|c, snap| {
-            settled_pre(tools, tool, input, &c.abs, snap)
-        });
-    }
-
-    /// Records the pre-image of vault files a run is about to create, change or delete itself (a
-    /// script's copy-back, ADR 2026-12-10), so they land in the turn's Changes card with Undo. `rels`
-    /// are vault-relative; a path that is outside the vault, protected or the agent's memory is not
-    /// tracked. A file that does not exist yet has "no text before", which Undo removes.
-    /// Returns the paths whose pre-image was not kept (it did not fit the store's budget, or the file
-    /// is not text), so Undo could not bring them back: the caller must not change those.
-    pub fn capture_paths(
-        &self,
-        chat_id: &str,
-        root: &Path,
-        rels: &[String],
-        by: Option<&Author>,
-    ) -> Vec<String> {
-        let Ok(root) = root.canonicalize() else {
-            return rels.to_vec();
-        };
-        let targets: Vec<vault_ops::Confined> = rels
-            .iter()
-            .filter_map(|r| vault_ops::confine(&root, r).ok())
-            .filter(|c| !memory::is_memory_rel(&c.rel))
-            .collect();
-        self.track(chat_id, &root, targets, false, by, &|_, snap| snap);
-        let g = self.inner.lock();
-        let open = g.open.get(chat_id);
-        rels.iter()
-            .filter(|rel| {
-                let kept = open.is_some_and(|t| {
-                    t.files
-                        .iter()
-                        .any(|f| f.rel == **rel && matches!(f.pre, Snap::Text(_)))
-                });
-                !kept
-            })
-            .cloned()
-            .collect()
-    }
-
-    /// The part `capture_by` and `capture_paths` share: snapshots the targets the open turn does not
-    /// track yet (`settle` may reconstruct a pre-image that raced its tool) and adds them.
-    fn track(
-        &self,
-        chat_id: &str,
-        root: &Path,
-        targets: Vec<vault_ops::Confined>,
-        shell: bool,
-        by: Option<&Author>,
-        settle: &dyn Fn(&vault_ops::Confined, Snap) -> Snap,
-    ) {
-        let fresh: Vec<&vault_ops::Confined> = {
+        let fresh: Vec<Place> = {
             let g = self.inner.lock();
             let known = g.open.get(chat_id);
             targets
-                .iter()
-                .filter(|c| !known.is_some_and(|t| t.files.iter().any(|f| f.abs == c.abs)))
+                .into_iter()
+                .filter(|p| !known.is_some_and(|t| t.files.iter().any(|f| f.at == *p)))
                 .collect()
         };
+        if !shell && fresh.is_empty() {
+            return;
+        }
         // reading happens outside the lock; a read that lost the race against the tool is
         // settled here (reconstructed, or "before unknown")
-        let snaps: Vec<(&vault_ops::Confined, Snap)> = fresh
+        let found: Vec<Found> = fresh
             .into_iter()
-            .map(|c| {
-                let snap = read_snap(&c.abs, true);
-                (c, settle(c, snap))
+            .map(|at| {
+                let mut found = Found::read(at);
+                found.snap = settled_pre(tools, tool, input, &found.at.abs, found.snap);
+                found
             })
             .collect();
         let mut g = self.inner.lock();
-        // a pre-image that no longer fits (after dropping the oldest turns) keeps a fingerprint
-        let mut kept: Vec<FileRec> = Vec::new();
-        let mut add_bytes = 0usize;
-        for (c, mut snap) in snaps {
-            if kept.iter().any(|f| f.abs == c.abs) {
-                continue;
-            }
-            while g.used + add_bytes + snap.bytes() > self.max_total {
-                let Some(old) = g.finished.pop_front() else {
-                    break;
-                };
-                g.used = g.used.saturating_sub(old.bytes);
-            }
-            if g.used + add_bytes + snap.bytes() > self.max_total {
-                snap = read_snap(&c.abs, false);
-            }
-            add_bytes += snap.bytes();
-            kept.push(FileRec::new(by.cloned(), &c.rel, &c.abs, snap));
+        for found in &found {
+            // a pre-image that no longer fits (after dropping the oldest turns) keeps a fingerprint
+            let pre = g.make_room(found, self.max_total);
+            let rec = FileRec::new(by.cloned(), &found.at, pre);
+            g.track_in_session(chat_id, &root, rec.copy(), &found.print, self.max_total);
+            let bytes = rec.pre.bytes();
+            let open = g.opened(chat_id, &root);
+            open.bytes += bytes;
+            open.files.push(rec);
         }
-        if !shell && kept.is_empty() {
-            return;
-        }
-        for f in &kept {
-            g.track_in_session(chat_id, root, f, self.max_total);
-        }
-        let open = g.opened(chat_id, root);
-        open.bash |= shell;
-        open.files.extend(kept);
-        open.bytes += add_bytes;
-        g.used += add_bytes;
+        g.opened(chat_id, &root).bash |= shell;
     }
 
-    /// The chat's turn is open from here on, for what [`Self::record_command_changes`] finds.
-    pub fn open_turn(&self, chat_id: &str, root: &Path) {
-        if let Ok(root) = root.canonicalize() {
-            self.inner.lock().opened(chat_id, &root);
+    /// Of the vault-relative paths `rels`, those whose text could not be kept now: it does not fit the
+    /// store's budget, the file is not text, or the path is none a turn lists. A caller that changes
+    /// only what Undo could bring back (a script's copy-back, ADR 2026-12-10) leaves those alone. A
+    /// file that does not exist yet has "no text before", which needs no room.
+    pub fn without_undo(&self, chat_id: &str, root: &Path, rels: &[String]) -> Vec<String> {
+        let Ok(root) = root.canonicalize() else {
+            return rels.to_vec();
+        };
+        let mut room = {
+            let g = self.inner.lock();
+            let evictable: usize = g.finished.iter().map(|t| t.bytes).sum();
+            (self.max_total + evictable).saturating_sub(g.used)
+        };
+        let mut kept = |rel: &String| {
+            let Some(at) = tool_place(&root, rel).filter(|p| !memory::is_memory_rel(&p.rel)) else {
+                return false;
+            };
+            let known = {
+                let g = self.inner.lock();
+                let rec = |t: &OpenTurn| {
+                    let f = t.files.iter().find(|f| f.at == at)?;
+                    Some(matches!(f.pre, Snap::Text(_)))
+                };
+                g.open.get(chat_id).and_then(rec)
+            };
+            known.unwrap_or_else(|| {
+                let snap = read_snap(&at.abs, true);
+                let fits = matches!(snap, Snap::Text(_)) && snap.bytes() <= room;
+                room -= if fits { snap.bytes() } else { 0 };
+                fits
+            })
+        };
+        rels.iter().filter(|rel| !kept(rel)).cloned().collect()
+    }
+
+    /// Reads what a change of one of Writer's tools is about to change. A path that is outside the
+    /// vault, protected or the agent's memory is not tracked.
+    pub fn look(&self, root: &Path, change: &Change) -> Looked {
+        let Ok(root) = root.canonicalize() else {
+            return Looked {
+                files: Vec::new(),
+                moves: Vec::new(),
+                folders: Vec::new(),
+            };
+        };
+        let at = |rel: &String| tool_place(&root, rel);
+        let listed = |p: &Place| !memory::is_memory_rel(&p.rel);
+        let pair = |(from, to): &(String, String)| {
+            let (from, to) = (at(from)?, at(to)?);
+            if !listed(&from) && !listed(&to) {
+                return None;
+            }
+            let from = Found::read(from);
+            let mut there = Found::read(to);
+            if relocate::same_entry(&from.at.abs, &there.at.abs) {
+                there.snap = Snap::Text(None);
+            }
+            Some((from, there))
+        };
+        Looked {
+            files: change
+                .files
+                .iter()
+                .filter_map(at)
+                .filter(listed)
+                .map(Found::read)
+                .collect(),
+            moves: change.moves.iter().filter_map(pair).collect(),
+            folders: change.folders.iter().map(|rel| root.join(rel)).collect(),
         }
+    }
+
+    /// The turn a call that starts now is made in: the running one, or the last one of the chat, which
+    /// is over (0 when it had none).
+    pub fn turn_of(&self, chat_id: &str) -> u64 {
+        self.inner
+            .lock()
+            .turns
+            .get(chat_id)
+            .map_or(0, |turns| turns.last)
+    }
+
+    /// A change a call of turn `turn` made joins that turn's record. Given back when the turn is over:
+    /// it is the call's own then ([`Self::finish_late`]), never the next turn's. Asked under the lock
+    /// that closes a turn.
+    pub fn keep(&self, chat_id: &str, turn: u64, root: &Path, looked: Looked) -> Option<Looked> {
+        let Ok(root) = root.canonicalize() else {
+            return Some(looked);
+        };
+        let mut g = self.inner.lock();
+        let g = &mut *g;
+        let runs = |t: &Turns| t.running && (t.first..=t.last).contains(&turn);
+        if !g.turns.get(chat_id).is_some_and(runs) {
+            return Some(looked);
+        }
+        g.join_session(chat_id, &root, &looked, self.max_total);
+        g.opened(chat_id, &root);
+        let mut open = g.open.remove(chat_id).expect("opened just now");
+        let before = g.used;
+        join(&mut open.files, &looked, &mut |found| {
+            g.make_room(found, self.max_total)
+        });
+        // (a turn dropped for room took its own bytes along: only what was added counts here)
+        open.bytes = open.files.iter().map(|f| f.pre.bytes()).sum();
+        debug_assert!(g.used <= self.max_total.max(before));
+        open.folders.extend(looked.folders);
+        g.open.insert(chat_id.to_string(), open);
+        None
+    }
+
+    /// The changes a call made after its turn was over, as a record of their own: listed, versioned as
+    /// the chat's, and with no Undo, since the user may have worked on those files since.
+    pub fn finish_late(
+        &self,
+        chat_id: &str,
+        root: &Path,
+        late: Vec<Looked>,
+    ) -> Option<TurnChangesSummary> {
+        let root = root.canonicalize().ok()?;
+        let mut files = Vec::new();
+        let (id, bytes) = {
+            let mut g = self.inner.lock();
+            let g = &mut *g;
+            for looked in &late {
+                g.join_session(chat_id, &root, looked, self.max_total);
+                join(&mut files, looked, &mut |found| {
+                    g.make_room(found, self.max_total)
+                });
+            }
+            (g.next_turn_id(), files.iter().map(|f| f.pre.bytes()).sum())
+        };
+        for f in &files {
+            f.no_undo.store(true, Ordering::SeqCst);
+        }
+        self.finish(ClosedTurn {
+            chat_id: chat_id.to_string(),
+            turn: OpenTurn {
+                id,
+                root,
+                files,
+                folders: Vec::new(),
+                bash: false,
+                bytes,
+            },
+        })
     }
 
     /// A `Bash` call of the chat started (its `tool-call-started`): from now its window explains
-    /// the changes the watcher reports. `by` is the sub-agent that made the call. No file IO.
-    pub fn command_started(&self, chat_id: &str, call_id: &str, by: Option<&Author>, at: Instant) {
-        self.inner
-            .lock()
-            .windows
-            .start(chat_id, call_id, by.cloned(), at);
+    /// the changes the watcher reports, which the chat's turn in the vault at `root` is open to take.
+    /// `by` is the sub-agent that made the call.
+    pub fn command_started(
+        &self,
+        chat_id: &str,
+        root: &Path,
+        call_id: &str,
+        by: Option<&Author>,
+        at: Instant,
+    ) {
+        let root = root.canonicalize();
+        let mut g = self.inner.lock();
+        g.windows.start(chat_id, call_id, by.cloned(), at);
+        if let Ok(root) = root {
+            g.opened(chat_id, &root);
+        }
     }
 
     /// The call got its `tool_result` (any tool id may be passed; only `Bash` calls have a window).
@@ -711,34 +1065,60 @@ impl ChangeStore {
         self.inner.lock().windows.end_chat(chat_id, at);
     }
 
-    /// A turn of the chat begins: forget the files Writer wrote since the last one.
-    pub fn begin_turn(&self, chat_id: &str) {
-        self.inner
-            .lock()
-            .own_writes
-            .insert(chat_id.to_string(), OwnWrites::default());
+    /// The chat's turn `turn` begins: forget the files Writer wrote since the last one.
+    pub fn begin_turn(&self, chat_id: &str, turn: u64) {
+        let mut g = self.inner.lock();
+        let first = match g.turns.get(chat_id) {
+            Some(before) if before.running => before.first,
+            _ => turn,
+        };
+        let begun = Turns {
+            first,
+            last: turn,
+            running: true,
+            own: OwnWrites::default(),
+        };
+        g.turns.insert(chat_id.to_string(), begun);
     }
 
-    /// Writer's own writes (the editor's saves) in the chat's vault, as the watcher reported them:
-    /// no baseline is vouched for such a file in the running turn, whatever its source says, since
-    /// the user's edit would be undone with the command's. Only for a chat whose turn has begun.
+    /// Writer's own writes (the editor's saves) in the chat's vault, as the watcher reported them.
+    /// The user's edit must not be undone with the agent's: a file the running turn holds already, or
+    /// that a turn which ended a moment ago left as it is now, has no Undo any more; and no baseline is
+    /// vouched for a file the running turn meets later, whatever its source says.
     pub fn note_own_writes(&self, chat_id: &str, root: &Path, paths: &[PathBuf]) {
         let Ok(root) = root.canonicalize() else {
             return;
         };
-        let mut g = self.inner.lock();
-        let Some(own) = g.own_writes.get_mut(chat_id) else {
+        let wrote: std::collections::HashSet<PathBuf> = paths
+            .iter()
+            .filter_map(|p| vault_ops::confine(&root, &p.to_string_lossy()).ok())
+            .map(|c| c.abs)
+            .collect();
+        if wrote.is_empty() {
             return;
-        };
-        for p in paths {
-            let Ok(c) = vault_ops::confine(&root, &p.to_string_lossy()) else {
-                continue;
-            };
-            if own.paths.len() >= OWN_WRITES_MAX {
-                own.overflow = true;
-                break;
+        }
+        let ended: Vec<Arc<TurnRec>> = {
+            let mut g = self.inner.lock();
+            let open = g.open.get(chat_id).into_iter().flat_map(|t| &t.files);
+            for f in open.filter(|f| wrote.contains(&f.at.abs)) {
+                f.no_undo.store(true, Ordering::SeqCst);
             }
-            own.paths.insert(c.abs);
+            if let Some(turns) = g.turns.get_mut(chat_id).filter(|t| t.running) {
+                let own = &mut turns.own;
+                own.overflow |= own.paths.len() + wrote.len() > OWN_WRITES_MAX;
+                if !own.overflow {
+                    own.paths.extend(wrote.iter().cloned());
+                }
+            }
+            let recent =
+                |t: &&Arc<TurnRec>| t.chat_id == chat_id && t.finished_at.elapsed() < LATE_REPORT;
+            g.finished.iter().filter(recent).cloned().collect()
+        };
+        for f in ended.iter().flat_map(|t| &t.files) {
+            // (one that differs was written after the turn's end: "changed since" says it)
+            if wrote.contains(&f.at.abs) && read_snap(&f.at.abs, f.keeps_text()) == f.end {
+                f.no_undo.store(true, Ordering::SeqCst);
+            }
         }
     }
 
@@ -767,7 +1147,7 @@ impl ChangeStore {
         let Some(by) = self.inner.lock().windows.explaining(chat_id, at) else {
             return false;
         };
-        let found: Vec<vault_ops::Confined> = paths
+        let found: Vec<Place> = paths
             .iter()
             .filter_map(|p| trackable_change(&root, p))
             .collect();
@@ -776,21 +1156,21 @@ impl ChangeStore {
         }
         // the paths new to the turn or to the session that a baseline may be asked about, and the
         // room the store has for the answers
-        let (fresh, budget): (Vec<&vault_ops::Confined>, usize) = {
+        let (fresh, budget): (Vec<&Place>, usize) = {
             let g = self.inner.lock();
             let turn = g.open.get(chat_id);
             let session = g.sessions.get(chat_id);
-            let own = g.own_writes.get(chat_id);
+            let own = g.turns.get(chat_id).filter(|t| t.running).map(|t| &t.own);
             let elsewhere = |abs: &Path| {
                 g.open
                     .iter()
-                    .any(|(chat, t)| chat != chat_id && t.files.iter().any(|f| f.abs == abs))
+                    .any(|(chat, t)| chat != chat_id && t.files.iter().any(|f| f.at.abs == abs))
             };
             let fresh = found
                 .iter()
                 .filter(|c| {
-                    !turn.is_some_and(|t| t.files.iter().any(|f| f.abs == c.abs))
-                        || !session.is_some_and(|s| s.files.iter().any(|f| f.abs == c.abs))
+                    !turn.is_some_and(|t| tracks(&t.files, &c.abs))
+                        || !session.is_some_and(|s| tracks(&s.files, &c.abs))
                 })
                 .filter(|c| !own.is_some_and(|o| o.overflow || o.paths.contains(&c.abs)))
                 .filter(|c| !elsewhere(&c.abs))
@@ -844,18 +1224,17 @@ impl ChangeStore {
             {
                 pre = None;
             }
-            let rec = |by: &Option<Author>, pre: Option<Snap>| {
-                FileRec::by_command(by.clone(), &c.rel, &c.abs, pre)
-            };
-            g.track_in_session(chat_id, &root, &rec(&by, pre.clone()), self.max_total);
+            let rec = FileRec::by_command(by.clone(), c, pre);
+            let unknown = Snap::Unknown(Unknown::Command);
+            g.track_in_session(chat_id, &root, rec.copy(), &unknown, self.max_total);
             let Some(turn) = g.open.get_mut(chat_id) else {
                 continue;
             };
-            if turn.files.iter().any(|f| f.abs == c.abs) {
+            if tracks(&turn.files, &c.abs) {
                 continue;
             }
-            let bytes = pre.as_ref().map_or(0, Snap::bytes);
-            turn.files.push(rec(&by, pre));
+            let bytes = rec.pre.bytes();
+            turn.files.push(rec);
             turn.bytes += bytes;
             g.used += bytes;
         }
@@ -875,7 +1254,10 @@ impl ChangeStore {
 
     pub fn close_turn(&self, chat_id: &str) -> Option<ClosedTurn> {
         let mut g = self.inner.lock();
-        g.own_writes.remove(chat_id);
+        if let Some(turns) = g.turns.get_mut(chat_id) {
+            turns.running = false;
+            turns.own = OwnWrites::default();
+        }
         let turn = g.open.remove(chat_id)?;
         drop(g);
         Some(ClosedTurn {
@@ -898,26 +1280,33 @@ impl ChangeStore {
             let mut budget = free;
             for f in &mut turn.files {
                 // an unchanged-looking file needs no text: compare cheaply first
-                f.end = read_snap(&f.abs, true);
+                f.end = f.read_end(true);
                 let size = f.end.bytes();
                 if size > budget {
-                    f.end = read_snap(&f.abs, false);
+                    f.end = f.read_end(false);
                 } else {
                     budget -= size;
                     end_bytes += size;
                 }
             }
-            // Writer stamps the notes the turn changed (a rename is not a change of the note),
+            settle_places(&mut turn.files);
+            // Writer stamps the notes the turn changed (a rename alone is not a change of the note),
             // and the end image of each is read again: the card, Undo and the Git history see the
             // stamped text (`vault_ops::stamp_turn_note`, spec `SPECs/note-timestamps-spec.md`)
-            for e in plan(&turn.files)
+            let changed: Vec<usize> = plan(&turn.files)
                 .iter()
-                .filter(|e| matches!(e.status, ChangeStatus::Added | ChangeStatus::Modified))
-            {
-                let f = &mut turn.files[e.main];
+                .filter(|e| {
+                    e.status != ChangeStatus::Deleted && content_changed(&turn.files[e.main], e)
+                })
+                .map(|e| e.main)
+                .collect();
+            for i in changed {
+                let f = &mut turn.files[i];
                 // the text the turn found; or, when the history of the file is lost (a shell command
                 // with no baseline, a pre-image that raced its tool), only that the turn changed it
                 let pre = match &f.pre {
+                    // another note has the path now: its own times are in its text
+                    _ if f.mixed => vault_ops::TurnPre::Changed,
                     Snap::Text(t) => vault_ops::TurnPre::Text(t.clone()),
                     Snap::Unknown(_) => vault_ops::TurnPre::Changed,
                     Snap::Opaque(_) => continue,
@@ -926,16 +1315,16 @@ impl ChangeStore {
                     Snap::Text(Some(t)) => Some(t.as_str()),
                     _ => None,
                 };
-                if !vault_ops::stamp_turn_note(&turn.root, &f.rel, &pre, end) {
+                if !vault_ops::stamp_turn_note(&turn.root, &f.at.rel, &pre, end) {
                     continue;
                 }
                 let was = f.end.bytes();
                 budget += was;
                 end_bytes -= was;
-                f.end = read_snap(&f.abs, true);
+                f.end = f.read_end(true);
                 let size = f.end.bytes();
                 if size > budget {
-                    f.end = read_snap(&f.abs, false);
+                    f.end = f.read_end(false);
                 } else {
                     budget -= size;
                     end_bytes += size;
@@ -951,8 +1340,10 @@ impl ChangeStore {
             id: turn.id.clone(),
             root: turn.root,
             files: turn.files,
+            folders: turn.folders,
             bash: turn.bash,
             bytes: total,
+            finished_at: Instant::now(),
         });
         let mut g = self.inner.lock();
         // the pre-images were counted while open; the end images are new
@@ -1011,36 +1402,16 @@ impl ChangeStore {
     /// no session in this vault.
     fn session_recs(&self, chat_id: &str, root: &Path) -> Option<Vec<FileRec>> {
         let root = root.canonicalize().ok()?;
-        let items: Vec<(bool, Option<Author>, String, PathBuf, Snap)> = {
+        let mut recs: Vec<FileRec> = {
             let g = self.inner.lock();
             let s = g.sessions.get(chat_id).filter(|s| s.root == root)?;
-            s.files
-                .iter()
-                .map(|f| {
-                    (
-                        f.command,
-                        f.by.clone(),
-                        f.rel.clone(),
-                        f.abs.clone(),
-                        f.base.clone(),
-                    )
-                })
-                .collect()
+            s.files.iter().map(FileRec::copy).collect()
         };
-        Some(
-            items
-                .into_iter()
-                .map(|(command, by, rel, abs, pre)| FileRec {
-                    command,
-                    by,
-                    rel,
-                    end: read_snap(&abs, true),
-                    abs,
-                    pre,
-                    reverted: AtomicBool::new(false),
-                })
-                .collect(),
-        )
+        for f in &mut recs {
+            f.end = f.read_end(true);
+        }
+        settle_places(&mut recs);
+        Some(recs)
     }
 
     /// Every note this chat changed, compact (the row above the composer). `None` when the chat
@@ -1069,9 +1440,10 @@ impl ChangeStore {
         Some(SessionChanges { files })
     }
 
-    /// Restores the pre-turn content of `paths` (a rename restores both sides). Per path: refused
+    /// Restores the pre-turn content of `paths`; a moved file gets its old path back. Per path: refused
     /// when the file changed since the turn ended, when there is no pre-image, or when it is not a
-    /// path of this turn. `None` when the snapshot is gone.
+    /// path of this turn. `None` when the snapshot is gone. The links a move rewrote are in files of
+    /// their own, each with its own row: undoing the move alone leaves them as they are.
     pub fn revert(
         &self,
         chat_id: &str,
@@ -1082,66 +1454,136 @@ impl ChangeStore {
         let t = self.find(chat_id, turn_id, root)?;
         let _one_at_a_time = self.revert_lock.lock();
         let entries = plan(&t.files);
-        Some(
-            paths
-                .iter()
-                .map(|p| {
-                    let outcome = |result, message: Option<&str>| RevertOutcome {
-                        path: p.clone(),
-                        result,
-                        message: message.map(String::from),
-                    };
-                    let Some(e) = entries.iter().find(|e| &t.files[e.main].rel == p) else {
-                        return outcome(
-                            RevertResult::Unavailable,
-                            Some("not changed in this turn"),
-                        );
-                    };
-                    match undo_state(&t.files, e) {
-                        UndoState::Reverted => return outcome(RevertResult::Reverted, None),
-                        UndoState::Unavailable => {
-                            return outcome(
-                                RevertResult::Unavailable,
-                                Some("no copy from before the turn"),
-                            )
-                        }
-                        UndoState::ChangedSince => {
-                            return outcome(RevertResult::ChangedSince, Some("file changed since"))
-                        }
-                        UndoState::Available => {}
-                    }
-                    for i in std::iter::once(e.main).chain(e.from) {
-                        if let Err(msg) = restore(&t.root, &t.files[i]) {
-                            return outcome(RevertResult::Failed, Some(&msg));
-                        }
-                    }
-                    outcome(RevertResult::Reverted, None)
-                })
-                .collect(),
-        )
+        let entry = |p: &String| entries.iter().position(|e| &t.files[e.main].at.rel == p);
+        // moves go back last, the latest first: by then their old paths are free again
+        let mut order: Vec<usize> = (0..paths.len()).collect();
+        order.sort_by_key(|i| match entry(&paths[*i]) {
+            Some(at) if t.files[entries[at].main].from.is_some() => (1, usize::MAX - at),
+            _ => (0, *i),
+        });
+        let mut done: Vec<Option<RevertOutcome>> = vec![None; paths.len()];
+        for i in order {
+            let (result, message) = match entry(&paths[i]) {
+                Some(at) => self.revert_one(&t, &entries[at]),
+                None => (
+                    RevertResult::Unavailable,
+                    Some("not changed in this turn".to_string()),
+                ),
+            };
+            done[i] = Some(RevertOutcome {
+                path: paths[i].clone(),
+                result,
+                message,
+            });
+        }
+        let done: Vec<RevertOutcome> = done.into_iter().flatten().collect();
+        if done.iter().any(|o| o.result == RevertResult::Reverted) {
+            remove_made_folders(&t);
+        }
+        Some(done)
     }
+
+    fn revert_one(&self, t: &TurnRec, e: &Entry) -> (RevertResult, Option<String>) {
+        let said = |text: &str| Some(text.to_string());
+        match undo_state(&t.files, e) {
+            UndoState::Reverted => return (RevertResult::Reverted, None),
+            UndoState::Unavailable => {
+                return (
+                    RevertResult::Unavailable,
+                    said("no copy from before the turn"),
+                )
+            }
+            UndoState::ChangedSince => {
+                return (RevertResult::ChangedSince, said("file changed since"))
+            }
+            UndoState::Available => {}
+        }
+        // the old side of a guessed rename is written before its new side is removed
+        for i in e.from.into_iter().chain([e.main]) {
+            let f = &t.files[i];
+            let undone = match &f.from {
+                Some(old) => move_back(&t.root, f, old),
+                None => restore(&t.root, f),
+            };
+            if let Err(why) = undone {
+                return (RevertResult::Failed, Some(why));
+            }
+            f.reverted.store(true, Ordering::SeqCst);
+            if let Some(old) = &f.from {
+                let mut g = self.inner.lock();
+                if let Some(s) = g.sessions.get_mut(&t.chat_id).filter(|s| s.root == t.root) {
+                    follow(&mut s.files, &f.at, old);
+                }
+            }
+        }
+        (RevertResult::Reverted, None)
+    }
+}
+
+/// Gives a moved file its old path back, with the text the turn found when that was changed too. Never
+/// over another file: the content is at one of the two paths at every moment.
+fn move_back(root: &Path, f: &FileRec, old: &Place) -> Result<(), String> {
+    let same = confined(root, &f.at)?;
+    let was = tool_place(root, &old.rel).ok_or("the old path cannot be written")?;
+    vault_ops::create_parent(&was.abs).map_err(|e| e.to_string())?;
+    if !relocate::put_back(&same, &was.abs).map_err(|e| e.to_string())? {
+        return Err("another file has the old path".into());
+    }
+    crate::vault_events::moved(root, &f.at.rel, &old.rel);
+    match &f.pre {
+        Snap::Text(Some(text)) if f.pre != f.end => {
+            vault_ops::write_note_at(root, &was.abs, text, vault_ops::Origin::Mechanical)
+                .map(|_| ())
+                .map_err(|e| e.to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// The folders the turn made for files that are gone again go with them, those that are empty: a folder
+/// can hold a name (a skill's) that would stay taken.
+fn remove_made_folders(t: &TurnRec) {
+    for dir in t.folders.iter().rev() {
+        let _ = crate::open_folder::remove_dir(dir);
+    }
+}
+
+/// The path of a file as a tool said it, with its links resolved already: only checked to be one of the
+/// vault a turn may change, never looked up again (a disk that ignores case would answer the spelling
+/// it has now, not the one a move gives).
+fn tool_place(root: &Path, rel: &str) -> Option<Place> {
+    vault_ops::confine(root, rel).ok()?;
+    Some(Place {
+        rel: rel.to_string(),
+        abs: root.join(rel),
+    })
+}
+
+/// The path of a record, confined again at the moment of writing.
+fn confined(root: &Path, at: &Place) -> Result<PathBuf, String> {
+    let c = vault_ops::confine(root, &at.abs.to_string_lossy()).map_err(|e| e.to_string())?;
+    if c.abs != at.abs && !relocate::same_entry(&c.abs, &at.abs) {
+        return Err("the path now resolves elsewhere".into());
+    }
+    Ok(at.abs.clone())
 }
 
 /// Writes the pre-image back (atomic write, parent folders recreated) or removes the file the
 /// turn created. The path is confined again at the moment of writing.
 fn restore(root: &Path, f: &FileRec) -> Result<(), String> {
-    let c = vault_ops::confine(root, &f.abs.to_string_lossy()).map_err(|e| e.to_string())?;
-    if c.abs != f.abs {
-        return Err("the path now resolves elsewhere".into());
-    }
+    let abs = confined(root, &f.at)?;
     match &f.pre {
         Snap::Text(Some(text)) => {
-            vault_ops::create_parent(&c.abs).map_err(|e| e.to_string())?;
+            vault_ops::create_parent(&abs).map_err(|e| e.to_string())?;
             // not recorded as a self-write: the watcher reports it like any external edit, so an
             // open tab reloads
             // the Undo is not an update of the note (`Origin::Mechanical`): written as the turn found it
-            vault_ops::write_note_at(root, &c.abs, text, vault_ops::Origin::Mechanical)
+            vault_ops::write_note_at(root, &abs, text, vault_ops::Origin::Mechanical)
                 .map_err(|e| e.to_string())?;
         }
-        Snap::Text(None) => vault_ops::remove_file(&c.abs).map_err(|e| e.to_string())?,
+        Snap::Text(None) => vault_ops::remove_file(&abs).map_err(|e| e.to_string())?,
         Snap::Opaque(_) | Snap::Unknown(_) => return Err("no copy from before the turn".into()),
     }
-    f.reverted.store(true, Ordering::SeqCst);
     Ok(())
 }
 

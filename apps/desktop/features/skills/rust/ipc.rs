@@ -701,25 +701,18 @@ fn write(
     let app = running(&call.host)?;
     let layer = crate::pysandbox::app_run::layer(call.host.as_ref(), &root);
     // the skill's files are the turn's, as what any other tool writes
-    let told = Arc::clone(handle);
-    crate::vault_writes::reported(
-        &root,
-        move |rels| {
-            told.note_vault_writes(rels);
-        },
-        || {
-            with_env(
-                &app,
-                layer,
-                crate::pysandbox::app_run::mode_of(call.host.as_ref()),
-                &chat,
-                &project,
-                handle.as_ref(),
-                owner,
-                |env| write::handle_made(env, &root, w, &made),
-            )
-        },
-    )?
+    crate::vault_writes::reported(&root, handle.ledger(), || {
+        with_env(
+            &app,
+            layer,
+            crate::pysandbox::app_run::mode_of(call.host.as_ref()),
+            &chat,
+            &project,
+            handle.as_ref(),
+            owner,
+            |env| write::handle_made(env, &root, w, &made),
+        )
+    })?
     .map_err(refused)
 }
 
@@ -1146,8 +1139,12 @@ impl Approver for SkillApprover {
     fn before_vault_writes(&self, paths: &[String]) -> Vec<String> {
         self.chat
             .as_ref()
-            .map(|chat| chat.note_vault_writes(paths))
+            .map(|chat| chat.without_undo(paths))
             .unwrap_or_default()
+    }
+
+    fn ledger(&self) -> Option<Box<dyn crate::vault_writes::Ledger>> {
+        self.chat.as_ref()?.ledger()
     }
 
     fn records_changes(&self) -> bool {
@@ -1307,6 +1304,9 @@ pub(crate) mod tests {
 
     mod waits {
         use super::*;
+        use crate::agent::call_changes::CallChanges;
+        use crate::agent::changes::ChangeStore;
+        use crate::agent::events::{RevertResult, TurnChangesSummary, UndoState};
         use crate::ipc::{CardWaiter, Host, ToolRoute};
         use crate::plugin_secrets::{MemoryBackend, PluginSecrets};
         use std::sync::Mutex;
@@ -1321,9 +1321,22 @@ pub(crate) mod tests {
             limit_ms: Mutex<u64>,
             /// What the agent heard as the outcome of a call that had answered "still waiting".
             late: Mutex<Vec<String>>,
+            /// What the chat's turns changed, and the records made after their turn.
+            changes: Arc<ChangeStore>,
+            finished_late: Arc<Mutex<Vec<TurnChangesSummary>>>,
+            /// The turn the calls were made in.
+            turn: std::sync::atomic::AtomicU64,
         }
 
         impl ChatHandle for WaitChat {
+            fn ledger(&self) -> Option<Box<dyn crate::vault_writes::Ledger>> {
+                let (store, root) = (Arc::clone(&self.changes), self.vault.clone());
+                let turn = self.turn.load(std::sync::atomic::Ordering::SeqCst);
+                let made = Arc::clone(&self.finished_late);
+                let late = move |s| made.lock().unwrap().push(s);
+                let id = self.id();
+                Some(Box::new(CallChanges::new(store, &id, root, turn, late)))
+            }
             fn id(&self) -> String {
                 "chat-w".into()
             }
@@ -2824,6 +2837,69 @@ pub(crate) mod tests {
                 1,
                 "written and told once"
             );
+        }
+
+        fn in_turn(h: &WaitHost, turn: u64) {
+            h.chat.changes.begin_turn("chat-w", turn);
+            let calls = &h.chat.turn;
+            calls.store(turn, std::sync::atomic::Ordering::SeqCst);
+        }
+
+        /// Undo of a created skill gives its name back: the folder that holds the name goes with its
+        /// files.
+        #[test]
+        fn a_skill_whose_creation_was_undone_can_be_created_again() {
+            let (_d, h) = fixture(30_000);
+            let changes = &h.chat.changes;
+            let skill = h.vault.join(".agents/skills/wait-again");
+            for turn in [1, 2] {
+                in_turn(&h, turn);
+                h.chat.waited.lock().unwrap().clear();
+                let call = create(&h, "wait-again");
+                let id = waiting_id(&h);
+                answer(&h, &id, true, CardAnswer::Approved);
+                let v = call.join().unwrap().unwrap();
+                let (_, text) = typed_reply(&v).unwrap().rendered();
+                assert!(skill.join("SKILL.md").is_file(), "turn {turn}: {text}");
+                let made = changes.finish(changes.close_turn("chat-w").unwrap());
+                let made = made.expect("the turn's files");
+                let paths: Vec<String> = made.files.iter().map(|f| f.path.clone()).collect();
+                let undone = changes.revert("chat-w", &made.turn_id, &h.vault, &paths);
+                let undone = undone.unwrap();
+                assert!(undone.iter().all(|r| r.result == RevertResult::Reverted));
+                assert!(!skill.exists(), "the name is free");
+            }
+        }
+
+        /// A skill approved when its turn is over is a record of its own, with no Undo: never the
+        /// running turn's, nor the next one's.
+        #[test]
+        fn a_skill_approved_after_its_turn_is_not_the_next_turns() {
+            for next_runs in [false, true] {
+                let (_d, h) = fixture(30);
+                let changes = &h.chat.changes;
+                in_turn(&h, 1);
+                let name = format!("wait-turn-{next_runs}");
+                let v = create(&h, &name).join().unwrap().unwrap();
+                let Reply::Outcome(o) = typed_reply(&v).unwrap() else {
+                    panic!("an outcome");
+                };
+                assert!(changes.close_turn("chat-w").is_none());
+                if next_runs {
+                    changes.begin_turn("chat-w", 2);
+                }
+                let id = o.review_id.expect("a review id");
+                answer(&h, &id, true, CardAnswer::Approved);
+                until_told(&h, 1);
+                assert!(changes.open_turn_id("chat-w").is_none());
+                let late = h.chat.finished_late.lock().unwrap();
+                assert_eq!(late.len(), 1);
+                let skill = format!(".agents/skills/{name}/SKILL.md");
+                assert!(late[0].files.iter().any(|f| f.path == skill), "{late:?}");
+                let detail = changes.detail("chat-w", &late[0].turn_id, &h.vault);
+                let files = detail.unwrap().files;
+                assert!(files.iter().all(|f| f.undo == UndoState::Unavailable));
+            }
         }
 
         /// A refusal after the wait is told as the refusal and nothing is written.

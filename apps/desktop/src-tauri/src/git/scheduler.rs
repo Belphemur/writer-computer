@@ -121,6 +121,11 @@ impl Cadence {
         std::mem::take(&mut self.expired)
     }
 
+    /// The turn whose commit is next, taken from the line by who makes it now.
+    pub fn take_ended(&mut self) -> Option<AgentTurn> {
+        (!self.ended.is_empty()).then(|| self.ended.remove(0))
+    }
+
     /// A turn's commit that could not run yet (a sync owns the repository): first in line again.
     pub fn requeue(&mut self, turn: AgentTurn) {
         self.ended.insert(0, turn);
@@ -171,8 +176,8 @@ impl Cadence {
             return Action::Nothing;
         }
         self.hold_until = None;
-        if !self.ended.is_empty() {
-            return Action::CommitAgent(self.ended.remove(0));
+        if let Some(turn) = self.take_ended() {
+            return Action::CommitAgent(turn);
         }
         let (Some(quiet), Some(last)) = (quiet, self.last_write) else {
             return Action::Nothing;

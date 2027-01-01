@@ -111,6 +111,10 @@ matrix-sdk = { version = "=0.21.0", features = [
   "rustls-aws-lc-rs",
   "markdown",
 ] }
+# The SDK's own decryption of a file, which `matrix-sdk` does not export: Writer fetches the bytes
+# within its own limit (ADR 2026-12-31 "Take images in a server's chats", note of 2027-01-01, approved
+# by the maintainer). The version `matrix-sdk` brings; only features/gateway/rust/matrix/ imports it.
+matrix-sdk-base = { version = "=0.21.0", features = ["e2e-encryption"] }
 
 # The encrypted secrets export (ADR 2026-12-31 "Export and import secrets in one encrypted file",
 # both approved by the maintainer): AES-SIV, whose default `getrandom` feature also gives the salt
