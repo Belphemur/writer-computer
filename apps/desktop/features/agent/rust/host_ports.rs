@@ -7,7 +7,8 @@ use crate::agent::gate_source::DiskGateSource;
 use crate::agent::mcp_servers;
 use crate::agent::mcp_wiring::Launch;
 use crate::agent::ports::{
-    ApprovalsPort, CredentialsPort, GuidancePort, McpServersPort, SettingsPort,
+    ApprovalsPort, CredentialsPort, GivenServers, GuidancePort, McpServersPort, NotGiven,
+    SettingsPort,
 };
 use crate::agent::shell_gate::{GateData, GateSource};
 use crate::features::{self, Host, HostKind};
@@ -98,19 +99,22 @@ impl McpServersPort for McpServers {
         &self,
         backend: &Backend,
         on: &dyn Fn(&str) -> bool,
-    ) -> Option<(Launch, Vec<(String, String)>)> {
-        let store = mcp_servers::Store::of(&*self.0)?;
-        let failed = || {
-            log::warn!(target: "agent", "agent: a chat starts without its MCP servers: their file could not be written");
+    ) -> Result<Option<GivenServers>, NotGiven> {
+        let Some(store) = mcp_servers::Store::of(&*self.0) else {
+            return Ok(None);
         };
-        let files = ChildFiles::new(store.identity.as_ref(), &store.data_dir)
-            .inspect_err(|_| failed())
-            .ok()?;
-        let name = format!("agent-mcp-{}.json", backend.id);
         // asked first with none: nothing is read for a backend that has them in its own config
-        backend
-            .mcp()
-            .launch_servers(&[], &files.dir().join(&name))?;
+        let takes = backend.mcp().launch_servers(&[], Path::new(""));
+        if takes.is_none() {
+            return Ok(None);
+        }
+        let failed = || {
+            log::warn!(target: "agent", "agent: a process starts without its MCP servers: their file could not be written");
+            NotGiven
+        };
+        let files = ChildFiles::new(store.identity.as_ref(), &store.data_dir);
+        let files = files.map_err(|_| failed())?;
+        let name = format!("agent-mcp-{}.json", backend.id);
         // what is in the environment of this chat's own process for it alone, the agent's login and the
         // key of Writer's tools: no program of a server is started with them
         let login = crate::serve::agents::injected_env_for(self.0.secrets(), backend.id);
@@ -119,15 +123,15 @@ impl McpServersPort for McpServers {
         let keys: Vec<String> = login.chain(of_chat).collect();
         let given = store.given(backend.id, on, &keys);
         if given.servers.is_empty() {
-            return None;
+            return Ok(None);
         }
-        let launch = backend
-            .mcp()
-            .launch_servers(&given.servers, &files.dir().join(&name))?;
+        let file = files.dir().join(&name);
+        let Some(launch) = backend.mcp().launch_servers(&given.servers, &file) else {
+            return Ok(None);
+        };
         crate::plugins::write_atomic_private(files.dir(), &name, launch.text.as_bytes(), 0o600)
-            .inspect_err(|_| failed())
-            .ok()?;
-        Some((Launch::Argv(launch.args), given.env))
+            .map_err(|_| failed())?;
+        Ok(Some((Launch::Argv(launch.args), given.env)))
     }
 }
 

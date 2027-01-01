@@ -23,7 +23,7 @@ use super::config_sync::{self, CliMcpProbe, McpProbe, Msg, Worker};
 use super::events::*;
 use super::files::{self, FilePart, Outgoing};
 use super::follow::FollowHub;
-use super::mcp_menu::McpCache;
+use super::mcp_menu::{McpCache, Switches};
 use super::mcp_wiring;
 use super::memory;
 use super::model_cache::Probes;
@@ -384,6 +384,8 @@ pub(crate) struct Shared {
     pub points: Points,
     /// The MCP servers every backend and vault last showed (`mcp_menu.rs`).
     pub mcp: McpCache,
+    /// The sign-ins to MCP servers that wait for their answer (`mcp_auth.rs`).
+    pub mcp_auth: super::mcp_auth::Attempts,
     /// The program's own list command, as a port (`BackendOps::mcp_list` uses it).
     pub probe: Arc<dyn McpProbe>,
     /// The model-list probe: one at a time in the agent, released with it (`model_cache.rs`).
@@ -396,6 +398,13 @@ pub(crate) struct Shared {
 }
 
 impl Shared {
+    /// Which MCP servers of `backend` are on, read now; `None`: it has no switches.
+    pub(crate) fn mcp_switches(&self, label: &str, backend: &Backend) -> Option<Switches> {
+        let spec = backend.ops().mcp_switches()?;
+        let switched = self.ports.settings().list(label, spec.setting);
+        Some(Switches::new(&spec, switched))
+    }
+
     /// Never blocks; a worker that is gone (app exit) drops the message.
     pub(crate) fn send_config(&self, msg: Msg) {
         let _ = self.config_tx.lock().send(msg);
@@ -776,6 +785,7 @@ impl AgentSessions {
             spawn: spawn.clone(),
             points,
             mcp: McpCache::default(),
+            mcp_auth: super::mcp_auth::Attempts::default(),
             probe: Arc::clone(&probe),
             model_probes: Probes::default(),
             follow: Arc::new(FollowHub::new()),
@@ -807,6 +817,7 @@ impl AgentSessions {
                 for session in s.all() {
                     session.reap_if_idle();
                 }
+                s.mcp_auth.reap();
             })
             .map_err(|e| e.to_string())?;
         Ok(Self { shared })
@@ -834,6 +845,45 @@ impl AgentSessions {
     /// The MCP servers last seen, per backend and vault: what the menu shows without a probe.
     pub fn mcp(&self) -> &McpCache {
         &self.shared.mcp
+    }
+
+    /// The sign-ins to MCP servers that wait for their answer.
+    pub fn mcp_auth(&self) -> &super::mcp_auth::Attempts {
+        &self.shared.mcp_auth
+    }
+
+    /// How a process of `backend` that starts now is handed the MCP servers a desktop gave this server
+    /// (`McpServersPort::launch`): what a chat gets.
+    pub fn given_servers(
+        &self,
+        label: &str,
+        backend: &Backend,
+    ) -> Result<Option<super::ports::GivenServers>, super::ports::NotGiven> {
+        let Some(switches) = self.shared.mcp_switches(label, backend) else {
+            return Ok(None);
+        };
+        let port = self.shared.ports.mcp_servers();
+        port.launch(backend, &|name| switches.on(name))
+    }
+
+    /// `server` of `backend` does as `state` says now: what is known of it says so.
+    pub fn mcp_seen(&self, backend: &str, root: &Path, server: &str, state: McpState) {
+        let seen = McpServerStatus {
+            name: server.to_string(),
+            status: state,
+            in_process: false,
+        };
+        self.shared.mcp.observe(backend, root, &[seen]);
+    }
+
+    /// Someone signed in to `server` of `backend` ([`Self::mcp_seen`]): the chats that started without it
+    /// connect to it.
+    pub fn mcp_signed_in(&self, backend: &str, root: &Path, server: &str, state: McpState) {
+        self.mcp_seen(backend, root, server, state);
+        let all = self.shared.all();
+        for session in all.iter().filter(|s| s.backend().id == backend) {
+            session.reconnect_mcp(server);
+        }
     }
 
     /// The MCP switches of `backend` changed (the setting is global, so in every window): its chats
@@ -2308,6 +2358,7 @@ impl AgentSessions {
     /// The feature stops: every chat's process dies, the config worker is told to end and the
     /// processes the agent's manager still holds are killed. Threads end through the host's token.
     pub fn stop(&self) {
+        self.shared.mcp_auth.clear(None);
         self.kill_all();
         self.shared.procs.kill_all();
         self.shared.send_config(Msg::Stop);

@@ -155,6 +155,20 @@ bodies! {
     McpPutBody { config: Value }
     /// `PUT /api/experimental/session/{sessionID}/instructions/entries/{key}`.
     InstructionBody { value: String }
+    ConnectOauthBody { methodID: String }
+    /// `code` is the whole address the browser came back to.
+    CompleteOauthBody { code: Unprinted }
+}
+
+/// Text of a body that no `Debug` shows.
+#[derive(Clone, Default, Serialize)]
+#[serde(transparent)]
+pub struct Unprinted(pub String);
+
+impl std::fmt::Debug for Unprinted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<not shown>")
+    }
 }
 
 macro_rules! routes {
@@ -217,6 +231,12 @@ routes! {
     MCP_PUT = Put "/api/experimental/mcp/{server}", body McpPutBody;
     MCP_DELETE = Delete "/api/experimental/mcp/{server}";
     RELOAD = Post "/api/location/reload";
+    /// What an MCP server is signed in with (`integrationID` of [`MCP`]).
+    INTEGRATION = Get "/api/integration/{integrationID}";
+    OAUTH_START = Post "/api/integration/{integrationID}/connect/oauth", body ConnectOauthBody;
+    OAUTH_STATUS = Get "/api/integration/{integrationID}/connect/oauth/{attemptID}";
+    OAUTH_COMPLETE = Post "/api/integration/{integrationID}/connect/oauth/{attemptID}/complete", body CompleteOauthBody;
+    OAUTH_CANCEL = Delete "/api/integration/{integrationID}/connect/oauth/{attemptID}";
     INSTRUCTION_PUT = Put "/api/experimental/session/{sessionID}/instructions/entries/{key}", body InstructionBody;
     INSTRUCTION_DELETE = Delete "/api/experimental/session/{sessionID}/instructions/entries/{key}";
 }
@@ -244,7 +264,7 @@ const fn read(route: &'static Route, path: &'static str, ty: &'static str) -> Re
 /// `every_value_read_resolves_in_the_contract_with_its_type` (below) checks that each row resolves
 /// in the pinned contract with its type, and `tools/refresh_contract.py` checks them against a new
 /// release before it writes one. The readers are `driver.rs`, `models.rs`, `config.rs`,
-/// `opencode_events.rs` (the message list), `server.rs` and `transport.rs`.
+/// `opencode_events.rs` (the message list), `server.rs`, `mcp_signin.rs` and `transport.rs`.
 pub const READS: &[Read] = &[
     read(&AGENTS, "data[].id", "string"),
     read(&AGENTS, "data[].mode", "string"),
@@ -278,6 +298,14 @@ pub const READS: &[Read] = &[
     read(&CONFIG, "[].info.policies[].action", "string"),
     read(&MCP, "data[].name", "string"),
     read(&MCP, "data[].status.status", "string"),
+    read(&MCP, "data[].integrationID", "string"),
+    read(&INTEGRATION, "data.methods[].type", "string"),
+    read(&INTEGRATION, "data.methods[].id", "string"),
+    read(&OAUTH_START, "data.attemptID", "string"),
+    read(&OAUTH_START, "data.url", "string"),
+    read(&OAUTH_START, "data.time.created", "number|string"),
+    read(&OAUTH_START, "data.time.expires", "number|string"),
+    read(&OAUTH_STATUS, "data.status", "string"),
     read(&SKILLS, "data[].name", "string"),
     read(&COMMANDS, "data[].name", "string"),
     read(&MODELS, "data[].cost[].input", "number"),
@@ -646,8 +674,8 @@ pub fn default_model_ref(reply: &Value) -> Option<ModelRef> {
     })
 }
 
-/// One server of `GET /api/mcp` (`Mcp.Server`): only its name and state word are read; its
-/// `error`, `title` and `integrationID` are never kept.
+/// One server of `GET /api/mcp` (`Mcp.Server`): only its name and state word are read; its `error` and
+/// `title` are never kept, and its `integrationID` is read by a sign-in alone (`mcp_signin.rs`).
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct McpEntry {
     #[serde(default)]

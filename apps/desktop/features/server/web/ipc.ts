@@ -98,6 +98,16 @@ export const mcpEnter = (id: string, backend: string, server: string, name: stri
 export const mcpSend = (id: string, backend: string, servers: string[]) =>
   commands.serverMcpSend(id, backend, servers);
 export const mcpClose = (id: string) => commands.serverMcpClose(id);
+/** Signs in to a server of the host's list: opens the page in the browser and answers then. The app asks
+ *  first where a sign-in is lost by it. It goes on in Rust, without the step too, and
+ *  `listenMcpSignIn` tells each change. */
+export const mcpSignIn = (id: string, backend: string, server: string) =>
+  commands.serverMcpSignIn(id, backend, server);
+/** Hands on the address the browser ended on. A rejection is about the address: it waits on. */
+export const mcpSignInAnswer = (id: string, backend: string, server: string, address: string) =>
+  commands.serverMcpSignInAnswer(id, backend, server, address);
+export const mcpSignInCancel = (id: string, backend: string, server: string) =>
+  commands.serverMcpSignInCancel(id, backend, server);
 export const forwardLogin = (id: string, backend: string) =>
   commands.serverForwardLogin(id, backend);
 export const loginStart = (id: string, backend: string) => commands.serverLoginStart(id, backend);
@@ -113,6 +123,7 @@ const setupEvents = featureEvents<{
   "start-progress": wire.StartProgress;
   "remote-progress": wire.RemoteProgress;
   "hosts-changed": null;
+  "mcp-sign-in": wire.McpSignInChanged;
 }>(manifest.id);
 export const listenLoginOutput = (fn: (p: wire.LoginOutput) => void) =>
   setupEvents.listen("login-output", fn);
@@ -129,6 +140,9 @@ export const listenStartProgress = (fn: (p: wire.StartProgress) => void) =>
   setupEvents.listen("start-progress", fn);
 /** The stored servers changed, or an operation on one began or ended (`HostSummary.operation`). */
 export const listenHostsChanged = (fn: () => void) => setupEvents.listen("hosts-changed", fn);
+/** A sign-in of this host and agent is at another step: `mcpView` says which. */
+export const listenMcpSignIn = (fn: (p: wire.McpSignInChanged) => void) =>
+  setupEvents.listen("mcp-sign-in", fn);
 export const dockerInfo = () => commands.serverDockerInfo();
 /** Null: the user stopped it (`stopSetup`). */
 export const startAndPair = (input: wire.StartServerInput) => commands.serverStartAndPair(input);

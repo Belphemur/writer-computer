@@ -386,6 +386,10 @@ pub trait Transport: Send + Sync {
         true
     }
 
+    /// Someone signed in to the MCP server `server`: a process that started without it connects to it
+    /// now. Nothing by default: where the chats share the process that signed in, it has it already.
+    fn reconnect_mcp(&self, _server: &str) {}
+
     /// Writer's server is the chat's but was not offered to the live process, because the hook
     /// that approves its tools cannot run there (ADR 2026-12-15, the lead's decision on review F2):
     /// the route is the shell. A backend that never withholds it says no.

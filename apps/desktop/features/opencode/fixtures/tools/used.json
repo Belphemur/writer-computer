@@ -37,6 +37,11 @@
     "PUT /api/experimental/mcp/{server}",
     "DELETE /api/experimental/mcp/{server}",
     "POST /api/location/reload",
+    "GET /api/integration/{integrationID}",
+    "POST /api/integration/{integrationID}/connect/oauth",
+    "GET /api/integration/{integrationID}/connect/oauth/{attemptID}",
+    "POST /api/integration/{integrationID}/connect/oauth/{attemptID}/complete",
+    "DELETE /api/integration/{integrationID}/connect/oauth/{attemptID}",
     "PUT /api/experimental/session/{sessionID}/instructions/entries/{key}",
     "DELETE /api/experimental/session/{sessionID}/instructions/entries/{key}"
   ],
@@ -231,6 +236,46 @@
     {
       "route": "GET /api/mcp",
       "path": "data[].status.status",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/mcp",
+      "path": "data[].integrationID",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/integration/{integrationID}",
+      "path": "data.methods[].type",
+      "type": "string"
+    },
+    {
+      "route": "GET /api/integration/{integrationID}",
+      "path": "data.methods[].id",
+      "type": "string"
+    },
+    {
+      "route": "POST /api/integration/{integrationID}/connect/oauth",
+      "path": "data.attemptID",
+      "type": "string"
+    },
+    {
+      "route": "POST /api/integration/{integrationID}/connect/oauth",
+      "path": "data.url",
+      "type": "string"
+    },
+    {
+      "route": "POST /api/integration/{integrationID}/connect/oauth",
+      "path": "data.time.created",
+      "type": "number|string"
+    },
+    {
+      "route": "POST /api/integration/{integrationID}/connect/oauth",
+      "path": "data.time.expires",
+      "type": "number|string"
+    },
+    {
+      "route": "GET /api/integration/{integrationID}/connect/oauth/{attemptID}",
+      "path": "data.status",
       "type": "string"
     },
     {

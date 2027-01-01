@@ -22,9 +22,11 @@ pub const HOST_INFO: Duration = crate::serve::agents::STATUS_CALL_TIMEOUT;
 pub const CREDENTIALS_PUT: Duration = crate::serve::agents::CREDENTIALS_PUT_TIMEOUT;
 /// `secrets.import`: the host descriptor's own deadline.
 pub const SECRETS_IMPORT: Duration = crate::control::secrets_import::TIMEOUT;
-/// `mcp.list` and `mcp.set`: the host descriptors' own deadlines.
+/// `mcp.*`: the host descriptors' own deadlines (`MCP_AUTH`: a start and a finish).
 pub const MCP_LIST: Duration = crate::control::mcp::LIST_TIMEOUT;
 pub const MCP_SET: Duration = crate::control::mcp::SET_TIMEOUT;
+pub const MCP_AUTH: Duration = crate::control::mcp::AUTH_TIMEOUT;
+pub const MCP_AUTH_CANCEL: Duration = crate::control::mcp::AUTH_CANCEL_TIMEOUT;
 /// `agents.install` / `agents.update`: the host descriptor's own deadline (installer, probes and
 /// auth import).
 pub const INSTALL: Duration = crate::serve::agents::INSTALL_CALL_TIMEOUT;

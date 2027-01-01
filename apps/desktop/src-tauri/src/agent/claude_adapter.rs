@@ -90,6 +90,10 @@ impl ToolsAdapter for ClaudeAdapter {
         Launch::InBand
     }
 
+    fn sign_in_has_values(&self) -> bool {
+        true
+    }
+
     /// `--mcp-config <file>`: the servers are added to those the CLI has (probed with 2.1.358,
     /// `fixtures/k-k08-mcp-config-env.json`, as is where it fills `${NAME}` in).
     fn launch_servers(&self, servers: &[GivenServer], file: &Path) -> Option<ServersLaunch> {

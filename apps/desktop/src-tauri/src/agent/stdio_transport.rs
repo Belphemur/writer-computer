@@ -25,11 +25,12 @@ use super::binary::{can_run_hook, is_older_than_verified};
 use super::claude_adapter::ClaudeAdapter;
 use super::claude_stream::{
     build_args, encode_cancel_queued, encode_control_error, encode_hook_answer,
-    encode_hook_answer_with, encode_initialize, encode_interrupt, encode_mcp_response,
-    encode_permission_allow, encode_permission_deny, encode_queued_message, encode_set_model,
-    encode_set_permission_mode, encode_steer_message, encode_tool_hook_answer, encode_user_message,
-    parse_cancel_queued_response, ClaudeSpawn, ClaudeStreamMapper, HookCall, McpMessage,
-    SessionRef, EDIT_GATE_CALLBACK, SHELL_GATE_CALLBACK, TOOL_GATE_CALLBACK,
+    encode_hook_answer_with, encode_initialize, encode_interrupt, encode_mcp_request,
+    encode_mcp_response, encode_permission_allow, encode_permission_deny, encode_queued_message,
+    encode_set_model, encode_set_permission_mode, encode_steer_message, encode_tool_hook_answer,
+    encode_user_message, parse_cancel_queued_response, ClaudeSpawn, ClaudeStreamMapper, HookCall,
+    McpMessage, McpRequest, SessionRef, EDIT_GATE_CALLBACK, SHELL_GATE_CALLBACK,
+    TOOL_GATE_CALLBACK,
 };
 use super::env;
 use super::events::*;
@@ -352,19 +353,19 @@ fn writer_thread(
     }
 }
 
-enum LineItem {
+pub(super) enum LineItem {
     Line(String),
     TooLong,
 }
 
 #[derive(Default)]
-struct LineBuf {
+pub(super) struct LineBuf {
     buf: Vec<u8>,
     discarding: bool,
 }
 
 impl LineBuf {
-    fn push(&mut self, data: &[u8]) -> Vec<LineItem> {
+    pub(super) fn push(&mut self, data: &[u8]) -> Vec<LineItem> {
         let mut out = Vec::new();
         for chunk in data.split_inclusive(|b| *b == b'\n') {
             let ends = chunk.ends_with(b"\n");
@@ -1494,6 +1495,12 @@ impl Transport for StdioTransport {
     fn interrupt(&self) {
         let id = self.state.lock().next_id("int");
         self.write(encode_interrupt(&id));
+    }
+
+    /// An error answer changes nothing of the chat and is dropped (`on_control_response`).
+    fn reconnect_mcp(&self, server: &str) {
+        let id = self.state.lock().next_id("mcp");
+        self.write(encode_mcp_request(&id, &McpRequest::Reconnect { server }));
     }
 
     fn answer_permission(&self, request_id: &str, reply: PermissionReply<'_>) {

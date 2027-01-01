@@ -13,11 +13,19 @@ import {
 } from "@features/agent/web/lib/slash-commands";
 import type { McpServerStatus } from "@features/agent/web/lib/events";
 import { mcpNeedsAttention, mcpStatusLabel } from "@features/agent/web/lib/mcp-status";
+import { remoteMcpSignIn } from "@features/agent/web/stores/remote-chat";
 import { vaultLinkHandlers } from "./agent-links";
 
 /** The MCP servers the chat's CLI reported with their state (`init.mcp_servers`). `null`: not
- *  reported since the start or the last reload (the CLI sends the list with the next message). */
-export function McpSection({ servers }: { servers: McpServerStatus[] | null }) {
+ *  reported since the start or the last reload (the CLI sends the list with the next message).
+ *  `onSignIn`: where its owner can be signed in to them from here. */
+export function McpSection({
+  servers,
+  onSignIn,
+}: {
+  servers: McpServerStatus[] | null;
+  onSignIn?: () => void;
+}) {
   return (
     <div data-agent-mcp className="mt-1 border-t border-[var(--line-subtle)] px-2 pt-1.5 pb-1">
       <p className="text-[11px] font-medium text-text-muted">MCP servers</p>
@@ -41,6 +49,17 @@ export function McpSection({ servers }: { servers: McpServerStatus[] | null }) {
               >
                 {mcpStatusLabel(s.status)}
               </span>
+              {onSignIn && s.status === "needs-auth" && (
+                <button
+                  type="button"
+                  data-agent-mcp-sign-in
+                  aria-label={`Sign in to ${s.name}`}
+                  onClick={onSignIn}
+                  className="shrink-0 text-[11px] text-text-muted underline hover:text-text-primary"
+                >
+                  Sign in…
+                </button>
+              )}
             </li>
           ))}
         </ul>
@@ -68,6 +87,7 @@ export function SkillsChip({ chat }: { chat: Chat }) {
       mergeSlashItems(disk?.items ?? [], chat.session, catalog).filter((i) => i.kind === "skill"),
     [disk?.items, chat.session, catalog],
   );
+  const signIn = open && chat.remoteFollowing ? remoteMcpSignIn(chat.chatId) : null;
   return (
     <div ref={wrapRef} className="relative">
       <button
@@ -158,7 +178,19 @@ export function SkillsChip({ chat }: { chat: Chat }) {
                 ))}
               </ul>
             )}
-            {chat.session && <McpSection servers={chat.session.mcpServers} />}
+            {chat.session && (
+              <McpSection
+                servers={chat.session.mcpServers}
+                onSignIn={
+                  signIn
+                    ? () => {
+                        setOpen(false);
+                        signIn();
+                      }
+                    : undefined
+                }
+              />
+            )}
           </div>
         </AnchoredPopover>
       )}

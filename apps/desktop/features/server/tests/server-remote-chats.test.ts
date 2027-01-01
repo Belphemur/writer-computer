@@ -29,6 +29,8 @@ const ipc = vi.hoisted(() => ({
   canMoveChat: vi.fn(),
 }));
 vi.mock("../web/ipc", () => ipc);
+const editor = vi.hoisted(() => ({ openSettings: vi.fn() }));
+vi.mock("@/hooks/editor-api", async (real) => ({ ...(await real<object>()), ...editor }));
 
 import { logger } from "@/lib/logger";
 import type { RemoteFollowSnapshot } from "@/lib/features/remote-chats";
@@ -40,6 +42,7 @@ import { hasMoveHost } from "@features/agent/web/stores/remote-chat";
 import { relative } from "node:path";
 import { DESKTOP, staticGraph } from "@tests/helpers/import-graph";
 import { relayDisconnect, serverRemoteChats } from "../web/remote-chats";
+import { mcpAskSeen, useAskedMcp } from "../web/stores/asked-step-store";
 
 const HOST = {
   id: "h1",
@@ -277,6 +280,14 @@ describe("server agentRemoteChats contribution", () => {
     expect(ipc.ownershipTakeCancel).toHaveBeenCalledWith("h1", "c1", "req-1");
     expect(ipc.moveChatToHost).toHaveBeenCalledWith("h1", "c1");
     expect(await serverRemoteChats.moveTarget()).toMatchObject({ ownerDeviceId: OWNER });
+  });
+
+  it("shows the sign-in to the MCP servers of the host that runs the chat", async () => {
+    const target = await ownerTarget();
+    target.signInToMcp!();
+    expect(useAskedMcp.getState().hostId).toBe("h1");
+    expect(editor.openSettings).toHaveBeenCalledWith("server");
+    mcpAskSeen();
   });
 
   it("shows and answers the cards of a chat, and opens the window for a secret", async () => {

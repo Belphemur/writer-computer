@@ -3,14 +3,17 @@
 // One component for the setup dialog and for the "MCP servers" action of a server's row. This page
 // never holds a value: what an agent hides is typed in the secret-entry window, and Rust keeps it until
 // the list is sent or the step is closed.
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useEffectEvent, useRef, useState } from "react";
 import { useSecretEntryDone } from "@/hooks/use-secret-entry-done";
+import { reportOwnerFailure } from "@/lib/features/health";
 import { mcpStateWord } from "@/lib/mcp-state";
 import { newestQuestion } from "@/lib/newest";
 import { secretErrorText, sentSecretErrorText } from "@/lib/secrets-client";
+import manifest from "../../feature.json";
 import * as ipc from "../ipc";
 import { backendLabel } from "../lib/host-summary";
 import { BUTTON, DANGER, LINK, MUTED } from "../lib/ui";
+import { McpSignIn } from "./mcp-sign-in";
 
 /** What is known of a server there. That nobody said how it does is no state of it. */
 function stateThere({ state, reason }: ipc.McpThere): string {
@@ -73,6 +76,11 @@ type Job = "read" | "check" | "send";
 
 function AgentServers({ host, backend }: { host: ipc.HostRecord; backend: string }) {
   const [setup, setSetup] = useState<ipc.McpSetup | null>(null);
+  /** The one way a list comes in: two that were asked for can arrive in the other order. */
+  const show = useCallback(
+    (now: ipc.McpSetup) => setSetup((was) => (was && was.revision > now.revision ? was : now)),
+    [],
+  );
   const [error, setError] = useState<string | null>(null);
   /** The one thing being done with the list; the ref is the truth, for a click that comes before the
    *  render. */
@@ -99,7 +107,7 @@ function AgentServers({ host, backend }: { host: ipc.HostRecord; backend: string
       setError(null);
       try {
         const answer = await work();
-        if (isNewest() && answer) setSetup(answer);
+        if (isNewest() && answer) show(answer);
         return isNewest() && answer !== null;
       } catch (e) {
         if (isNewest()) setError(textOf(e));
@@ -111,7 +119,7 @@ function AgentServers({ host, backend }: { host: ipc.HostRecord; backend: string
         }
       }
     },
-    [newest],
+    [newest, show],
   );
 
   const read = useCallback(
@@ -131,13 +139,30 @@ function AgentServers({ host, backend }: { host: ipc.HostRecord; backend: string
   const view = useCallback(async () => {
     if (!isRead) return;
     try {
-      const now = await ipc.mcpView(host.id, backend);
-      setSetup((was) => was && now);
+      show(await ipc.mcpView(host.id, backend));
     } catch (e) {
       setError(secretErrorText(e));
     }
-  }, [isRead, host.id, backend]);
+  }, [isRead, host.id, backend, show]);
   useSecretEntryDone(view);
+
+  // a sign-in goes on by itself, in the browser
+  const onSignIn = useEffectEvent((changed: { id: string; backend: string }) => {
+    if (changed.id === host.id && changed.backend === backend) void view();
+  });
+  useEffect(() => {
+    const listening = ipc.listenMcpSignIn((changed) => onSignIn(changed));
+    const failed = (e: unknown) => reportOwnerFailure(manifest.id, "mcp-sign-in listener", e);
+    void listening.catch(failed);
+    // (one that was never there has nothing to end)
+    return () =>
+      void listening
+        .then(
+          async (off) => off(),
+          () => {},
+        )
+        .catch(failed);
+  }, []);
 
   const goes = (server: ipc.McpSetupServer) =>
     canGo(server) && (ticked[server.name] ?? server.enabled);
@@ -248,6 +273,15 @@ function AgentServers({ host, backend }: { host: ipc.HostRecord; backend: string
                     </button>
                   );
                 })}
+              {(server.signIn || server.signInError) && (
+                <McpSignIn
+                  host={host}
+                  backend={backend}
+                  server={server}
+                  held={held}
+                  onSetup={show}
+                />
+              )}
             </li>
           ))}
         </ul>

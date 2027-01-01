@@ -217,6 +217,72 @@
       }
     },
     {
+      "name": "call mcp.auth.start",
+      "frame": {
+        "frame": "call",
+        "id": 16,
+        "cmd": "mcp.auth.start",
+        "args": {
+          "backend": "claude",
+          "server": "notes",
+          "port": 41999,
+          "again": true
+        }
+      }
+    },
+    {
+      "name": "reply to mcp.auth.start",
+      "frame": {
+        "frame": "reply",
+        "id": 16,
+        "to": "call",
+        "outcome": {
+          "Ok": {
+            "attempt": "an attempt",
+            "url": "https://login.example.test/authorize?redirect_uri=http%3A%2F%2Flocalhost%3A41999%2Fcallback&state=s",
+            "redirect": { "host": "localhost", "port": 41999, "path": "/callback" },
+            "expires": 300
+          }
+        }
+      }
+    },
+    {
+      "name": "call mcp.auth.finish",
+      "frame": {
+        "frame": "call",
+        "id": 17,
+        "cmd": "mcp.auth.finish",
+        "args": {
+          "attempt": "an attempt",
+          "callback": "http://localhost:41999/callback?code=c&state=s"
+        }
+      }
+    },
+    {
+      "name": "reply to mcp.auth.finish",
+      "frame": {
+        "frame": "reply",
+        "id": 17,
+        "to": "call",
+        "outcome": {
+          "Ok": {
+            "state": "connected"
+          }
+        }
+      }
+    },
+    {
+      "name": "call mcp.auth.cancel",
+      "frame": {
+        "frame": "call",
+        "id": 18,
+        "cmd": "mcp.auth.cancel",
+        "args": {
+          "attempt": "an attempt"
+        }
+      }
+    },
+    {
       "name": "reply to ask",
       "frame": {
         "frame": "reply",

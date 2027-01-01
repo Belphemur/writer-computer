@@ -39,9 +39,9 @@ esac
     )
 }
 
-struct Rig {
-    app: tauri::App<MockRuntime>,
-    host: Served,
+pub(in crate::features::server) struct Rig {
+    pub(in crate::features::server) app: tauri::App<MockRuntime>,
+    pub(in crate::features::server) host: Served,
     stop: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
     _dir: tempfile::TempDir,
@@ -57,8 +57,14 @@ impl Drop for Rig {
 }
 
 fn rig() -> Rig {
+    rig_on(|| Some(Served::new())).unwrap()
+}
+
+/// `host` is made under the lock: a host holds locks of its own, and two tests that took them the other
+/// way round would wait for each other.
+pub(in crate::features::server) fn rig_on(host: impl FnOnce() -> Option<Served>) -> Option<Rig> {
     let one = app_lock();
-    let host = Served::new();
+    let host = host()?;
     let app = server_app_with(&[&crate::features::agent::Agent]);
     let dir = tempfile::tempdir().unwrap();
     let claude = dir.path().join("claude");
@@ -89,14 +95,14 @@ fn rig() -> Rig {
     );
     let (address, stop, thread) = listen(control, &identity);
     put_host(&app, &address, &identity.host_id, &token, &identity.pin).unwrap();
-    Rig {
+    Some(Rig {
         app,
         host,
         stop: Some(stop),
         thread: Some(thread),
         _dir: dir,
         _one: one,
-    }
+    })
 }
 
 fn args(more: Value) -> Value {
@@ -107,16 +113,16 @@ fn args(more: Value) -> Value {
 }
 
 impl Rig {
-    fn read(&self) -> Value {
+    pub(in crate::features::server) fn read(&self) -> Value {
         call(&self.app, "server_mcp_read", args(json!({}))).unwrap()["servers"].clone()
     }
 
-    fn send(&self, servers: &[&str]) -> Result<Value, String> {
+    pub(in crate::features::server) fn send(&self, servers: &[&str]) -> Result<Value, String> {
         let args = args(json!({"servers": servers}));
         call(&self.app, "server_mcp_send", args)
     }
 
-    fn close(&self) {
+    pub(in crate::features::server) fn close(&self) {
         call(&self.app, "server_mcp_close", json!({"id": "host-1"})).unwrap();
     }
 
@@ -159,7 +165,7 @@ fn the_desktops_servers_go_to_the_host_with_the_values_it_was_given() {
     crate::logging::test_logger();
     let servers = r.read();
     let asks = |known: bool| json!([{"name": "header.Authorization", "label": "Authorization", "known": known, "check": false}]);
-    let row = |name: &str, target: &str, enabled: bool, reason: Value, asks: Value| json!({"name": name, "target": target, "here": true, "enabled": enabled, "reason": reason, "asks": asks, "there": null});
+    let row = |name: &str, target: &str, enabled: bool, reason: Value, asks: Value| json!({"name": name, "target": target, "here": true, "enabled": enabled, "reason": reason, "asks": asks, "there": null, "signIn": null, "signInError": null});
     let notes = row("notes", "mcp.example.test", true, Value::Null, asks(false));
     let off = row("off one", "off.example.test", false, Value::Null, json!([]));
     let mail = row(
@@ -238,6 +244,86 @@ fn the_desktops_servers_go_to_the_host_with_the_values_it_was_given() {
         assert!(!said.iter().any(|text| text.contains(never)));
     }
     r.close();
+}
+
+/// The server says which of its servers has a sign-in: none is offered again for one that works with a key
+/// or without a login.
+#[test]
+fn a_sign_in_is_offered_where_the_server_says_there_is_one() {
+    use McpServerState::{Connected, Failed, NeedsAuth, Unknown};
+    use McpTransport::{Http, Sse, Stdio};
+    let of = |transport, state, sign_in| {
+        sign_in_of(&McpListedServer {
+            name: "notes".into(),
+            transport,
+            target: "mcp.example.test".into(),
+            state,
+            reason: None,
+            stored: Vec::new(),
+            sign_in,
+        })
+    };
+    for (transport, state, sign_in, offered) in [
+        (Http, NeedsAuth, false, Some(McpSignIn::Offer)),
+        (Sse, NeedsAuth, true, Some(McpSignIn::Offer)),
+        (Http, Connected, true, Some(McpSignIn::Again)),
+        (Http, Connected, false, None),
+        (Http, Failed, true, None),
+        (Http, Unknown, true, None),
+        (Stdio, NeedsAuth, true, None),
+        (Stdio, Connected, true, None),
+    ] {
+        let said = of(transport, state, sign_in);
+        assert_eq!(said, offered, "{transport:?} {state:?} {sign_in}");
+    }
+    // an older server says nothing of it
+    let old = json!({"name": "n", "transport": "http", "target": "t", "state": "connected"});
+    let old: McpListedServer = serde_json::from_value(old).unwrap();
+    assert!(!old.sign_in);
+}
+
+#[test]
+fn a_header_that_is_sent_again_can_end_the_sign_in_of_a_server_that_works() {
+    let header = |name: &str| SecretRef::header(name).unwrap();
+    let asks = |state, stored: &[&str], sent: &[&str]| {
+        let listed = McpListedServer {
+            name: "notes".into(),
+            transport: McpTransport::Http,
+            target: "mcp.example.test".into(),
+            state,
+            reason: None,
+            stored: stored.iter().map(|n| header(n)).collect(),
+            sign_in: false,
+        };
+        let draft = Draft {
+            serial: 1,
+            target: None,
+            here: Vec::new(),
+            unread: None,
+            there: McpListReply {
+                servers: vec![listed],
+                ..Default::default()
+            },
+            sending: false,
+        };
+        let values = sent.iter().map(|n| McpValue {
+            server: "notes".into(),
+            name: header(n),
+            value: SecretWire::new("v"),
+        });
+        let args = McpSetArgs {
+            backend: "claude".into(),
+            servers: Vec::new(),
+            values: values.collect(),
+        };
+        !draft.may_lose_sign_in(&args).is_empty()
+    };
+    use McpServerState::{Connected, NeedsAuth};
+    assert!(asks(Connected, &["X-Team"], &["X-Team"]));
+    assert!(!asks(NeedsAuth, &["X-Team"], &["X-Team"]), "it has none");
+    assert!(!asks(Connected, &["X-Team"], &[]), "it is kept");
+    let own = ["authorization"];
+    assert!(!asks(Connected, &own, &own), "its key is its way in");
 }
 
 /// Arguments the program prints in one line are looked at before they go: what was read can be taken as

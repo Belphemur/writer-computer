@@ -20,6 +20,7 @@ import { phaseLabel, withStartProgress } from "../lib/start-progress";
 import { useByKey } from "../lib/state";
 import { BUTTON, LINK } from "../lib/ui";
 import { useUnusedContexts } from "../hooks/use-server-work";
+import { mcpAskSeen, useAskedMcp } from "../stores/asked-step-store";
 import { contextSettled, serverFailures, serverPhases } from "../stores/server-work-store";
 import { ConnectServerDialog } from "./connect-dialog";
 import { HostSecrets } from "./host-secrets";
@@ -291,6 +292,15 @@ export function ServerSection() {
     await read(true);
     stoppingSetups.set(context, null);
   };
+
+  // "Sign in" in the pane of a chat that a server runs. A dialog that is open stays: it can be a setup.
+  const askedMcp = useAskedMcp((s) => s.hostId);
+  useEffect(() => {
+    if (askedMcp === null || hosts === null) return;
+    mcpAskSeen();
+    const host = hosts.find((h) => h.id === askedMcp);
+    if (host) setDialog((was) => was ?? { kind: "setup", host, step: MCP_STEP });
+  }, [askedMcp, hosts]);
 
   const closeDialog = () => {
     setDialog(null);

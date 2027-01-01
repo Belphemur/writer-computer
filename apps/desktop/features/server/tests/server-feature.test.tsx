@@ -25,6 +25,7 @@ const ipc = vi.hoisted(() => ({
   mcpEnter: vi.fn(),
   mcpSend: vi.fn(),
   mcpClose: vi.fn(),
+  listenMcpSignIn: vi.fn(),
   testConnection: vi.fn(),
   hostInfo: vi.fn(),
   pair: vi.fn(),
@@ -108,6 +109,7 @@ import manifest from "../feature.json";
 import server from "../web";
 import { gatewayQueue } from "../web/components/gateway-step";
 import { ServerSection } from "../web/components/server-section";
+import { askForMcp, useAskedMcp } from "../web/stores/asked-step-store";
 import { ServerSetupDialog } from "../web/components/setup-dialog";
 import { gatewaySummary } from "../web/lib/host-summary";
 import { serverFailures, serverPhases, useServerWork } from "../web/stores/server-work-store";
@@ -157,6 +159,7 @@ beforeEach(() => {
     unchecked: null,
   });
   ipc.mcpClose.mockResolvedValue(null);
+  ipc.listenMcpSignIn.mockResolvedValue(() => {});
   ipc.hostsList.mockResolvedValue([]);
   ipc.setups.mockResolvedValue([]);
   ipc.dockerInfo.mockResolvedValue({ found: false, contexts: [] });
@@ -2562,6 +2565,20 @@ describe("server feature", () => {
       ["h1", "opencode"],
     ]);
     expect(at("[data-test=server-mcp-claude]")!.textContent).toContain("No MCP servers.");
+  });
+
+  it("opens them when the pane asks for a server's sign-in, over no dialog that is open", async () => {
+    ipc.hostInfo.mockResolvedValue({ agents: [], features: [], vault: "v", version: "1" });
+    // asked for before the page is there
+    askForMcp("h1");
+    await showHost();
+    expect(at("[data-test=server-setup-step]")!.textContent).toBe("MCP servers");
+    expect(ipc.mcpRead.mock.calls).toEqual([["h1", "claude"]]);
+    expect(useAskedMcp.getState().hostId).toBeNull();
+    await act(async () => askForMcp("h1"));
+    expect(ipc.mcpRead).toHaveBeenCalledTimes(1);
+    await act(async () => askForMcp("another"));
+    expect(useAskedMcp.getState().hostId).toBeNull();
   });
 
   it("says in the MCP servers of a server that it did not answer, and asks again", async () => {

@@ -1,6 +1,6 @@
 //! The server feature's typed IPC surface: its one command list and the TypeScript exporter.
 use super::{
-    commands, connections, followed_cards, followed_send, git_setup, login, mcp_setup,
+    commands, connections, followed_cards, followed_send, git_setup, login, mcp_setup, mcp_signin,
     remote_setup, secret_send, update,
 };
 use tauri::{Runtime, Wry};
@@ -18,6 +18,7 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .typ::<remote_setup::RemoteProgress>()
         .typ::<login::LoginOutput>()
         .typ::<login::LoginFinished>()
+        .typ::<mcp_signin::McpSignInChanged>()
         .typ::<connections::FollowEventPayload>()
         .typ::<connections::FollowResyncPayload>()
         .typ::<connections::ConnectionStatusPayload>()
@@ -49,6 +50,9 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             mcp_setup::server_mcp_enter::<Wry>,
             mcp_setup::server_mcp_send::<Wry>,
             mcp_setup::server_mcp_close::<Wry>,
+            mcp_signin::server_mcp_sign_in::<Wry>,
+            mcp_signin::server_mcp_sign_in_answer::<Wry>,
+            mcp_signin::server_mcp_sign_in_cancel::<Wry>,
             commands::server_forward_login::<Wry>,
             commands::server_login_start::<Wry>,
             commands::server_login_input::<Wry>,

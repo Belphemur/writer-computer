@@ -9,13 +9,21 @@
 //! paired. A server that is off is switched off before it can be started, and one that is on is switched
 //! on after the list is there.
 //!
-//! Neither command answers a value, an argument or what follows the host in an address, and the log has
-//! counts only. Only this channel has them: no tool, `writer` command or room sets a server.
+//! `mcp.auth.start`, `mcp.auth.finish` and `mcp.auth.cancel` are a sign-in to one of them, whose page is
+//! on the desktop: the address it opens goes one way and the address its browser ends on the other, as
+//! they are (`agent::mcp_auth`). Both are [`SecretWire`]s: one has a state in it, the other a code. What
+//! comes of it stays with the agent's own program here; no command has a field for a token.
+//!
+//! No command answers a value, an argument or what follows the host in an address of a server, and the
+//! log has counts only. Only this channel has them: no tool, `writer` command or room sets a server.
 
-use super::commands::{blocking, call_data_dir, call_device_id, over_after, store_unavailable};
+use super::commands::{
+    blocking, call_data_dir, call_device_id, over_after, store_unavailable, EmptyReply,
+};
 use super::protocol::SecretWire;
 use crate::agent::backend::{with_ctx, Backend};
 use crate::agent::events::{McpServerStatus, McpState};
+use crate::agent::mcp_auth::{may_be_plain, Attempts, Failure, SignInAsk};
 use crate::agent::mcp_menu::{SwitchSpec, Switches};
 use crate::agent::mcp_servers::{
     self, McpServerDef, McpTransport, Refused, SecretRef, SentValue, Store,
@@ -39,6 +47,9 @@ use std::time::{Duration, Instant};
 pub const LIST_TIMEOUT: Duration = Duration::from_secs(60);
 /// The store can be slow, and the process that has the old values is ended.
 pub const SET_TIMEOUT: Duration = Duration::from_secs(30);
+/// The agent's program starts, connects to its servers and asks one of them; and the other way round.
+pub const AUTH_TIMEOUT: Duration = Duration::from_secs(60);
+pub const AUTH_CANCEL_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -90,6 +101,9 @@ pub struct McpListedServer {
     /// The names of the values it has here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stored: Vec<SecretRef>,
+    /// The way into it is a sign-in, which can be made again while it works.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub sign_in: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
@@ -123,6 +137,59 @@ pub struct McpSetArgs {
     pub servers: Vec<McpServerDef>,
     #[serde(default)]
     pub values: Vec<McpValue>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpAuthStartArgs {
+    pub backend: String,
+    pub server: String,
+    /// A free port of the desktop, for an agent that is told where its page comes back to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    /// Go on though the server is connected and its sign-in is lost by it ([`ErrorCode::Conflict`]
+    /// answers a call that does not say so).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub again: bool,
+}
+
+/// Where the page comes back to: an address of the computer the browser is on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpRedirect {
+    pub host: String,
+    pub port: u16,
+    pub path: String,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct McpAuthStartReply {
+    pub attempt: String,
+    /// To open as it is.
+    pub url: SecretWire,
+    pub redirect: McpRedirect,
+    /// In how many seconds it is over: the two clocks can differ.
+    pub expires: u64,
+}
+
+/// The address does not print.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpAuthFinishArgs {
+    pub attempt: String,
+    /// The whole address the browser ended on. [`ErrorCode::InvalidArgs`]: it is of another sign-in, or
+    /// an answer is being looked at, and this one waits on.
+    pub callback: SecretWire,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpAuthFinishReply {
+    pub state: McpServerState,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct McpAuthCancelArgs {
+    pub attempt: String,
 }
 
 /// The backend of a call, and what this server needs to serve it.
@@ -172,13 +239,14 @@ impl<'a> Target<'a> {
             return Ok(Vec::new());
         };
         let (cache, ops) = (self.sessions.mcp(), self.backend.ops());
-        if !(refresh && ops.mcp_list_has_given()) {
+        if !(refresh && ops.mcp_can_check()) {
             return Ok(cache.snapshot(self.backend.id, &root).servers);
         }
         let read = || {
             let (host, sessions) = (&*self.host, &*self.sessions);
             with_ctx(host, sessions, &self.backend, SERVE_LABEL, &root, |ctx| {
-                ops.mcp_list(ctx, &*sessions.probe())
+                let given = || sessions.given_servers(SERVE_LABEL, &self.backend);
+                ops.mcp_check(ctx, &given, &*sessions.probe())
             })
             .unwrap_or_else(|| Err("program not found".into()))
         };
@@ -218,11 +286,12 @@ impl<'a> Target<'a> {
                 reason: why,
                 stored: mcp_servers::stored(self.secrets, self.backend.id, def)
                     .map_err(|_| store_unavailable())?,
+                sign_in: store.has_sign_in(self.backend.id, def),
             })
         });
         Ok(McpListReply {
             servers: listed.collect::<Result<_, IpcError>>()?,
-            can_check: self.backend.ops().mcp_list_has_given(),
+            can_check: self.backend.ops().mcp_can_check(),
             damaged,
             error,
         })
@@ -355,6 +424,7 @@ pub(crate) fn set(
     }
     let switched = target.write_switches(&switches.after);
     // whatever came of the switches: no process keeps what was replaced
+    target.sessions.mcp_auth().clear(Some(id));
     target.backend.ops().mcp_replaced(SERVE_LABEL);
     target.sessions.mcp().forget(id, &of_lists);
     target.sessions.mcp_switched(id);
@@ -363,6 +433,128 @@ pub(crate) fn set(
         IpcError::new(ErrorCode::Internal, text)
     })?;
     target.list(false)
+}
+
+/// A sign-in that does not go on, for the desktop.
+fn no_sign_in(why: Failure) -> IpcError {
+    let code = match why {
+        // the one a desktop asks the person about
+        Failure::Connected => ErrorCode::Conflict,
+        Failure::OtherAddress | Failure::Busy => ErrorCode::InvalidArgs,
+        Failure::Over | Failure::NotThere => ErrorCode::NotFound,
+        Failure::NoAnswer => ErrorCode::Timeout,
+        _ => ErrorCode::Unavailable,
+    };
+    IpcError::new(code, why.text())
+}
+
+impl Target<'_> {
+    /// The server `name` of the list, if a chat that starts now has it and it can have a sign-in.
+    fn to_sign_in(&self, name: &str) -> Result<McpServerDef, Failure> {
+        let store = self.store().map_err(|_| Failure::NotThere)?;
+        let listed = mcp_servers::list(&store.data_dir, self.backend.id);
+        let listed = listed.ok().flatten().unwrap_or_default();
+        let def = listed.into_iter().find(|d| d.name == name);
+        let on = Switches::new(&self.spec, self.switched()).on(name);
+        let runs = |d: &McpServerDef| on && store.unavailable(self.backend.id, d).is_none();
+        let def = def.filter(runs).ok_or(Failure::NotThere)?;
+        def.takes_sign_in().then_some(def).ok_or(Failure::NoSignIn)
+    }
+}
+
+/// Starts a sign-in, in place of one that waits for the same server. `over` is asked once it is there:
+/// a desktop that is gone answers none.
+pub(crate) fn auth_start(
+    host: &dyn Host,
+    args: &McpAuthStartArgs,
+    over: &dyn Fn() -> Option<IpcError>,
+) -> Result<McpAuthStartReply, IpcError> {
+    let target = Target::of(host, &args.backend)?;
+    let (sessions, backend) = (&*target.sessions, &*target.backend);
+    let root = target.host.workspace_root(SERVE_LABEL);
+    let root = root.ok_or_else(|| no_sign_in(Failure::NotThere))?;
+    let given = || sessions.given_servers(SERVE_LABEL, backend);
+    let scope = sessions.spawner();
+    let of = (backend.id, args.server.as_str());
+    // first, so that a start that cannot be ends no other one
+    let def = target.to_sign_in(&args.server).map_err(no_sign_in)?;
+    let plain = may_be_plain(def.address.as_deref());
+    let offer = sessions
+        .mcp_auth()
+        .start(of, plain, scope.token(), |cancel| {
+            // again, once the attempt is there: a list that comes from now on ends it
+            let def = target.to_sign_in(&args.server)?;
+            let ask = SignInAsk {
+                def: &def,
+                port: args.port,
+                again: args.again,
+                given: &given,
+                cancel,
+            };
+            with_ctx(
+                &*target.host,
+                sessions,
+                backend,
+                SERVE_LABEL,
+                &root,
+                |ctx| backend.ops().mcp_auth_start(ctx, &ask),
+            )
+            .unwrap_or(Err(Failure::NoAnswer.into()))
+        });
+    let (lost, state) = match &offer {
+        Ok(offer) => (offer.lost, McpState::NeedsAuth),
+        Err(none) => (none.lost, McpState::Unknown),
+    };
+    if lost {
+        // also when nobody finishes the new one
+        sessions.mcp_seen(backend.id, &root, &args.server, state);
+    }
+    let offer = offer.map_err(|none| no_sign_in(none.why))?;
+    if let Some(why) = over() {
+        sessions.mcp_auth().cancel(&offer.attempt);
+        return Err(why);
+    }
+    Ok(McpAuthStartReply {
+        attempt: offer.attempt,
+        url: SecretWire::new(offer.url),
+        redirect: McpRedirect {
+            host: offer.redirect.host,
+            port: offer.redirect.port,
+            path: offer.redirect.path,
+        },
+        expires: offer.lives.as_secs(),
+    })
+}
+
+/// Hands on the address the browser ended on, once it is known to be of this sign-in and the desktop
+/// is still paired. What is known of the server then says so, and its chats connect to it.
+pub(crate) fn auth_finish(
+    host: &dyn Host,
+    args: &McpAuthFinishArgs,
+    over: &dyn Fn() -> Option<IpcError>,
+) -> Result<McpAuthFinishReply, IpcError> {
+    let sessions = sign_ins(host)?;
+    if let Some(why) = over() {
+        return Err(why);
+    }
+    let attempts: &Attempts = sessions.mcp_auth();
+    let done = attempts.finish(&args.attempt, args.callback.expose());
+    let done = done.map_err(no_sign_in)?;
+    let root = host
+        .feature_host()
+        .and_then(|h| h.workspace_root(SERVE_LABEL));
+    if let Some(root) = root {
+        sessions.mcp_signed_in(&done.backend, &root, &done.server, done.state);
+    }
+    log::info!(target: "agent", "mcp server signed in");
+    Ok(McpAuthFinishReply {
+        state: done.state.into(),
+    })
+}
+
+fn sign_ins(host: &dyn Host) -> Result<Arc<AgentSessions>, IpcError> {
+    let sessions = host.control_chat_sessions();
+    sessions.ok_or_else(|| no_sign_in(Failure::Over))
 }
 
 pub struct McpListCmd;
@@ -411,6 +603,79 @@ impl Rpc for McpSetCmd {
     }
 }
 
+pub struct McpAuthStartCmd;
+
+impl Rpc for McpAuthStartCmd {
+    type Args = McpAuthStartArgs;
+    type Reply = McpAuthStartReply;
+
+    fn name(&self) -> &'static str {
+        "mcp.auth.start"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: McpAuthStartArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        let began = Instant::now();
+        Box::pin(blocking(move || {
+            let (data_dir, device) = (call_data_dir(&ctx)?, call_device_id(&ctx));
+            auth_start(&*ctx.host, &args, &|| {
+                over_after(began, AUTH_TIMEOUT, &data_dir, &device)
+            })
+        }))
+    }
+}
+
+pub struct McpAuthFinishCmd;
+
+impl Rpc for McpAuthFinishCmd {
+    type Args = McpAuthFinishArgs;
+    type Reply = McpAuthFinishReply;
+
+    fn name(&self) -> &'static str {
+        "mcp.auth.finish"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: McpAuthFinishArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        let began = Instant::now();
+        Box::pin(blocking(move || {
+            let (data_dir, device) = (call_data_dir(&ctx)?, call_device_id(&ctx));
+            auth_finish(&*ctx.host, &args, &|| {
+                over_after(began, AUTH_TIMEOUT, &data_dir, &device)
+            })
+        }))
+    }
+}
+
+pub struct McpAuthCancelCmd;
+
+impl Rpc for McpAuthCancelCmd {
+    type Args = McpAuthCancelArgs;
+    type Reply = EmptyReply;
+
+    fn name(&self) -> &'static str {
+        "mcp.auth.cancel"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: McpAuthCancelArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        // never too late and from no desktop too many: it only ends what nobody else can name
+        Box::pin(blocking(move || {
+            sign_ins(&*ctx.host)?.mcp_auth().cancel(&args.attempt);
+            Ok(EmptyReply {})
+        }))
+    }
+}
+
 const fn descriptor(timeout: Duration) -> CommandDescriptor {
     CommandDescriptor {
         vault: VaultRule::MustBeOpen,
@@ -423,3 +688,9 @@ const fn descriptor(timeout: Duration) -> CommandDescriptor {
 pub(super) static MCP_LIST: Adapted<McpListCmd> =
     Adapted::new(McpListCmd, descriptor(LIST_TIMEOUT));
 pub(super) static MCP_SET: Adapted<McpSetCmd> = Adapted::new(McpSetCmd, descriptor(SET_TIMEOUT));
+pub(super) static MCP_AUTH_START: Adapted<McpAuthStartCmd> =
+    Adapted::new(McpAuthStartCmd, descriptor(AUTH_TIMEOUT));
+pub(super) static MCP_AUTH_FINISH: Adapted<McpAuthFinishCmd> =
+    Adapted::new(McpAuthFinishCmd, descriptor(AUTH_TIMEOUT));
+pub(super) static MCP_AUTH_CANCEL: Adapted<McpAuthCancelCmd> =
+    Adapted::new(McpAuthCancelCmd, descriptor(AUTH_CANCEL_TIMEOUT));

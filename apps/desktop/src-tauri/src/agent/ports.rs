@@ -568,15 +568,22 @@ impl ApprovalsPort for NoApprovals {}
 /// started with them: read at each start, so a list sent since counts. Blocking.
 pub trait McpServersPort: Send + Sync {
     /// The launch for `backend`'s servers that are `on`; `None`: there are none, or the backend takes
-    /// none at the start of a process. The values are in the variables, for that process only.
+    /// none at the start of a process.
     fn launch(
         &self,
         _backend: &super::backend::Backend,
         _on: &dyn Fn(&str) -> bool,
-    ) -> Option<(super::mcp_wiring::Launch, Vec<(String, String)>)> {
-        None
+    ) -> Result<Option<GivenServers>, NotGiven> {
+        Ok(None)
     }
 }
+
+/// How a process is handed its servers, and the variables with their values, for that process only.
+pub type GivenServers = (super::mcp_wiring::Launch, Vec<(String, String)>);
+
+/// There are servers, and they cannot be handed to a process: their file could not be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotGiven;
 
 /// Default [`McpServersPort`]: the desktop's, whose programs have the user's own servers.
 struct OwnServers;

@@ -147,6 +147,8 @@ export interface AgentRemoteChat<E = RemoteFollowEvent> {
   picture(chatId: string, path: string): Promise<string | null>;
   /** Open the window where the user types the value of a secret a card wants. */
   enterSecret(name: string): Promise<void>;
+  /** Show where the owner's agents are signed in to their MCP servers. Absent: not from here. */
+  signInToMcp?(): void;
   /** Route a chat action (rename, pin, unpin, archive, unarchive, delete, stop) to the owner. */
   action(chatId: string, action: string, title?: string): Promise<RemoteActionReply>;
   /** Take the chat over from its owner (becomes editable here); `requestId` is the host
