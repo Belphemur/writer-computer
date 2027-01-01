@@ -79,10 +79,8 @@ fn the_one_tool_is_a_read_that_asks_by_its_network_arguments() {
         .map(|p| p.name)
         .collect();
     assert_eq!(verbatim, ["code"]);
-    // always listed where scripts run, and its description says what the network is
-    let data = tempfile::tempdir().unwrap();
-    let env = crate::cli::Env::for_tests(Some(data.path().to_path_buf()));
-    assert_eq!(spec.gate.unwrap()(&env), None);
+    // always listed, and its description says what the network is
+    assert!(spec.gate.is_none());
     assert!(spec.note.is_some());
 }
 
@@ -3930,7 +3928,7 @@ mod secrets {
                 seccomp: None,
             })
         }
-        fn layer(&self) -> crate::pysandbox::Layer {
+        fn layer(&self, _: &Path) -> crate::pysandbox::Layer {
             crate::pysandbox::Layer::Overlay
         }
         fn overlay_usable(&self, _: &crate::pysandbox::Overlay) -> bool {

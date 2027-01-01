@@ -1056,6 +1056,7 @@ fn the_commands_served_on_the_token_alone_are_the_ones_the_adr_lists() {
             "excalidraw:preview",
             "git:resolve",
             "git:sync",
+            "git:tool",
             "open",
             "reveal",
             "status",

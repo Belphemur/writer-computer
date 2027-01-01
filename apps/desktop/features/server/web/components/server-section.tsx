@@ -13,6 +13,7 @@ import {
   confinementSummary,
   gatewaySummary,
   hostTrouble,
+  pythonSummary,
   TONE_CLASS,
 } from "../lib/host-summary";
 import { phaseLabel, withStartProgress } from "../lib/start-progress";
@@ -113,6 +114,7 @@ export function ServerSection() {
             vault: null,
             error: errorMessage(e),
             confinement: null,
+            python: null,
             safeMode: false,
             crashDisabled: [],
           }),
@@ -332,6 +334,14 @@ export function ServerSection() {
                         data-server-confinement={h.id}
                       >
                         {confinementSummary(check.confinement)}
+                      </div>
+                    )}
+                    {connected && check.python && (
+                      <div
+                        className="text-[12px] text-[var(--text-muted)]"
+                        data-server-python={h.id}
+                      >
+                        {pythonSummary(check.python)}
                       </div>
                     )}
                     {trouble && (

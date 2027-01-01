@@ -92,15 +92,6 @@ pub fn interpreter_runs(python: &Path, spawner: Option<&crate::features::scope::
     if cfg!(target_os = "macos") && python == Path::new("/usr/bin/python3") && !developer_python() {
         return false;
     }
-    let mut cmd = std::process::Command::new(python);
-    // the one cleaning of a child's environment, then none of it: the check needs no variable
-    crate::host_env::apply(&mut cmd);
-    cmd.args(["-I", "-c", "pass"])
-        .env_clear()
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null());
-    let opts = crate::process_run::RunOptions::new(std::time::Duration::from_secs(10));
     let detached;
     let spawner = match spawner {
         Some(s) => s,
@@ -109,6 +100,15 @@ pub fn interpreter_runs(python: &Path, spawner: Option<&crate::features::scope::
             &detached
         }
     };
+    let mut cmd = spawner.command(python);
+    // the one cleaning of a child's environment, then none of it: the check needs no variable
+    crate::host_env::apply(&mut cmd);
+    cmd.args(["-I", "-c", "pass"])
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    let opts = crate::process_run::RunOptions::new(std::time::Duration::from_secs(10));
     let ok = crate::process_run::run(spawner, cmd, &opts).is_ok_and(|out| out.ok());
     if ok {
         if let Ok(mut r) = ran.lock() {

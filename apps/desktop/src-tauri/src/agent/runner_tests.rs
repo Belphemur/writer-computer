@@ -10642,6 +10642,79 @@ fn gateway_policy_asks_for_shell_calls_in_the_claude_hook_when_approvals_are_on(
     assert_eq!(hook_output(&reply)["permissionDecision"], "deny");
 }
 
+/// In auto a shell command of a host chat follows the gate alone, whatever the approvals setting: a
+/// refused one is refused, and Writer's hook says nothing of the others, which leaves them to the
+/// CLI's own auto mode, as on the desktop.
+#[test]
+fn a_host_chats_shell_command_in_auto_is_refused_by_the_gate_or_runs() {
+    let auto = super::events::AgentPermissionMode::Auto;
+    for approvals in [true, false] {
+        for (command, denied) in [
+            ("ls", false),
+            ("make all", false),
+            ("cat /data/writer/secrets.json", true),
+            ("echo x > .git/config", true),
+        ] {
+            let (_h, reply) = hook_round_host(auto, approvals, |call| {
+                call["request"]["input"]["tool_input"]["command"] = command.into();
+            });
+            let reply = reply.expect("a reply");
+            if denied {
+                assert_eq!(
+                    hook_output(&reply)["permissionDecision"],
+                    "deny",
+                    "{command}"
+                );
+                continue;
+            }
+            let said = &reply["response"]["response"];
+            let decision = &said["hookSpecificOutput"]["permissionDecision"];
+            assert!(
+                decision.is_null() || decision == "allow",
+                "{command}: {reply}"
+            );
+        }
+    }
+}
+
+/// The same where the CLI asks after the hook (its auto mode was not sure): the gate answers, and no
+/// card opens, whatever the approvals setting.
+#[test]
+fn a_host_chats_shell_command_the_cli_asks_about_in_auto_runs_with_no_card() {
+    for approvals in [true, false] {
+        let mut h = Harness::new(&["permission-allow"], "normal");
+        h.sessions
+            .ports()
+            .set_shell_gate(Arc::new(GatewayTestGate { approvals }));
+        let mut p = h.params(CHAT, "w", None);
+        p.cli_dir = Some(h.launcher());
+        p.origin = super::session::SessionOrigin::HostGateway;
+        p.request.settings.permission_mode = super::events::AgentPermissionMode::Auto;
+        h.sessions.start(p).unwrap();
+        h.send(CHAT, "run it");
+        // the fixture's first ask is a file write, which the gate says nothing about
+        let asked = h.next(CHAT, "the write's card", |e| {
+            matches!(e, AgentEvent::PermissionRequest { .. })
+        });
+        let AgentEvent::PermissionRequest {
+            request_id, tool, ..
+        } = asked
+        else {
+            unreachable!()
+        };
+        assert_eq!(tool, "Write");
+        let allow = PermissionDecision::Allow;
+        h.sessions
+            .permission("w", CHAT, &request_id, allow, None, None, None)
+            .unwrap();
+        // its second is the shell command: nobody answers it here, and the turn ends
+        assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+        let stdin = h.log("stdin.log");
+        assert_eq!(stdin.matches("control_response").count(), 2, "{stdin}");
+        assert!(!stdin.contains("\"deny\""), "{stdin}");
+    }
+}
+
 /// The vault's configuration stays out of reach of a host chat in every permission mode: the CLI
 /// asks Writer's hook before each edit, also where the mode itself would let the edit through.
 #[test]

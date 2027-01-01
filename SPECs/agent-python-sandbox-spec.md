@@ -159,6 +159,16 @@ The same run (`pysandbox::run`, `Request`, `Context`, `Report`, the toolchain ch
 
 Sandbox: macOS `sandbox-exec`; Linux `bwrap` (every run that is not an install also gets `--remount-ro /`, after the last mount operation), else Landlock (`pysandbox/landlock_sandbox.rs`: reads the system, the interpreter and the environment, writes the run folder and `/dev/null`; the ruleset must be `FullyEnforced`, so Linux 6.2 or newer; an offline run adds a seccomp filter that fails `socket()`, x86_64 and aarch64). None working: the tool refuses with each reason. No unsandboxed setting.
 
+## On a Writer server (phase 15, [ADR 2026-12-31](../docs/decisions/2026-12-31-give-every-agent-on-a-server-all-of-writers-tools-over-the-desktops-own-route.md))
+
+The same engine, sandbox and tools. What differs:
+
+- **An agent's online run is refused until its card can be shown there** (phase 15, lane 3), as is one with a secret or a home folder: the approval is the desktop's, in every mode, and a host's cards port has no card of a run (`NO_CARDS_TEXT`). What follows is what the sandbox can do.
+- **Which sandbox** is the container's doing. With the three security options of `ContainerRun` and `packaging/docker/compose.yaml` it is bubblewrap, online and offline; with Docker's defaults Landlock, offline only. `pysandbox/mode.rs` words it once ("online and offline", "offline only: <why>", "not available: <why>") for `host.info`, Settings > Server and the log; a refused run says the same reason.
+- **Where a run stands.** An agent of a server is itself confined (`agent_confinement.rs`). A chat's run is started by the host and held by its own sandbox instead (`Spawner::for_own_sandbox`), which shows it less. So is one that `writer run_python` in an agent's shell asks for: on a server that command never runs a script itself, as it is in the agents' confinement, where the script's sandbox may not start. An install, which may read the whole disk, is shown none of the server's protected folders (`Reads::Everything { but }`, `SpawnIdentity::rule.protected`) but the ones it writes.Offline runs reach no socket at all.
+- **Folders.** A run's layers are on the data volume, where the overlay is tried first (`Sandbox::layer`): one does not work on the container's own `/tmp`.
+- **Checked** by `packaging/docker/verify-container.sh`: a script with a network and without, in the image with the desktop's options (`--sandbox <image>`, also in CI), and `writer run_python` in the running server.
+
 ## Agent guidance (ADR 2026-12-01)
 
 Telling the agent is not left to the tool's summary: the feature answers `Feature::agent_guidance` (`features/python/rust/guidance.rs`), delivered by the core to the Writer system block, the MCP `initialize` `instructions` and each backend's shell deny (`SPECs/native-agent-spec.md` 4.5.1 "Agent guidance"; OpenCode: `SPECs/opencode-backend-spec.md` section 8). Only while `run_python` can run (a sandbox, `pysandbox::host`, probed once and cached when found, and a runtime, `pysandbox::runtime_found`: uv or python3, looked up by the caller's finder: the app's login-shell lookup, the `writer mcp` process's own PATH, so `initialize` starts no login shell), the feature on and Writer's MCP server handed over; otherwise no instruction and no deny.

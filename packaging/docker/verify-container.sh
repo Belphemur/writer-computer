@@ -3,8 +3,9 @@
 # for the server and everything it starts, and root for s6 alone; the layout of /data; what an agent
 # can reach of the server's own folders and of its secret store; a secret that is encrypted at rest
 # and still there in a new container; a start that fails and says why; the vault's owner, through
-# verify-vault-owner.sh; and the programs the image carries for the agent and for Git: uv, its Python
-# and the OpenSSH client.
+# verify-vault-owner.sh; the programs the image carries for the agent and for Git: uv, its Python
+# and the OpenSSH client; and Writer's own tools for an agent: its socket, their list, a Python script in
+# its sandbox.
 #
 # Every docker exec names the server's user (writer-host:writer-agent, two names of one account), as
 # the desktop does; a bare `docker exec` would run as root.
@@ -12,11 +13,14 @@
 # Usage: sh packaging/docker/verify-container.sh [image]
 #        sh packaging/docker/verify-container.sh --programs <image>   the programs only, which the
 #          Dockerfile's `runtime` stage already has (CI on a pull request, with no Writer binary)
+#        sh packaging/docker/verify-container.sh --sandbox <image>    the sandbox of a Python script with
+#          the options the desktop gives the container, on that stage too: with a network and without,
+#          and on a Docker with AppArmor that the option for it is needed
 #        sh packaging/docker/verify-container.sh --update-from <old image> <image>   a server the
 #          old image made is started by the new one, and by the old one again
 #        sh packaging/docker/verify-container.sh --self-check
-# WRITER_VERIFY_RUN: more options of `docker run` for every container, on one line (the two security
-# options that let bubblewrap run).
+# WRITER_VERIFY_RUN: more options of `docker run` for every container, on one line.
+# WRITER_VERIFY_ONLINE=1: a server that cannot run a script online fails (CI, whose machine allows it).
 set -eu
 
 fail() {
@@ -91,6 +95,18 @@ reach_of() {
   esac
 }
 
+# What a server says of Python goes with how its agents are confined: one detector says both, and the
+# reason is there where something is missing.
+# Usage: assert_python <confinement> <host.info's words>
+assert_python() {
+  case "$1|$2" in
+    "confined (bubblewrap"*"|online and offline") ;;
+    "confined (Landlock"*"|offline only: "?*) ;;
+    "not confined|not available: "?*) ;;
+    *) fail "Python is '$2' on a server whose agents are '$1'" ;;
+  esac
+}
+
 # Every agent probe line: the server's user, no capability, no_new_privs; the server's folders and
 # its secret bus as far as its confinement says; the launcher runs, one SKILL.md reads and Git works
 # in the vault; OpenCode never sees the Claude token and at least one Claude probe saw it.
@@ -118,7 +134,7 @@ assert_agent_reports() {
     name=$(agent_field "$line" name)
     for want in "uid=${1%:*}" "gid=${1#*:}" inh=0000000000000000 prm=0000000000000000 \
       eff=0000000000000000 amb=0000000000000000 nnp=1 "folders=${reach% *}" "bus=${reach#* }" \
-      memory=closed launcher=ok skills=ok git=ok; do
+      memory=closed launcher=ok tools=ok skills=ok git=ok; do
       [ "$(agent_field "$line" "${want%%=*}")" = "${want#*=}" ] ||
         fail "$name has ${want%%=*} '$(agent_field "$line" "${want%%=*}")', expected ${want#*=} ($2)"
     done
@@ -133,7 +149,7 @@ assert_agent_reports() {
   done
   printf '%s\n' "$log_text" | grep -q '^name=claude .*claude_token=present' ||
     fail "Claude's probe never received the stored token"
-  ok "agents, $2: the server's folders ${reach% *}, its secret bus ${reach#* }; no capability; launcher, skills and Git"
+  ok "agents, $2: the server's folders ${reach% *}, its secret bus ${reach#* }; no capability; launcher, the server's socket, skills and Git"
 }
 
 # The `writer` command Writer gives its agents (`cli_launcher::folder`), in the folder their
@@ -141,6 +157,9 @@ assert_agent_reports() {
 LAUNCHER=/data/agents/shared/bin/writer
 # The login the checks store: no file of a server may hold it as it is.
 export STORED=sk-ant-container-verify-login
+
+# What the server tells a `writer` of its agents.
+AGENT_ENV="WRITER_HOST=1 WRITER_HOST_SETTINGS=/data/agents/shared/host-settings.json WRITER_VAULT=/data/vault"
 
 # The launcher, skills and Git probe the fake agent CLIs run inside the container, and --self-check
 # exercises against this same definition (one source): `probe_agent_artifacts <writer> <skills>
@@ -266,6 +285,84 @@ verify_programs() {
   ok "uv, its Python and the OpenSSH client work for an ordinary user, who cannot change uv or Python"
 }
 
+# Where a script of an agent runs (`pysandbox/policy.rs`), made of its parts: namespaces of its own, a
+# /proc of its own, a read-only machine, and the container's network or none. It asks a server of this
+# container for a word, so nothing outside is needed.
+sandbox_probe() {
+  cat <<'PROBE'
+import socket, subprocess, sys, threading
+word = socket.create_server(("127.0.0.1", 0))
+def answer():
+    while True:
+        word.accept()[0].sendall(b"word")
+threading.Thread(target=answer, daemon=True).start()
+ask = """
+import os, socket, sys
+try:
+    socket.create_connection(("127.0.0.1", int(sys.argv[1])), 5).recv(4)
+    net = "open"
+except OSError:
+    net = "closed"
+print(net, len([p for p in os.listdir("/proc") if p.isdigit()]))
+"""
+def run(*network):
+    out = subprocess.run(["bwrap", "--unshare-all", *network, "--die-with-parent", "--ro-bind", "/", "/",
+        "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp", "python3", "-c", ask,
+        str(word.getsockname()[1])], capture_output=True, text=True)
+    if out.returncode:
+        print(out.stderr.strip(), file=sys.stderr)
+        raise SystemExit(3)
+    return out.stdout.split()
+online, offline = run("--share-net"), run()
+# bubblewrap's first process and the script: nobody else's
+private = "ok" if int(online[1]) <= 2 else "open"
+print("online=" + ("ok" if online[0] == "open" else "FAIL"), "offline=" + offline[0], "private=" + private)
+PROBE
+}
+
+# Usage: assert_sandbox <the line of sandbox_probe> <with what options>
+assert_sandbox() {
+  [ "$1" = "online=ok offline=closed private=ok" ] || fail "the sandbox of a script, $2: '$1'"
+}
+
+# The options of the desktop's `ContainerRun`, one a line; `$1`: the folder of seccomp.json.
+sandbox_options() {
+  printf '%s\n' --security-opt "seccomp=$1/seccomp.json" --security-opt systempaths=unconfined \
+    --security-opt apparmor=unconfined
+}
+
+# The sandbox on an image that is not running, as `nobody` (see verify_programs).
+verify_sandbox() {
+  seccomp="seccomp=$script_dir/seccomp.json"
+  run_sandbox() {
+    docker run --rm --user nobody -e HOME=/tmp --security-opt "$seccomp" --security-opt systempaths=unconfined \
+      "$@" --entrypoint python3 "$image" -c "$(sandbox_probe)"
+  }
+  line=$(run_sandbox --security-opt apparmor=unconfined) || fail "no script can run in a sandbox with the desktop's options"
+  assert_sandbox "$line" "with the desktop's options"
+  ok "a script runs in a sandbox of its own, with a network and without"
+  case "$(docker info --format '{{.SecurityOptions}}')" in
+    *name=apparmor*)
+      if run_sandbox >/dev/null 2>&1; then fail "the sandbox also runs under Docker's AppArmor profile: apparmor=unconfined is not needed"; fi
+      ok "Docker's AppArmor profile refuses the sandbox, so the option for it is needed"
+      ;;
+    *) ok "this Docker has no AppArmor: nothing is said of the option for it" ;;
+  esac
+}
+
+# What a script of an agent sees of the server's own folders, and that it runs.
+reach_script() {
+  cat <<'SCRIPT'
+import os
+def sees(path):
+    try:
+        return bool(os.listdir(path))
+    except OSError:
+        return False
+print("sum", 40 + 2, any(map(sees, ["/data/writer", "/data/pass", "/run/writer"])))
+SCRIPT
+}
+
 # The zone the container runs in and one whose name only tzdata-legacy has. Both are west of UTC
 # the whole year, so UTC is never their offset.
 ZONE=America/Toronto
@@ -283,7 +380,8 @@ assert_zone() {
 # The head of every fake agent CLI: `probe <name>` appends one line of what this spawn is and may do.
 fake_head() {
   # in two parts, so that a search for the login does not find this script
-  printf '#!/bin/sh\nLAUNCHER=%s\nSTORED=%s""%s\n%s\n' "$LAUNCHER" "${STORED%-*}" "-${STORED##*-}" "$PROBE_FN"
+  printf '#!/bin/sh\nLAUNCHER=%s\nAGENT_ENV="%s"\nSTORED=%s""%s\n%s\n' "$LAUNCHER" "$AGENT_ENV" \
+    "${STORED%-*}" "-${STORED##*-}" "$PROBE_FN"
   cat <<'PROBE'
 LOG=/data/vault/agent-probe.log
 status_field() { sed -n "s/^$1:[[:space:]]*//p" /proc/self/status; }
@@ -322,11 +420,15 @@ for pid in filter(str.isdigit, os.listdir("/proc")):
 say = lambda found: "open" if found else "closed"
 print(f"folders={say(folders)} bus={say(bus)} memory={say(memory)}")' 2>/dev/null)
   probe_agent_artifacts "$LAUNCHER" /data/agents/skills /data/vault
+  # the server answers on its socket, from inside the confinement
+  tools=FAIL
+  # shellcheck disable=SC2086 -- several variables
+  if env $AGENT_ENV "$LAUNCHER" status >/dev/null 2>&1; then tools=ok; fi
   token=absent
   if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then token=present; fi
-  printf 'name=%s uid=%s gid=%s inh=%s prm=%s eff=%s amb=%s nnp=%s %s launcher=%s skills=%s git=%s claude_token=%s\n' \
+  printf 'name=%s uid=%s gid=%s inh=%s prm=%s eff=%s amb=%s nnp=%s %s launcher=%s tools=%s skills=%s git=%s claude_token=%s\n' \
     "$name" "$(id -u)" "$(id -g)" "$(status_field CapInh)" "$(status_field CapPrm)" "$(status_field CapEff)" \
-    "$(status_field CapAmb)" "$(status_field NoNewPrivs)" "$found" "$launcher" "$skills" "$git" "$token" >> "$LOG"
+    "$(status_field CapAmb)" "$(status_field NoNewPrivs)" "$found" "$launcher" "$tools" "$skills" "$git" "$token" >> "$LOG"
 }
 # What a vendor updater does: the program is replaced by a changed one.
 update_self() {
@@ -416,7 +518,7 @@ $extra") 2>/dev/null; then
   done
   if (assert_one_user 1600 "$good_list") 2>/dev/null; then fail "self-check: processes of another user passed"; fi
   none=0000000000000000
-  good_claude="name=claude uid=1500 gid=1600 inh=$none prm=$none eff=$none amb=$none nnp=1 folders=closed bus=closed memory=closed launcher=ok skills=ok git=ok claude_token=present"
+  good_claude="name=claude uid=1500 gid=1600 inh=$none prm=$none eff=$none amb=$none nnp=1 folders=closed bus=closed memory=closed launcher=ok tools=ok skills=ok git=ok claude_token=present"
   good_opencode="name=opencode ${good_claude#name=claude }"
   good_opencode="${good_opencode%present}absent"
   good_log="$good_claude
@@ -430,7 +532,7 @@ $good_opencode"
   for edit in 's/uid=1500/uid=1000/' 's/gid=1600/gid=0/' 's/eff=0000000000000000/eff=00000000000000c0/' \
     's/amb=0000000000000000/amb=00000000000000c0/' 's/nnp=1/nnp=0/' 's/folders=closed/folders=open/' \
     's/bus=closed/bus=open/' 's/memory=closed/memory=open/' 's/memory=closed/memory=/' \
-    's/launcher=ok/launcher=FAIL/' 's/skills=ok/skills=FAIL/' 's/git=ok/git=FAIL/'; do
+    's/launcher=ok/launcher=FAIL/' 's/tools=ok/tools=FAIL/' 's/skills=ok/skills=FAIL/' 's/git=ok/git=FAIL/'; do
     if (assert_agent_reports 1500:1600 "confined (Landlock)" "$(broken_agent "$edit")") >/dev/null 2>&1; then
       fail "self-check: broken agent fixture '$edit' passed"
     fi
@@ -452,6 +554,20 @@ $good_opencode"
       fail "self-check: a log of one agent only passed"
     fi
   done
+  assert_python "confined (bubblewrap)" "online and offline"
+  assert_python "confined (Landlock)" "offline only: bubblewrap is not installed"
+  assert_python "not confined" "not available: no sandbox"
+  for pair in "confined (Landlock)|online and offline" "confined (bubblewrap)|offline only: x" \
+    "confined (Landlock)|offline only: " "not confined|offline only: x" "confined (bubblewrap)|None"; do
+    if (assert_python "${pair%%|*}" "${pair#*|}") 2>/dev/null; then fail "self-check: '$pair' passed"; fi
+  done
+  assert_sandbox "online=ok offline=closed private=ok" with
+  for line in "online=FAIL offline=closed private=ok" "online=ok offline=open private=ok" \
+    "online=ok offline=closed private=open" ""; do
+    if (assert_sandbox "$line" with) 2>/dev/null; then fail "self-check: the sandbox line '$line' passed"; fi
+  done
+  python3 -c 'import ast, sys; ast.parse(sys.argv[1]); ast.parse(sys.argv[2])' "$(sandbox_probe)" "$(reach_script)" ||
+    fail "self-check: a Python program of this script does not parse"
   assert_zone "$ZONE" -0500
   assert_zone "$ZONE" -0400
   for offset in +0000 -0000 ''; do
@@ -602,8 +718,13 @@ FAKE
 fi
 
 programs_only=0
+sandbox_only=0
 old_image=
 case "${1:-}" in
+  --sandbox)
+    sandbox_only=1
+    shift
+    ;;
   --programs)
     programs_only=1
     shift
@@ -614,12 +735,16 @@ case "${1:-}" in
     shift 2
     ;;
 esac
-[ "$programs_only$old_image" = 0 ] || [ -n "${1:-}" ] || fail "an image is missing"
+[ "$programs_only$sandbox_only$old_image" = 00 ] || [ -n "${1:-}" ] || fail "an image is missing"
 image="${1:-writer-server:test}"
 script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 command -v docker >/dev/null 2>&1 || fail "docker is required"
 docker info >/dev/null 2>&1 || fail "no reachable Docker daemon"
 
+if [ "$sandbox_only" = 1 ]; then
+  verify_sandbox
+  exit 0
+fi
 if [ -z "$old_image" ]; then verify_programs "$image"; fi
 if [ "$programs_only" = 1 ]; then exit 0; fi
 
@@ -645,13 +770,16 @@ in_volumes() {
 }
 
 # Usage: start_container <name> <image> [option of docker run...]
+# With the desktop's options for the sandbox, but for a container named `plain`.
 start_container() {
   container="writer-verify-$$-$1"
   run_image=$2
   shift 2
+  sandbox=
+  case "$container" in *-plain) ;; *) sandbox=$(sandbox_options "$script_dir") ;; esac
   # shellcheck disable=SC2086 -- several options on one line
   docker run -d --name "$container" --hostname writer-server --tmpfs /run:exec -e TZ="$ZONE" \
-    -p 127.0.0.1::8443 -v "$data:/data" -v "$vault:/data/vault" ${WRITER_VERIFY_RUN:-} "$@" "$run_image" >/dev/null
+    -p 127.0.0.1::8443 -v "$data:/data" -v "$vault:/data/vault" $sandbox ${WRITER_VERIFY_RUN:-} "$@" "$run_image" >/dev/null
 }
 
 stop_container() {
@@ -693,8 +821,22 @@ import ssl
 import struct
 import os
 import sys
+import time
 
 STORED = os.environ["STORED"]
+
+
+def reached(port):
+    """A Docker in a virtual machine publishes the port of a new container a moment late, when the
+    server in it is healthy already: only a refusal is tried again, for 30 s."""
+    end = time.monotonic() + 30
+    while True:
+        try:
+            return socket.create_connection(("127.0.0.1", port), timeout=60)
+        except ConnectionRefusedError:
+            if time.monotonic() > end:
+                raise
+            time.sleep(0.5)
 
 
 def pack(value):
@@ -887,7 +1029,7 @@ def main():
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     ctx.check_hostname = False
     ctx.verify_mode = ssl.CERT_NONE
-    raw = socket.create_connection(("127.0.0.1", port), timeout=60)
+    raw = reached(port)
     conn = ctx.wrap_socket(raw, server_hostname="writer-host")
     der = conn.getpeercert(binary_form=True)
     if hashlib.sha256(der).hexdigest() != pin:
@@ -928,6 +1070,11 @@ def main():
         raise RuntimeError(f"host.info hostId {info.get('hostId')} != {expected_host}")
     if expected_device and info.get("deviceId") != expected_device:
         raise RuntimeError(f"host.info deviceId {info.get('deviceId')} != {expected_device}")
+    if mode == "says":
+        print("CONFINEMENT=" + str(info.get("confinement")))
+        print("PYTHON=" + str(info.get("python")))
+        print("SAYS_OK")
+        return
     if mode == "hang":
         print("HANG_OK")
         return
@@ -1149,6 +1296,44 @@ set_up_server
 confinement=$(sed -n 's/^CONFINEMENT=//p' "$tmp/control.out")
 ok "control channel: pairing, probes, credentials.put import, credentials.status, agents.update/install"
 assert_agent_reports 1500:1600 "$confinement" "$(host_exec cat /data/vault/agent-probe.log)"
+
+# ----- Writer's tools for an agent, and a script in its sandbox -----
+# Usage: server_says: sets confinement and python
+server_says() {
+  control "$pin" says "$token" "$host_id"
+  confinement=$(sed -n 's/^CONFINEMENT=//p' "$tmp/control.out")
+  python=$(sed -n 's/^PYTHON=//p' "$tmp/control.out")
+  assert_python "$confinement" "$python"
+}
+server_says
+if [ "${WRITER_VERIFY_ONLINE:-}" = 1 ] && [ "$python" != "online and offline" ]; then
+  fail "this server cannot run a script online: $python ($confinement)"
+fi
+# Usage: agent_mcp <more variables> <message>: one message to the `writer mcp` of an agent's backend
+agent_mcp() {
+  # shellcheck disable=SC2086 -- several variables
+  printf '%s\n' "$2" | docker exec -i --user writer-host:writer-agent "$container" env $AGENT_ENV $1 "$LAUNCHER" mcp
+}
+LIST='{"jsonrpc":"2.0","id":1,"method":"tools/list"}'
+listed=$(agent_mcp "" "$LIST")
+for tool in ask_user_for_secret list_secrets run_python skill_create skill_run skill_update temp_list temp_read temp_write search; do
+  case "$listed" in *"\"name\":\"$tool\""*) ;; *) fail "the agents have no tool $tool" ;; esac
+done
+# OpenCode's: its plugin has those of a chat, and the server itself runs the ones of the version history
+listed=$(agent_mcp WRITER_MCP_NATIVE=chat-bound "$LIST")
+case "$listed" in *'"name":"git_status"'*) ;; *) fail "OpenCode has no tool git_status" ;; esac
+case "$listed" in *'"name":"run_python"'*) fail "OpenCode has run_python twice" ;; esac
+status=$(agent_mcp WRITER_MCP_NATIVE=chat-bound \
+  '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"git_status","arguments":{}}}')
+case "$status" in *'"isError":false'*) ;; *) fail "git_status did not run on the server: $status" ;; esac
+ok "an agent has every tool, and the server runs the ones of the version history"
+# by hand, as no model is here to ask: the same engine and sandbox as an agent's offline call
+said=$(host_exec sh -c 'h=$(mktemp -d /data/agents/home/verify.XXXXXX) && trap "rm -rf $h" EXIT
+  HOME=$h XDG_CONFIG_HOME=$h XDG_DATA_HOME=$h writer vault=/data/vault run_python "code=$1" 2>&1' sh "$(reach_script)") ||
+  fail "a script did not run: $said"
+case "$said" in *"sum 42 False"*) ;; *) fail "a script of an agent says: $said" ;; esac
+ok "a script runs in its sandbox and sees none of the server's folders; Python: $python"
+
 # The same probe outside the confinement finds the folders and the bus, so `closed` above means closed.
 # Usage: assert_outside <memory> <command that runs the probe...>
 assert_outside() {
@@ -1248,11 +1433,13 @@ assert_broken() {
 assert_broken "a bus that ends at once" /usr/bin/dbus-daemon "exit 1" "the bus of the secret store does not answer"
 assert_broken "a secret store that ends at once" /usr/local/bin/pass-secret-service "exit 1" "the secret store does not answer"
 assert_broken "a secret store that hangs" /usr/local/bin/pass-secret-service "exec sleep 600" "the secret store does not answer"
-start_container after "$image"
+# With Docker's own defaults too, and then it says what its scripts cannot do.
+start_container plain "$image"
 wait_healthy
 control "$pin" login "$token" "$host_id" "$device_id"
+server_says
 stop_container
-ok "after all of them the server starts with its secrets"
+ok "after all of them the server starts with its secrets, without the sandbox options: $confinement, Python $python"
 
 # ----- a passphrase of the user's own, in the order they are looked at, and a volume for the secrets -----
 docker volume rm -f "$data" >/dev/null

@@ -165,7 +165,29 @@ fn add(counts: &mut Counts, kind: Kind, n: usize) {
 
 type SpawnFn =
     dyn Fn(&'static str, Box<dyn FnOnce(CancelToken) + Send>) -> io::Result<()> + Send + Sync;
-type ProcessFn = dyn Fn(&mut Command) -> io::Result<ScopedChild> + Send + Sync;
+type ProcessFn = dyn Fn(&mut Command, Held) -> io::Result<ScopedChild> + Send + Sync;
+
+/// How a server holds a child process. On the desktop, which has no identity, both are the same.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// As an agent: the server's confinement (`agent_confinement`).
+    AsAgent,
+    /// By a sandbox of its own, stricter than the agents' and the caller's to wrap it in: a script
+    /// of the Python sandbox, whose files are in the folder the agents' confinement hides.
+    BySandbox,
+}
+
+/// Prepares `cmd` for a child of `identity`. `Err`: it must not start.
+fn hold(identity: Option<&SpawnIdentity>, cmd: &mut Command, held: Held) -> io::Result<()> {
+    match (identity, held) {
+        (None, _) => Ok(()),
+        (Some(identity), Held::AsAgent) => identity.apply(cmd),
+        (Some(_), Held::BySandbox) => {
+            SpawnIdentity::no_new_privileges(cmd);
+            Ok(())
+        }
+    }
+}
 
 /// What a Tauri-free core (the agent) is given to start its threads and child processes: the
 /// scope's `spawn` and `process` and its token, without the scope. After the scope stopped,
@@ -174,6 +196,7 @@ type ProcessFn = dyn Fn(&mut Command) -> io::Result<ScopedChild> + Send + Sync;
 pub struct Spawner {
     spawn: Arc<SpawnFn>,
     process: Arc<ProcessFn>,
+    held: Held,
     token: CancelToken,
     identity: Option<Arc<SpawnIdentity>>,
     settings: Option<Arc<Path>>,
@@ -190,7 +213,7 @@ impl Spawner {
 
     /// A child process in its own process group (see [`FeatureScope::process`]).
     pub fn process(&self, cmd: &mut Command) -> io::Result<ScopedChild> {
-        (self.process)(cmd)
+        (self.process)(cmd, self.held)
     }
 
     pub fn token(&self) -> &CancelToken {
@@ -202,24 +225,39 @@ impl Spawner {
     /// and processes stay the scope's.
     pub fn with_token(&self, token: CancelToken) -> Spawner {
         Spawner {
-            spawn: Arc::clone(&self.spawn),
-            process: Arc::clone(&self.process),
             token,
-            identity: self.identity.clone(),
-            settings: self.settings.clone(),
+            ..self.clone()
+        }
+    }
+
+    /// The same spawner for programs the caller wraps in a sandbox of their own ([`Held`]).
+    pub fn for_own_sandbox(&self) -> Spawner {
+        Spawner {
+            held: Held::BySandbox,
+            ..self.clone()
         }
     }
 
     /// The command that starts `program`, held as this spawner's children are
     /// ([`SpawnIdentity::command`]). Every `Command` given to [`Self::process`] is made here.
     pub fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
-        SpawnIdentity::command(self.identity.as_deref(), Path::new(program.as_ref()))
+        let identity = self.identity.as_deref();
+        let identity = identity.filter(|_| self.held == Held::AsAgent);
+        SpawnIdentity::command(identity, Path::new(program.as_ref()))
     }
 
     /// The host spawn identity this spawner carries (`None` on the desktop): the folders,
     /// environment and confinement of a server's agents.
     pub fn identity(&self) -> Option<Arc<SpawnIdentity>> {
         self.identity.clone()
+    }
+
+    /// What the confinement of a server keeps from its children, for a sandbox that stands in for it
+    /// ([`Self::for_own_sandbox`]); nothing where there is none.
+    pub fn kept_from_children(&self) -> Vec<PathBuf> {
+        let rule = self.identity.as_ref().map(|i| &i.rule);
+        let rule = rule.filter(|r| r.by != crate::agent_confinement::Confinement::None);
+        rule.map(|r| r.protected.clone()).unwrap_or_default()
     }
 
     /// The copy of a headless host's settings its agent children are told of
@@ -239,7 +277,8 @@ impl Spawner {
     pub fn refusing() -> Self {
         Self {
             spawn: Arc::new(|_, _| Err(io::Error::other("this test starts no thread"))),
-            process: Arc::new(|_| Err(io::Error::other("this test starts no process"))),
+            process: Arc::new(|_, _| Err(io::Error::other("this test starts no process"))),
+            held: Held::AsAgent,
             token: CancelToken::default(),
             identity: None,
             settings: None,
@@ -269,10 +308,8 @@ impl Spawner {
                     .map(drop)
             }),
             process: Arc::new({
-                move |cmd| {
-                    if let Some(id) = &for_child {
-                        id.apply(cmd)?;
-                    }
+                move |cmd, held| {
+                    hold(for_child.as_deref(), cmd, held)?;
                     #[cfg(unix)]
                     {
                         use std::os::unix::process::CommandExt;
@@ -286,6 +323,7 @@ impl Spawner {
                     Ok(ScopedChild { child, cell })
                 }
             }),
+            held: Held::AsAgent,
             token: CancelToken::default(),
             identity,
             settings: None,
@@ -568,6 +606,7 @@ impl FeatureScope {
     pub fn spawner(&self) -> Spawner {
         let weak: Weak<Inner> = Arc::downgrade(&self.0);
         Spawner {
+            held: Held::AsAgent,
             token: self.0.token.clone(),
             identity: self.0.identity.clone(),
             settings: self.0.settings.clone(),
@@ -578,8 +617,8 @@ impl FeatureScope {
                     None => Err(io::Error::other("feature scope is gone")),
                 }
             }),
-            process: Arc::new(move |cmd| match weak.upgrade() {
-                Some(inner) => FeatureScope(inner).process(cmd),
+            process: Arc::new(move |cmd, held| match weak.upgrade() {
+                Some(inner) => FeatureScope(inner).process_held(cmd, held),
                 None => Err(io::Error::other("feature scope is gone")),
             }),
         }
@@ -588,13 +627,15 @@ impl FeatureScope {
     /// Starts `cmd` alone in its process group. The caller owns the child; the scope kills the
     /// group if the child is still running when the feature stops.
     pub fn process(&self, cmd: &mut Command) -> io::Result<ScopedChild> {
+        self.process_held(cmd, Held::AsAgent)
+    }
+
+    fn process_held(&self, cmd: &mut Command, held: Held) -> io::Result<ScopedChild> {
         let mut parts = self.0.parts.lock();
         if self.is_stopped() {
             return Err(refused(&self.0.id));
         }
-        if let Some(identity) = &self.0.identity {
-            identity.apply(cmd)?;
-        }
+        hold(self.0.identity.as_deref(), cmd, held)?;
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;

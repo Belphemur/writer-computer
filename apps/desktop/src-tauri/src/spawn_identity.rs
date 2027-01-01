@@ -35,8 +35,6 @@ pub struct SpawnIdentity {
     /// The confinement, with the folders no agent may see: the one list, also the shell gate's and
     /// the backends' deny rules'.
     pub rule: Rule,
-    /// May a script of `run_python` run here (`pysandbox::on_host`)?
-    pub runs_scripts: bool,
     /// Environment variables pinned for every agent child.
     pub env: Vec<(String, String)>,
     /// Directories placed on the child's PATH after the launcher directory.
@@ -107,7 +105,6 @@ impl SpawnIdentity {
             shared_dir,
             data_dir: data_dir.to_path_buf(),
             rule,
-            runs_scripts: false,
             env,
             extra_path: vec![bin_dir],
         }
@@ -124,6 +121,13 @@ impl SpawnIdentity {
 
     /// Apply the identity to a child [`Command`] before it is spawned. `Err`: it must not start.
     pub fn apply(&self, cmd: &mut Command) -> std::io::Result<()> {
+        Self::no_new_privileges(cmd);
+        self.rule.confine(cmd)
+    }
+
+    /// The part of [`Self::apply`] every child of a server gets, also one held by a sandbox of its
+    /// own (`features::scope::Held`).
+    pub fn no_new_privileges(cmd: &mut Command) {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;
@@ -141,7 +145,8 @@ impl SpawnIdentity {
                 });
             }
         }
-        self.rule.confine(cmd)
+        #[cfg(not(target_os = "linux"))]
+        let _ = cmd;
     }
 }
 
@@ -229,12 +234,9 @@ pub fn send_signal(target: i32, signal: i32) -> std::io::Result<()> {
 pub(crate) mod tests_support {
     use super::*;
 
-    /// A server's identity over `data_dir`, not confined, that runs scripts as the desktop does.
+    /// A server's identity over `data_dir`, not confined.
     pub(crate) fn host_identity(data_dir: &Path) -> SpawnIdentity {
-        SpawnIdentity {
-            runs_scripts: true,
-            ..SpawnIdentity::for_host_data_dir(data_dir)
-        }
+        SpawnIdentity::for_host_data_dir(data_dir)
     }
 
     /// [`host_identity`] with its folders, a secret in its data dir and the confinement this machine

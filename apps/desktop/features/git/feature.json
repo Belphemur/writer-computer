@@ -54,7 +54,7 @@
       "git:resolve"
     ],
     "skills": ["writer-git"],
-    "ipcCommands": ["git:sync", "git:resolve"]
+    "ipcCommands": ["git:tool", "git:sync", "git:resolve"]
   },
   "extends": ["agent.turn-started", "agent.turn-finished", "agent.turn-baseline"],
   "offNotes": {

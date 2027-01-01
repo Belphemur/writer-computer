@@ -67,7 +67,8 @@ impl Plan {
     pub fn from_policy(policy: &Policy) -> Plan {
         let read = match &policy.reads {
             // an install: the whole disk is readable, only the folders below are writable
-            Reads::Everything => vec![PathBuf::from("/")],
+            Reads::Everything { but } if but.is_empty() => vec![PathBuf::from("/")],
+            Reads::Everything { but } => crate::agent_confinement::beside(but),
             Reads::Only(roots) => SYSTEM_READS
                 .iter()
                 .chain(NETWORK_ETC.iter().filter(|_| policy.network))
@@ -328,7 +329,7 @@ mod tests {
     #[test]
     fn an_install_reads_the_whole_disk_and_writes_only_its_folders() {
         let plan = Plan::from_policy(&Policy {
-            reads: Reads::Everything,
+            reads: Reads::Everything { but: Vec::new() },
             writes: vec!["/cache".into(), "/env".into()],
             grants: vec![],
             network: true,

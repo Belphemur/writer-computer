@@ -49,34 +49,53 @@ pub fn may_install(code: &str, dependencies: &str) -> bool {
 }
 
 /// Why a run cannot have the network, or `None` when it can: not while the person has not turned
-/// it on. The refusal of a call that asks for it
+/// it on, nor where the sandbox runs offline only ([`super::mode`]). The refusal of a call that asks for it
 /// (`online=true`, `secrets`; ADR 2026-11-30 addendum 2026-12-03), and what decides the agent's
 /// guidance about HTTP.
 pub fn online_refusal(network_on: bool) -> Option<String> {
     online_unavailable(network_on).map(|why| match why {
         OnlineUnavailable::SettingOff => {
-            "Network is off for Python: turn it on in Settings > Agent > Python, or run without online=true."
+            "Network is off for Python: turn it on in Settings > Agent > Python, or run without online=true.".into()
         }
-    }
-    .to_string())
+        OnlineUnavailable::Sandbox(why) => format!(
+            "Python runs offline only here ({why}): run without online=true."
+        ),
+    })
 }
 
 /// Why online runs are not available: the one decision, rendered by [`online_refusal`] (a call's
 /// error) and [`online_blocked_note`] (a card's line).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OnlineUnavailable {
     /// `agent.python.network` is off.
     SettingOff,
+    /// The sandbox runs offline only, and why.
+    Sandbox(String),
 }
 
 pub fn online_unavailable(network_on: bool) -> Option<OnlineUnavailable> {
-    (!network_on).then_some(OnlineUnavailable::SettingOff)
+    unavailable_in(network_on, super::mode)
+}
+
+/// With no sandbox at all the run itself says so.
+fn unavailable_in(
+    network_on: bool,
+    mode: impl FnOnce() -> super::Mode,
+) -> Option<OnlineUnavailable> {
+    if !network_on {
+        return Some(OnlineUnavailable::SettingOff);
+    }
+    match mode() {
+        super::Mode::OfflineOnly(why) => Some(OnlineUnavailable::Sandbox(why)),
+        super::Mode::Online | super::Mode::Nothing(_) => None,
+    }
 }
 
 /// The line a skill's card says when the skill uses the network and online runs are not available.
 pub fn online_blocked_note(network_on: bool) -> Option<String> {
     online_unavailable(network_on).map(|why| match why {
         OnlineUnavailable::SettingOff => "Online runs are off in Settings > Agent".to_string(),
+        OnlineUnavailable::Sandbox(why) => format!("Online runs are not available here: {why}"),
     })
 }
 
@@ -177,12 +196,6 @@ pub fn values(
 /// The engine this call runs on: the host's own when it gives one (a test's fake), else this
 /// machine's.
 pub fn engine_of(host: &dyn Host) -> Result<Arc<Engine>, IpcError> {
-    if super::on_host::refuses(host.spawn_identity().as_ref()) {
-        return Err(IpcError::new(
-            ErrorCode::Unavailable,
-            super::on_host::REFUSAL,
-        ));
-    }
     if let Some(e) = host.python_engine() {
         return Ok(e);
     }
@@ -329,7 +342,8 @@ pub async fn run_in_app(host: &Arc<dyn Host>, run: AppRun) -> Result<Report, Ipc
         Some(l) => crate::features::scope::CancelToken::child_of(&[spawner.token(), &l.token]),
         None => spawner.token().child(),
     };
-    let spawner = spawner.with_token(token.clone());
+    // the run is held by its own sandbox, which hides all that the agents' confinement does and more
+    let spawner = spawner.with_token(token.clone()).for_own_sandbox();
     let mut stop = StopOnDrop(Some(token.clone()));
     let host = Arc::clone(host);
     let ran = tokio::task::spawn_blocking(move || {
@@ -451,6 +465,24 @@ mod online_tests {
         assert!(online_blocked_note(false)
             .unwrap()
             .contains("Settings > Agent"));
+    }
+
+    #[test]
+    fn a_sandbox_that_runs_offline_only_refuses_the_network_and_says_why() {
+        use crate::pysandbox::Mode;
+        let offline = || Mode::OfflineOnly("the reason".into());
+        assert_eq!(
+            unavailable_in(true, offline),
+            Some(OnlineUnavailable::Sandbox("the reason".into()))
+        );
+        // the setting comes first, and asks the machine nothing
+        let never = || panic!("asked the machine");
+        assert_eq!(
+            unavailable_in(false, never),
+            Some(OnlineUnavailable::SettingOff)
+        );
+        // no sandbox: the run's own refusal says so
+        assert_eq!(unavailable_in(true, || Mode::Nothing("x".into())), None);
     }
 }
 

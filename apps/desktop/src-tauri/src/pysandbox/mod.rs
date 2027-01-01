@@ -37,7 +37,7 @@ mod envs;
 pub mod grants;
 pub(crate) mod landlock_sandbox;
 mod layer;
-pub mod on_host;
+mod mode;
 mod policy;
 mod run;
 pub mod secrets;
@@ -56,6 +56,7 @@ pub mod writeback;
 
 pub use deps::parse_list as file_list;
 pub use engine::{decide_layer, parse_timeout, settings_from_config, sweep_old_runs, Engine};
+pub use mode::{mode, mode_of_host, Mode};
 pub use policy::{
     host, install_hint, pick, Bubblewrap, Landlock, Layer, Overlay, Policy, Reads, Sandbox,
     SandboxExec, Wrapped, OVERLAY_SKILL_DATA_WRITES,
@@ -157,8 +158,11 @@ pub fn available(settings: &Settings, find: &dyn Fn(&str) -> Option<PathBuf>) ->
 
 /// Is there a sandbox on this machine ([`host`]). One that worked once keeps working for the
 /// process: its probe starts a program, so it is not repeated (a missing one is probed again, the
-/// person may have installed it).
+/// person may have installed it). In a `writer` of a server's agent it is the server's ([`mode`]).
 pub fn sandbox_found(find: &dyn Fn(&str) -> Option<PathBuf>) -> bool {
+    if let Some(server) = crate::settings_snapshot::python() {
+        return !matches!(server, Mode::Nothing(_));
+    }
     use std::sync::atomic::{AtomicBool, Ordering};
     static SANDBOX_FOUND: AtomicBool = AtomicBool::new(false);
     SANDBOX_FOUND.load(Ordering::Relaxed)

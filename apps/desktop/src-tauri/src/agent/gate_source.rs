@@ -25,7 +25,13 @@ impl DiskGateSource {
     pub fn for_host(identity: crate::spawn_identity::SpawnIdentity) -> Self {
         Self {
             data_dir: Some(identity.data_dir.clone()),
-            protected: identity.rule.protected.clone(),
+            // and the socket's folder with its token, which the confinement leaves readable: the
+            // agents' own `writer` commands need it
+            protected: std::iter::once(crate::ipc::endpoint::ipc_dir(
+                crate::spawn_identity::child_readable_root(Some(&identity), &identity.data_dir),
+            ))
+            .chain(identity.rule.protected.iter().cloned())
+            .collect(),
             host_identity: Some(identity),
         }
     }
@@ -73,13 +79,11 @@ impl GateSource for DiskGateSource {
         });
         // where the tool that runs a skill's script is not served, the script is a command like any
         // other, never one the agent is sent to a missing tool for
-        let scripts_run = crate::pysandbox::on_host::refusal(data_dir.as_deref()).is_none();
-        let served = scripts_run
-            && crate::cli::registry::find(Redirect::SkillRun.tool()).is_some_and(|tool| {
-                tool.feature.is_none_or(|id| {
-                    features::cli_off(data_dir.as_deref(), id, HostKind::running()).is_none()
-                })
-            });
+        let served = crate::cli::registry::find(Redirect::SkillRun.tool()).is_some_and(|tool| {
+            tool.feature.is_none_or(|id| {
+                features::cli_off(data_dir.as_deref(), id, HostKind::running()).is_none()
+            })
+        });
         let listed = if served {
             let switches = crate::skills_state::read_switches(root, data_dir.as_deref());
             let projects: Vec<String> = super::project::list(root, false)
@@ -146,8 +150,8 @@ mod tests {
     use super::*;
     use crate::agent::shell_gate::GateSource;
 
-    /// The agent is never sent to `skill_run` where Writer does not serve it: on a server that
-    /// runs no script, and with the feature switched off.
+    /// The agent is never sent to `skill_run` where Writer does not serve it: with the feature
+    /// switched off.
     #[test]
     fn no_skill_is_named_where_skill_run_is_not_served() {
         let (data, vault) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -169,11 +173,6 @@ mod tests {
         {
             let _host = crate::features::HostGuard::host();
             assert!(named(), "a server serves it");
-            let other = crate::spawn_identity::SpawnIdentity::for_host_data_dir(data.path());
-            crate::pysandbox::on_host::note(data.path(), Some(&other));
-            assert!(!named());
-            crate::pysandbox::on_host::note(data.path(), None);
-            assert!(named());
         }
         std::fs::write(
             data.path().join("config"),

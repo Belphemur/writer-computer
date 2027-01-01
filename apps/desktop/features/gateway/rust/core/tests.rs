@@ -7394,12 +7394,16 @@ fn mode_says_what_the_shell_gate_does_with_a_command() {
             false,
             Vec::new(),
         );
-        let expected = match gate.decide("ls") {
+        let expected = |mode: &str| match gate.clone().in_auto(mode == "auto").decide("ls") {
             Decision::Deny { .. } => "Shell commands are refused.",
             Decision::Ask => "No shell command runs without your approval.",
+            Decision::Allow => "Shell commands run without asking.",
             other => panic!("{other:?}"),
         };
-        assert_eq!(expected.contains("approval"), approvals == Some(true));
+        assert_eq!(
+            expected("manual").contains("approval"),
+            approvals == Some(true)
+        );
         for option in crate::config::schema_options(keys::PERMISSION_MODE) {
             let text = format!("/mode {option}");
             h.push(Harness::bound_message("!ctrl", ALICE, &text), T + 1);
@@ -7408,12 +7412,12 @@ fn mode_says_what_the_shell_gate_does_with_a_command() {
                 answer.starts_with(&format!("Mode: {option} — ")),
                 "{answer}"
             );
-            assert!(answer.ends_with(expected), "{answer}");
+            assert!(answer.ends_with(expected(option)), "{answer}");
             assert_eq!(answer.matches("ommand").count(), 1, "said once: {answer}");
         }
         h.push(Harness::bound_message("!ctrl", ALICE, "/mode"), T + 2);
         let shown = sent_in(&h, "!ctrl").pop().unwrap();
-        assert!(shown.contains(expected), "{shown}");
+        assert!(shown.contains(expected("manual")), "{shown}");
     }
 }
 

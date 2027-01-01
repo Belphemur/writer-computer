@@ -536,12 +536,6 @@ pub trait Feature: Send + Sync {
     fn skills(&self) -> &'static [BundledSkill] {
         &[]
     }
-    /// Are [`Self::skills`] of use on `host`? `false` keeps them out of its bundle though the feature
-    /// is live: what they teach is refused there.
-    fn skills_apply(&self, host: &dyn Host) -> bool {
-        let _ = host;
-        true
-    }
     /// SQL appended to the vault index schema; part of the index schema version.
     fn index_ddl(&self) -> Option<&'static str> {
         None
@@ -1628,14 +1622,7 @@ pub fn held_skills_live<R: Runtime>(app: &AppHandle<R>) -> Vec<&'static str> {
 }
 
 fn held_skills_live_host(host: &dyn Host) -> Vec<&'static str> {
-    let refused = registry()
-        .iter()
-        .filter(|f| !f.skills_apply(host))
-        .flat_map(|f| f.skills())
-        .map(|s| s.name);
-    let mut held = held_skills(|m| is_live_host(host, &m.id));
-    held.extend(refused);
-    held
+    held_skills(|m| is_live_host(host, &m.id))
 }
 
 /// Where the app keeps Writer's skill bundle (`managed_skills::ensure_bundle`): managed by the

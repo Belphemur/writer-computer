@@ -831,7 +831,9 @@ fn build_env(
     work: &Work,
 ) -> Result<(), Error> {
     let policy = Policy {
-        reads: Reads::Everything,
+        reads: Reads::Everything {
+            but: ctx.spawner.kept_from_children(),
+        },
         writes: vec![env_dir.to_path_buf(), cache.to_path_buf(), work.dir.clone()],
         grants: Vec::new(),
         network: true,

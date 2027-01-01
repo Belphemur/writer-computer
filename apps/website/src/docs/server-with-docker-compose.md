@@ -11,7 +11,7 @@ Writer can set up its server for you, in Settings > Server. If you prefer to sta
 
 ## Start it
 
-1. Make a folder for the server, and put [`compose.yaml`](https://github.com/Belphemur/writer-computer/blob/writer-computer-agents/packaging/docker/compose.yaml) in it.
+1. Make a folder for the server, and put [`compose.yaml`](https://github.com/Belphemur/writer-computer/blob/writer-computer-agents/packaging/docker/compose.yaml) and [`seccomp.json`](https://github.com/Belphemur/writer-computer/blob/writer-computer-agents/packaging/docker/seccomp.json) in it.
 2. In that file, set `image` to the version of your Writer app, and `source: ./vault` to the folder with your notes. The folder must exist.
 3. Start it:
 
@@ -58,9 +58,9 @@ Do this before the first start: a server that already has secrets opens them onl
 
 Do not put the passphrase itself in `environment`. Docker shows those values to everybody who may use Docker on that machine.
 
-## Optional: a stronger wall around each agent
+## The wall around each agent
 
-Each agent is kept out of the server's own folders and secrets. How depends on the machine:
+Each agent, and each Python script it writes, is kept out of the server's own folders and secrets. How depends on the machine:
 
 | What the machine allows                    | What the server uses                                            |
 | ------------------------------------------ | --------------------------------------------------------------- |
@@ -69,13 +69,14 @@ Each agent is kept out of the server's own folders and secrets. How depends on t
 | Docker's own settings, Linux 6.2 to 6.11   | Landlock, for the folders only                                  |
 | An older Linux, or no Landlock             | Writer's check of the agent's commands only                     |
 
-The server's row in Settings > Server says which one it is. To use bubblewrap, put [`seccomp.json`](https://github.com/Belphemur/writer-computer/blob/writer-computer-agents/packaging/docker/seccomp.json) beside `compose.yaml` and remove the `#` from the `security_opt` lines:
+The server's row in Settings > Server says which one it is, and what Python scripts can do. Scripts reach the internet only with bubblewrap. The `security_opt` lines of the file allow it:
+`security_opt` lines:
 
 - `seccomp=./seccomp.json` is Docker's own list of allowed system calls, with the seven that make a sandbox.
 - `systempaths=unconfined` shows the container all of `/proc`. The sandbox needs that to make a `/proc` of its own.
 - `apparmor=unconfined` is needed on Debian and Ubuntu only, where Docker's AppArmor profile refuses every mount.
 
-These lines loosen Docker's own wall around the container a little, in exchange for a wall inside it, around each agent.
+These lines loosen Docker's own wall around the container a little, in exchange for a wall inside it, around each agent and script. If you do not want that, remove them: everything else works, and scripts run offline only.
 
 ## Update
 

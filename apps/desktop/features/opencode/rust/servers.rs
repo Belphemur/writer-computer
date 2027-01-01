@@ -24,7 +24,6 @@ use super::server::{
 use crate::agent::binary::{self, Program};
 use crate::agent::pending_delete::PendingDeletes;
 use crate::agent::{cli_launcher, env};
-use crate::cli::mcp;
 use crate::features::scope::Spawner;
 use crate::features::{host_list, host_text, Host, HostKind};
 use crate::spawn_identity::ChildFiles;
@@ -85,16 +84,8 @@ impl Servers {
         // with the vault `writer` reaches from any folder; on a Writer server the spawn identity
         // pins the agents' folders
         let env_spawner = spawner.clone();
-        let kind = HostKind::running();
-        let env: Env = Arc::new(move |launcher, root| {
-            let mut env = env::for_chat(&env_spawner, &[], launcher, root);
-            // on a Writer server every `writer` below OpenCode (its MCP server, its shell) knows
-            // whose it is: the tools it cannot have there are the CLI's one rule (`mcp::cut_off`)
-            if kind == HostKind::Host {
-                env.push((mcp::NATIVE_ENV.into(), mcp::NATIVE_CHAT_BOUND.into()));
-            }
-            env
-        });
+        let env: Env =
+            Arc::new(move |launcher, root| env::for_chat(&env_spawner, &[], launcher, root));
         Self::with(host, spawner, launcher, app_data, env)
     }
 

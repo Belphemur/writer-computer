@@ -804,11 +804,10 @@ fn room_name(chat_id: &str) -> String {
     format!("Writer chat {}", chat_store::id8(chat_id))
 }
 
-/// What the agent may do without asking, as `/mode` says it: the mode decides the edits, the
-/// gateway's own setting the shell commands.
+/// What the agent may do without asking, as `/mode` says it: the edits and the shell commands.
 fn mode_line(mode: &str, config: &GatewayConfig) -> String {
     let edits = config::permission_mode_words(mode).map_or(String::new(), |w| format!(" — {w}"));
-    format!("Mode: {mode}{edits}. {}", config.command_words())
+    format!("Mode: {mode}{edits}. {}", config.command_words(mode))
 }
 
 /// One message as an outbox action.

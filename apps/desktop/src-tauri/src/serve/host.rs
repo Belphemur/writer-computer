@@ -60,7 +60,10 @@ struct ServeHostInner {
     /// [`HostStore::encrypted`].
     encrypted: bool,
     /// The host's in-process app link for agent tools (built lazily on first use).
-    app_link: OnceLock<Arc<dyn crate::agent::ports::AppLinkPort>>,
+    app_link: OnceLock<Arc<HostAppLink>>,
+    /// The socket of the agents' `writer` commands, the desktop's own (`commands/ipc.rs`), while the
+    /// host serves it.
+    socket: parking_lot::Mutex<Option<crate::ipc::server::ServerHandle>>,
     /// The host→desktop `Ask` hub shared with the control listener (`ownership.request`).
     ask_hub: Arc<crate::control::server::AskHub>,
 }
@@ -124,6 +127,7 @@ impl ServeHost {
                 encrypted: store.as_ref().is_some_and(|s| s.encrypted),
                 secrets: store.map(|s| Arc::new(s.secrets)),
                 app_link: OnceLock::new(),
+                socket: parking_lot::Mutex::new(None),
                 ask_hub: Arc::new(crate::control::server::AskHub::default()),
             }),
         })
@@ -131,8 +135,10 @@ impl ServeHost {
 
     /// The one composition of the host's features, for `writer serve` and its tests: what the
     /// settings say is applied (after `features::boot`, which may have switched a crashed feature
-    /// off), then the features this host runs are started. A host with no settings, or that cannot
-    /// give them to its agents, does not start: nothing would then say what is switched off.
+    /// off), the agents' socket is opened, then the features this host runs are started. A host with
+    /// no settings, or that cannot give them to its agents, does not start: nothing would then say
+    /// what is switched off. Nor does one without its socket: OpenCode would miss most of Writer's
+    /// tools and nothing would say so.
     pub fn start_features(&self, boot: Boot) -> Result<Arc<Features>, String> {
         let features = Arc::new(Features::new(
             boot,
@@ -147,10 +153,38 @@ impl ServeHost {
             // before any feature starts a child
             self.publish_settings(settings)?;
             crate::features::apply_settings_host(settings);
+            self.open_socket()?;
             crate::features::install_roots(self, &features, settings);
             Ok(features)
         })
         .ok_or_else(|| "the host settings are not loaded".to_string())?
+    }
+
+    /// Opens the desktop's own socket for the agents' `writer` commands: the same registry, token and
+    /// checks, in the folder the agents can read, over the dispatcher of the in-process tools.
+    pub(super) fn open_socket(&self) -> Result<(), String> {
+        use crate::ipc::endpoint::EndpointError;
+        let dir = crate::spawn_identity::child_readable_dir(
+            self.inner.identity.as_ref(),
+            &self.inner.data_dir,
+        )?;
+        let link = self
+            .app_link()
+            .ok_or("the server's tools could not be started")?;
+        let started =
+            crate::ipc::server::start(link.runtime.handle(), &dir, Arc::clone(&link.dispatcher));
+        let handle = started.map_err(|e| match e {
+            EndpointError::InUse(_) => "another Writer is running on this data folder".to_string(),
+            other => format!("the socket of the agents' tools could not be opened ({other})"),
+        })?;
+        *self.inner.socket.lock() = Some(handle);
+        Ok(())
+    }
+
+    /// Closes the agents' socket, first of all when the host stops: no call begins in a feature that
+    /// is on its way out.
+    pub(super) fn close_socket(&self) {
+        self.inner.socket.lock().take();
     }
 
     /// Writes the copy of the settings the agent children read (`settings_snapshot`).
@@ -175,10 +209,7 @@ impl ServeHost {
                 .filter(|p| **p != self.inner.data_dir)
                 .cloned()
                 .collect(),
-            no_scripts: crate::pysandbox::on_host::note(
-                &self.inner.data_dir,
-                self.inner.identity.as_ref(),
-            ),
+            python: crate::pysandbox::mode(),
         };
         crate::settings_snapshot::write(&dir, facts, settings)
     }
@@ -220,11 +251,11 @@ impl ServeHost {
         })
     }
 
-    /// The app-link port for agent sessions: Writer's in-process tools dispatch through the same
-    /// `ipc::Host`/`Dispatcher` (and the same registry) the socket uses, without Tauri.
-    fn app_link(&self) -> Option<Arc<dyn crate::agent::ports::AppLinkPort>> {
-        if let Some(port) = self.inner.app_link.get() {
-            return Some(Arc::clone(port));
+    /// The host's one dispatcher and the runtime it runs on: Writer's in-process tools and the
+    /// agents' socket go through it, without Tauri.
+    fn app_link(&self) -> Option<Arc<HostAppLink>> {
+        if let Some(link) = self.inner.app_link.get() {
+            return Some(Arc::clone(link));
         }
         let link_host = self.ipc_host();
         let registry = crate::ipc::Registry::new(crate::features::ipc_commands());
@@ -235,12 +266,12 @@ impl ServeHost {
             .thread_name("host-app-link")
             .build()
             .ok()?;
-        let port: Arc<dyn crate::agent::ports::AppLinkPort> = Arc::new(HostAppLink {
+        let link = Arc::new(HostAppLink {
             dispatcher,
-            runtime,
+            runtime: HostRuntime(Some(runtime)),
         });
-        let _ = self.inner.app_link.set(Arc::clone(&port));
-        Some(self.inner.app_link.get().cloned().unwrap_or(port))
+        let _ = self.inner.app_link.set(Arc::clone(&link));
+        Some(self.inner.app_link.get().cloned().unwrap_or(link))
     }
 }
 
@@ -357,7 +388,26 @@ impl IpcHost for ServeLinkHost {
 /// dispatcher's `call_in_app`, the same entry the desktop's `DirectLink` uses.
 struct HostAppLink {
     dispatcher: Arc<crate::ipc::server::Dispatcher>,
-    runtime: tokio::runtime::Runtime,
+    runtime: HostRuntime,
+}
+
+/// The runtime of the host's tool calls. A call holds the host while it runs, so the last hold may go
+/// on a worker of this very runtime, where waiting for it to end is a panic: it is told to end.
+struct HostRuntime(Option<tokio::runtime::Runtime>);
+
+impl HostRuntime {
+    fn handle(&self) -> &tokio::runtime::Handle {
+        let runtime = self.0.as_ref();
+        runtime.expect("taken only when it is dropped").handle()
+    }
+}
+
+impl Drop for HostRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 impl crate::agent::ports::AppLinkPort for HostAppLink {
@@ -499,7 +549,7 @@ impl Host for ServeHost {
     }
 
     fn app_link_port(&self) -> Option<Arc<dyn crate::agent::ports::AppLinkPort>> {
-        self.app_link()
+        Some(self.app_link()?)
     }
 
     fn write_global_setting(&self, key: &str, value: ConfigValue) -> Result<(), String> {

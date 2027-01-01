@@ -62,7 +62,7 @@ impl Sandbox for Layered {
             seccomp: None,
         })
     }
-    fn layer(&self) -> policy::Layer {
+    fn layer(&self, _: &Path) -> policy::Layer {
         policy::Layer::Clone
     }
 }
@@ -86,7 +86,7 @@ impl Sandbox for OverlayOffer {
             seccomp: None,
         })
     }
-    fn layer(&self) -> policy::Layer {
+    fn layer(&self, _: &Path) -> policy::Layer {
         policy::Layer::Overlay
     }
 }
@@ -181,7 +181,7 @@ impl Rig {
             ask: false,
             boot: None,
             // what the sandbox offers, with no probe of this machine: a test says it outright
-            layer: sandbox.layer(),
+            layer: sandbox.layer(Path::new("/")),
             layer_cause: None,
         }
     }
@@ -2552,7 +2552,7 @@ mod fake {
         let policies = sb.policies.lock().unwrap().clone();
         let install: Vec<_> = policies
             .iter()
-            .filter(|p| p.reads == Reads::Everything)
+            .filter(|p| matches!(p.reads, Reads::Everything { .. }))
             .collect();
         assert_eq!(install.len(), 2);
         assert!(install.iter().all(|p| p.network));
@@ -3653,7 +3653,7 @@ attempt("write-real-vault", lambda: open({real:?}, "w").write("x"))
             eprintln!("skipped: no sandbox or no python3 on this machine");
             return;
         };
-        let offered = sb.layer();
+        let offered = sb.layer(&std::env::temp_dir());
         if offered == super::policy::Layer::Mounts
             || (offered == super::policy::Layer::Clone && !super::stage::clone_works(&rig.vault))
         {

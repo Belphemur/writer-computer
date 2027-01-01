@@ -4200,19 +4200,19 @@ fn gateway_gate(r: &Rig, approvals: bool) -> ShellGate {
     )
 }
 
-/// `auto` has nobody to answer to in a chat of the gateway: what its user can never approve there
-/// (the vault's configuration) and a write through OpenCode's API, which could give a session rules
-/// that skip the shell's approval, stay requests; everything else is answered.
+/// `auto` on a server is `auto` on the desktop: everything is answered, a worktree and a write of
+/// OpenCode's API too. Only an edit of the vault's configuration, which Writer never lets a mode
+/// decide on a server, stays a request.
 #[test]
-fn a_gateway_chat_in_auto_still_asks_for_the_configuration_and_for_a_write_of_the_api() {
+fn a_gateway_chat_in_auto_asks_for_the_configuration_alone() {
     let (r, fake) = gateway_chat(AgentPermissionMode::Auto, true);
     let asks = [
         ("per_note", "edit", "a.md", true),
         ("per_web", "webfetch", "https://example.com", true),
         ("per_get", "opencode_api", "GET /api/info", true),
         ("per_conf", "edit", ".obsidian/app.json", false),
-        ("per_tree", "edit", ".", false),
-        ("per_post", "opencode_api", "POST /api/session", false),
+        ("per_tree", "edit", ".", true),
+        ("per_post", "opencode_api", "POST /api/session", true),
     ];
     for (id, action, resource, _) in asks {
         fake.emit(&asked_event(id, SESSION, action, resource));
@@ -4280,11 +4280,11 @@ fn gateway_chat(mode: AgentPermissionMode, approvals: bool) -> (Rig, Arc<FakeSer
 }
 
 #[test]
-fn gateway_policy_refuses_shell_calls_with_approvals_off_in_auto_and_for_unseen_commands() {
-    let (r, fake) = gateway_chat(AgentPermissionMode::Auto, false);
-    // a typed read-only command is refused by the gateway policy, not answered by auto
+fn gateway_policy_refuses_shell_calls_with_approvals_off_and_unseen_commands_too() {
+    let (r, fake) = gateway_chat(AgentPermissionMode::Manual, false);
+    // a typed read-only command is refused by the gateway policy
     shell_ask(&fake, "per_typed", "call_1", "ls -la", &["ls -la"]);
-    // an unseen shell request goes through the gate too (never auto-answered)
+    // and a request whose command the app has not seen
     fake.emit(&asked_via("per_unseen", "shell", "ls", "call_unseen"));
     wait_for("the replies", 10, || {
         replied(&fake, "per_typed") && replied(&fake, "per_unseen")
@@ -4297,16 +4297,60 @@ fn gateway_policy_refuses_shell_calls_with_approvals_off_in_auto_and_for_unseen_
 
 #[test]
 fn gateway_policy_cards_every_shell_call_with_approvals_on() {
-    // auto mode: a typed shell command is a card, never answered once
+    for mode in [
+        AgentPermissionMode::Manual,
+        AgentPermissionMode::AcceptEdits,
+    ] {
+        let (r, fake) = gateway_chat(mode, true);
+        shell_ask(&fake, "per_ls", "call_1", "ls", &["ls"]);
+        shell_ask(&fake, "per_rm", "call_2", "rm a.md", &["rm a.md"]);
+        r.until("the cards", |l| carded(l, "per_ls") && carded(l, "per_rm"));
+        assert!(!replied(&fake, "per_ls") && !replied(&fake, "per_rm"));
+    }
+}
+
+/// In auto the gate alone decides a shell command, whatever the approvals setting: what it does not
+/// refuse runs with no card, what it refuses is refused, and a request whose command the app has not
+/// seen is judged by what it asks about.
+#[test]
+fn a_shell_call_of_a_gateway_chat_in_auto_follows_the_gate_alone() {
+    for approvals in [true, false] {
+        let (r, fake) = gateway_chat(AgentPermissionMode::Auto, approvals);
+        let kept = format!("cat {KEPT}/config");
+        for (n, (command, answer)) in [
+            ("ls -la", "once"),
+            ("rm a.md", "once"),
+            ("make all", "once"),
+            (KEYCHAIN, "reject"),
+            (kept.as_str(), "reject"),
+            ("echo x > .git/config", "reject"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let (seen, unseen) = (format!("per_{n}"), format!("per_{n}_unseen"));
+            shell_ask(&fake, &seen, &format!("call_{n}"), command, &[command]);
+            fake.emit(&asked_via(&unseen, "shell", command, "call_unseen"));
+            for id in [seen, unseen] {
+                wait_for("the reply", 10, || replied(&fake, &id));
+                let said = reply_of(&fake, &id);
+                assert_eq!(said["decision"], answer, "{command}, {approvals}: {said}");
+                assert!(!has_card(&r, &id), "{command}");
+            }
+        }
+    }
+}
+
+/// The mode is the chat's now: a command asks again as soon as the chat leaves auto.
+#[test]
+fn a_gateway_chat_that_leaves_auto_asks_for_its_shell_commands_again() {
     let (r, fake) = gateway_chat(AgentPermissionMode::Auto, true);
-    shell_ask(&fake, "per_rm", "call_1", "rm a.md", &["rm a.md"]);
-    r.until("the card", |l| carded(l, "per_rm"));
-    assert!(!replied(&fake, "per_rm"));
-    // manual mode: a read-only command is still a card under the gateway policy
-    let (r2, fake2) = gateway_chat(AgentPermissionMode::Manual, true);
-    shell_ask(&fake2, "per_ls", "call_2", "ls", &["ls"]);
-    r2.until("the card", |l| carded(l, "per_ls"));
-    assert!(!replied(&fake2, "per_ls"));
+    shell_ask(&fake, "per_auto", "call_1", "make a", &["make a"]);
+    wait_for("the reply", 10, || replied(&fake, "per_auto"));
+    r.t.set_permission_mode(AgentPermissionMode::Manual);
+    shell_ask(&fake, "per_manual", "call_2", "make a", &["make a"]);
+    r.until("the card", |l| carded(l, "per_manual"));
+    assert!(!replied(&fake, "per_manual"));
 }
 
 /// The card shows the line that will run, not the one the agent typed, when the two differ, and

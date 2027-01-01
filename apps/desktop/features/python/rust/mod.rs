@@ -73,10 +73,6 @@ impl Feature for Python {
         SKILLS
     }
 
-    fn skills_apply(&self, host: &dyn Host) -> bool {
-        !crate::pysandbox::on_host::refuses(host.spawn_identity().as_ref())
-    }
-
     fn agent_guidance(
         &self,
         data_dir: &Path,

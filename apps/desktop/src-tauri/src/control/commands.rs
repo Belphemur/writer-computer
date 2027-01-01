@@ -362,6 +362,10 @@ pub struct HostInfo {
     /// (`agent_confinement::Confinement::label`). `None`: a host of before there was such a thing.
     #[serde(default)]
     pub confinement: Option<String>,
+    /// What the agents' Python scripts can do here, and why not more, in words to show
+    /// (`pysandbox::Mode::label`). `None`: a host of before there was such a thing.
+    #[serde(default)]
+    pub python: Option<String>,
     /// Something the user should know about this host, in words to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -446,6 +450,7 @@ impl Rpc for HostInfoCmd {
                         || crate::agent_confinement::Confinement::None.label(None),
                         |identity| identity.rule.label(),
                     )),
+                    python: Some(crate::pysandbox::mode_of_host(&data_dir).label()),
                     gateway,
                     paired_devices: paired.len(),
                     warning: crate::local_time::zone_warning(),

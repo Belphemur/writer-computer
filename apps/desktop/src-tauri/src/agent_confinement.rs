@@ -71,6 +71,16 @@ impl Confinement {
         }
     }
 
+    /// How many processes it puts between the server and an agent's program: bubblewrap itself and
+    /// the first process of its namespace. What says how far below the backend a call may come from
+    /// (`ipc::registry`) adds them.
+    pub fn levels(&self) -> usize {
+        match self {
+            Self::Bubblewrap { .. } => 2,
+            Self::Landlock { .. } | Self::None => 0,
+        }
+    }
+
     /// Can an agent still connect to a bus at `address`?
     fn reaches(&self, address: Option<&str>) -> bool {
         address.is_some_and(|a| match self {
@@ -192,17 +202,9 @@ impl Rule {
     /// Landlock only allows, so the rule is what is left when the protected folders are taken away:
     /// every entry beside them, at each level above one. Read at every start: a folder may be new.
     fn landlock(&self, scoped: bool) -> ll::Plan {
-        let canonical = |paths: &[PathBuf]| here(paths).map(|(p, _)| p).collect::<Vec<_>>();
-        let (protected, read_only) = (canonical(&self.protected), canonical(&self.read_only));
-        let mut read_write = Vec::new();
-        allowed(
-            Path::new("/"),
-            &[&protected[..], &read_only[..]].concat(),
-            &mut read_write,
-        );
         ll::Plan {
-            read: read_only,
-            read_write,
+            read: here(&self.read_only).map(|(p, _)| p).collect(),
+            read_write: beside(&[&self.protected[..], &self.read_only[..]].concat()),
             deny_network: false,
             scoped,
         }
@@ -210,12 +212,21 @@ impl Rule {
 }
 
 /// The paths that exist, resolved, and whether each is a folder.
-fn here(paths: &[PathBuf]) -> impl Iterator<Item = (PathBuf, bool)> + '_ {
+pub(crate) fn here(paths: &[PathBuf]) -> impl Iterator<Item = (PathBuf, bool)> + '_ {
     paths.iter().filter_map(|p| {
         let real = p.canonicalize().ok()?;
         let dir = real.is_dir();
         Some((real, dir))
     })
+}
+
+/// Everything of the machine beside `paths`: every entry that holds none of them, at each level above
+/// one.
+pub(crate) fn beside(paths: &[PathBuf]) -> Vec<PathBuf> {
+    let except: Vec<PathBuf> = here(paths).map(|(p, _)| p).collect();
+    let mut out = Vec::new();
+    allowed(Path::new("/"), &except, &mut out);
+    out
 }
 
 /// The entries of `dir` that hold none of `except`, going down only where one does. A link is left

@@ -5,7 +5,7 @@
 //!
 //! Promised only when the tool can run: the sandbox and a runtime are found. HTTP through
 //! `run_python` (`online=true`) is named, and `curl` and `wget` denied, only while the network is
-//! available (the setting is on).
+//! available (the setting is on, and the sandbox can keep an online script in).
 
 use super::cli;
 use crate::features::guidance::{Finder, Guidance};
@@ -72,8 +72,7 @@ pub(super) fn guidance(f: &Facts) -> Option<Guidance> {
 /// Can `run_python` run here (a sandbox and a runtime, looked up by `find`)? What the secrets
 /// tools wait for (`cli::sandbox_gate`), the way the guidance does.
 pub(super) fn live(data_dir: &Path, find: &Finder<'_>) -> bool {
-    crate::pysandbox::on_host::refusal(Some(data_dir)).is_none()
-        && crate::pysandbox::available(&cli::settings(data_dir), find)
+    crate::pysandbox::available(&cli::settings(data_dir), find)
 }
 
 /// The facts the settings in `data_dir` decide, given whether the tool can run here.

@@ -351,18 +351,16 @@ impl ModePolicy {
         }
     }
 
-    /// In a chat of the gateway nobody is at the app, and three requests are the gateway's to ask or
-    /// refuse whatever the mode: an edit of the vault's own configuration (`.obsidian`, `.git`), as
-    /// Claude's gate decides it (`ShellGate::decide_edit`), and what would run a shell command without
-    /// the approval the gateway asks for every one: a worktree (the project's start command), and a
-    /// call of OpenCode's own API that changes something (a session with rules of its own).
+    /// In a chat of the gateway nobody is at the app, and one request is asked whatever the mode: an
+    /// edit of the vault's own configuration (`.obsidian`, `.git`), which Claude's gate refuses
+    /// (`ShellGate::decide_edit`). Everything else is answered in auto as it is on the desktop.
     fn left_to_the_gateway(&self, ask: &Ask<'_>) -> bool {
-        let any = |f: &dyn Fn(&String) -> bool| ask.resources.iter().any(f);
         ask.unattended
-            && ((self.edit_action.as_deref() == Some(ask.action)
-                && any(&|r| vault_ops::writes_protected(ask.root, ask.cwd, r)))
-                || creates_worktree(self.edit_action.as_deref(), ask)
-                || (ask.action == API_ACTION && any(&|r| !r.starts_with("GET "))))
+            && self.edit_action.as_deref() == Some(ask.action)
+            && ask
+                .resources
+                .iter()
+                .any(|r| vault_ops::writes_protected(ask.root, ask.cwd, r))
     }
 }
 
@@ -1722,10 +1720,10 @@ mod tests {
             ("edit", ".obsidian/app.json", false),
             ("edit", ".git/config", false),
             // a worktree, by its tool and by the API
-            ("edit", ".", false),
-            (API_ACTION, "POST /api/worktree", false),
+            ("edit", ".", true),
+            (API_ACTION, "POST /api/worktree", true),
             (API_ACTION, "GET /api/session", true),
-            (API_ACTION, "POST /api/session", false),
+            (API_ACTION, "POST /api/session", true),
             (config::EXTERNAL_FOLDER, "/elsewhere/*", true),
             ("webfetch", "https://example.com/a", true),
             ("opencode_session_move", "/vault/notes", true),
@@ -1744,10 +1742,7 @@ mod tests {
         let writers = mcp::tools()
             .into_iter()
             .map(|t| OpencodeAdapter.tool_name(&t));
-        requests.extend(rows.chain(writers).map(|name| {
-            let gateway = name != API_ACTION; // no route named: not known to be a read
-            (name, "*", gateway)
-        }));
+        requests.extend(rows.chain(writers).map(|name| (name, "*", true)));
         let overwrite = json!({"overwrite": true, "online": true, "secrets": "A_KEY"});
         for (action, resource, gateway) in &requests {
             let r = [resource.to_string()];

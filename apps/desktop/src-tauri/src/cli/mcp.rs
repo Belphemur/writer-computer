@@ -13,7 +13,7 @@
 use super::args::{Args, Invocation};
 use super::registry::{self, CommandSpec};
 use super::{execute_invocation, feature_off, CliError, Ctx, Env, EXIT_OK};
-use crate::features::HostKind;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, Write};
 use std::path::Path;
@@ -41,18 +41,6 @@ pub const NATIVE_CHAT_BOUND: &str = "chat-bound";
 /// The variable that says the backend serves the chat-bound tools itself (set by Writer in the
 /// server's environment for OpenCode; the server's arguments are the same for every backend).
 pub const NATIVE_ENV: &str = "WRITER_MCP_NATIVE";
-/// Why a call of such a tool is refused where [`cut_off`].
-pub(super) const CUT_OFF: &str = "not available to this agent on a Writer server: don't retry";
-
-/// Are the chat-bound tools out of reach here? A backend that serves them itself (`native`) asks the
-/// running app over its socket, and a Writer server opens none its agents can reach (ADR 2026-12-30,
-/// addendum 2). They are then not offered, what the features say about them is not said
-/// (`features::guidance` is all about them), and a call answers [`CUT_OFF`]. The one rule; Claude's
-/// tools are answered in the host itself and are not affected.
-pub fn cut_off(host: HostKind, native: bool) -> bool {
-    native && host == HostKind::Host
-}
-
 /// The largest message the loop accepts, in bytes (a tool call carrying a whole note fits).
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 /// The most bytes of a tool's text one result carries; the rest is cut with a note.
@@ -148,7 +136,7 @@ pub fn is_tool(spec: &CommandSpec) -> bool {
 /// of a feature whose switch is off.
 pub fn tool_specs(env: &Env) -> Vec<&'static CommandSpec> {
     // a server whose backend serves the chat-bound tools itself leaves them out
-    let native = env.mcp.get().is_some_and(|m| m.native_chat_bound);
+    let native = env.is_backends_server();
     registry::commands()
         .filter(|c| is_tool(c) && feature_off(c, env).is_none() && !(native && c.chat_bound()))
         .collect()
@@ -337,6 +325,19 @@ fn call_result(
     vault: &str,
 ) -> Value {
     let error = |text: String| json!({ "content": [text_content(text)], "isError": true });
+    if let Some(cmd) = spec.in_host.filter(|_| env.outside_the_host()) {
+        let ctx = Ctx::new(env, cwd, Some(vault.to_string()));
+        let call = InHost {
+            tool: tool_name(spec),
+            arguments: Value::Object(arguments.clone()),
+        };
+        return match super::cmd_app::call_app_typed(&ctx, cmd, Some(Path::new(vault)), call) {
+            Ok(InHostReply { text, failed }) => {
+                json!({ "content": [text_content(text)], "isError": failed })
+            }
+            Err(e) => error(format!("{}: {}", spec.name, e.text())),
+        };
+    }
     let inv = match invocation_for(spec, vault, arguments) {
         Ok(inv) => inv,
         Err(e) => return error(format!("{}: {e}", spec.name)),
@@ -352,6 +353,56 @@ fn call_result(
     }
     content.extend(out.media.iter().map(media_content));
     json!({ "content": content, "isError": false })
+}
+
+/// One call of a tool only the host can run (`CommandSpec::in_host`), as a `writer mcp` of its agents
+/// sends it over the host's socket.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InHost {
+    pub tool: String,
+    pub arguments: Value,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct InHostReply {
+    pub text: String,
+    pub failed: bool,
+}
+
+/// The host's half: runs `call` as a tool served in the app, when it is one of those of the socket
+/// command `cmd`. Nothing else is run by this way.
+pub fn run_in_host(cmd: &str, call: InHost, root: &Path, env: &Env) -> InHostReply {
+    let of_cmd = |c: &&CommandSpec| tool_name(c) == call.tool && c.in_host == Some(cmd);
+    if !registry::commands().any(|c| of_cmd(&c)) {
+        return InHostReply {
+            text: format!("unknown tool: {}", call.tool),
+            failed: true,
+        };
+    }
+    let params = json!({ "name": call.tool, "arguments": call.arguments });
+    let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params });
+    let reply = handle_in_band(&message, root, env, &root.to_string_lossy()).unwrap_or_default();
+    match reply["error"]["message"].as_str() {
+        Some(why) => InHostReply {
+            text: why.to_string(),
+            failed: true,
+        },
+        None => InHostReply {
+            text: result_text(&reply["result"]),
+            failed: reply["result"]["isError"] != false,
+        },
+    }
+}
+
+/// The text of a `tools/call` result, for a route that carries only text.
+fn result_text(result: &Value) -> String {
+    let parts = result["content"].as_array().into_iter().flatten();
+    parts
+        .filter_map(|c| c["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// The in-band transport: one message the backend carried for the server on the chat's own channel,
@@ -520,9 +571,7 @@ fn guidance_text_of(
     env: &Env,
 ) -> Option<String> {
     let dir = env.data_dir().ok()?;
-    crate::features::guidance::collect(features, &dir, &mcp_finder(env))
-        .for_agent(env.cut_off())
-        .text()
+    crate::features::guidance::collect(features, &dir, &mcp_finder(env)).text()
 }
 
 /// How a tool looks a program up. In the `writer` process: over this process's own PATH (already
@@ -733,13 +782,7 @@ pub fn run_tool(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String, CliEr
     };
     let vault = ctx.root()?.to_string_lossy().into_owned();
     let result = call_result(spec, &arguments, ctx.cwd(), ctx.env, &vault);
-    let text = result["content"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c["text"].as_str())
-        .collect::<Vec<_>>()
-        .join("\n");
+    let text = result_text(&result);
     if result["isError"] == true {
         Err(CliError::fail(text))
     } else {
@@ -770,6 +813,7 @@ pub fn run(ctx: &Ctx, _: &Args, _: &CommandSpec) -> Result<String, CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::features::HostKind;
     use std::io::Cursor;
     use tempfile::TempDir;
 
@@ -1280,33 +1324,6 @@ mod tests {
         assert_eq!(with["instructions"], "Use the tool.");
         assert!(initialize_result(None, None).get("instructions").is_none());
         assert_eq!(guidance_text_of(&[], &f.env()), None);
-    }
-
-    /// The chat-bound tools are cut off for a backend that serves them itself, on a server, and for
-    /// nobody else: not offered to its plugin, and nothing is said of what replaces what.
-    #[test]
-    fn only_a_backend_with_its_own_route_is_cut_off_on_a_server() {
-        let f = Fixture::new();
-        for (host, native) in [
-            (HostKind::Desktop, false),
-            (HostKind::Desktop, true),
-            (HostKind::Host, false),
-            (HostKind::Host, true),
-        ] {
-            let env = Env { host, ..f.env() };
-            let call = super::super::AgentCall {
-                native_chat_bound: native,
-                ..Default::default()
-            };
-            env.mcp.set(call).unwrap();
-            let gone = host == HostKind::Host && native;
-            assert_eq!(env.cut_off(), gone, "{host:?} {native}");
-            assert_eq!(guidance_text_of(&[&Voice], &env).is_none(), gone);
-            let python = registry::find("run_python").unwrap();
-            let why = feature_off(python, &env);
-            let line = format!("run_python: {CUT_OFF}");
-            assert_eq!(why.as_ref() == Some(&line), gone, "{why:?}");
-        }
     }
 
     /// The server's lookup sees only the PATH it is given (plus the fixed install folders): a

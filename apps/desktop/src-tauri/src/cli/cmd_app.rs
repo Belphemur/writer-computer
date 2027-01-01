@@ -73,8 +73,8 @@ impl AppLink for SocketLink {
         routing: Routing,
         args: rmpv::Value,
     ) -> Result<rmpv::Value, ClientError> {
-        let dir = env
-            .data_dir()
+        let dir = crate::settings_snapshot::host_dir()
+            .map_or_else(|| env.data_dir(), Ok)
             .map_err(|_| ClientError::Protocol("no app data directory".into()))?;
         let vault = vault.map(|v| v.to_string_lossy().into_owned());
         client::call(

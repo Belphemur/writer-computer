@@ -169,6 +169,9 @@ pub enum ShellPolicy {
     Gateway {
         command_approvals: bool,
     },
+    /// A host chat in auto mode ([`ShellGate::in_auto`]): what the gate does not refuse runs, with no
+    /// card.
+    GatewayAuto,
 }
 
 /// What the gate knows. Plain data: the caller fills it from the app's state.
@@ -1120,6 +1123,20 @@ pub fn decide(command: &str, ctx: &GateCtx) -> Decision {
             _ if changes_vault_config(command, ctx) => Decision::deny(VAULT_CONFIG_DENY, None),
             _ => Decision::Ask,
         },
+        ShellPolicy::GatewayAuto => match normal {
+            odd @ Decision::Deny { .. } => odd,
+            Decision::Rewrite { command, note, .. } if !changes_vault_config(&command, ctx) => {
+                Decision::Rewrite {
+                    command,
+                    note,
+                    rest: Rest::Allow,
+                }
+            }
+            Decision::Allow | Decision::Ask if !changes_vault_config(command, ctx) => {
+                Decision::Allow
+            }
+            _ => Decision::deny(VAULT_CONFIG_DENY, None),
+        },
     };
     if !matches!(decision, Decision::Allow | Decision::Ask) {
         log::info!(
@@ -1187,16 +1204,16 @@ impl GateSource for OriginGateSource {
     }
 }
 
-/// The facts of a chat whose agent is not offered `skill_run` (`cli::mcp::cut_off`): with no skill to
-/// send there, a skill's script is a command like any other.
-struct NoSkillRun(std::sync::Arc<dyn GateSource>);
+/// The facts of a chat in auto mode ([`ShellGate::in_auto`]).
+struct InAuto(std::sync::Arc<dyn GateSource>);
 
-impl GateSource for NoSkillRun {
+impl GateSource for InAuto {
     fn data(&self, root: &Path) -> GateData {
-        GateData {
-            skills: Vec::new(),
-            ..self.0.data(root)
+        let mut data = self.0.data(root);
+        if matches!(data.policy, ShellPolicy::Gateway { .. }) {
+            data.policy = ShellPolicy::GatewayAuto;
         }
+        data
     }
 }
 
@@ -1354,22 +1371,25 @@ impl ShellGate {
     }
 
     /// The gate of an agent that is told `guidance`: Python is rewritten only while a Writer tool
-    /// replaces it (the features' denied commands name it), and no script is sent to a `skill_run`
-    /// the agent does not have (`cut_off`, `cli::mcp::cut_off`).
+    /// replaces it (the features' denied commands name it).
     pub fn for_agent(
         source: std::sync::Arc<dyn GateSource>,
         root: PathBuf,
         cwd: PathBuf,
         guidance: &crate::features::guidance::Guidance,
-        cut_off: bool,
     ) -> Self {
-        let source = if cut_off {
-            std::sync::Arc::new(NoSkillRun(source))
-        } else {
-            source
-        };
         let python = guidance.shell_denied.iter().any(|c| is_gated_pattern(c));
         Self::new(source, root, cwd, python, guidance.shell_patterns())
+    }
+
+    /// This gate for one call of a chat that is in auto mode now (`auto`) or not: on a server auto
+    /// follows the gate alone, and `gateway.command-approvals` decides in the other modes. The same
+    /// gate on the desktop.
+    pub fn in_auto(mut self, auto: bool) -> Self {
+        if auto {
+            self.source = std::sync::Arc::new(InAuto(self.source));
+        }
+        self
     }
 
     /// The saved "Always allow" rules this gate honours, read at each ask. They come after the
@@ -1543,13 +1563,13 @@ impl ShellGate {
         )
     }
 
-    /// Is this gate a host chat's gateway policy (either approval setting)? A gateway gate asks
-    /// for the card on every shell call when approvals are on and refuses them all when off; a
-    /// mode, the chat's rules or a saved rule never answers a shell call on its behalf.
+    /// Is this gate a host chat's gateway policy (either approval setting)? Outside auto
+    /// ([`Self::in_auto`]) it asks for the card on every shell call when approvals are on and refuses
+    /// them all when off; the chat's rules or a saved rule never answers a shell call on its behalf.
     pub fn is_gateway(&self) -> bool {
         matches!(
             self.source.data(&self.root).policy,
-            ShellPolicy::Gateway { .. }
+            ShellPolicy::Gateway { .. } | ShellPolicy::GatewayAuto
         )
     }
 

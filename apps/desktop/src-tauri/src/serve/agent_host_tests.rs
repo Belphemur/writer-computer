@@ -571,66 +571,6 @@ fn python_runs() -> bool {
     runs
 }
 
-/// A server whose agents have folders of their own, as in the image: a script is refused in one line
-/// on every route, and nothing offers, promises or sends to one.
-#[test]
-fn no_script_runs_on_a_server_that_refuses_them() {
-    use crate::pysandbox::on_host::REFUSAL;
-    let s = Served::as_identity(
-        |_| {},
-        |own| {
-            Some(crate::spawn_identity::SpawnIdentity {
-                runs_scripts: false,
-                ..own
-            })
-        },
-    );
-    let ran = |code: &str| s.call("run_python", json!({"code": code}));
-    assert_eq!(ran("print(1)"), Err(REFUSAL.into()));
-    let tools = s.tools();
-    for tool in ["run_python", "skill_run", "list_secrets"] {
-        assert!(!tools.iter().any(|t| t == tool), "{tool}");
-        assert!(s.call(tool, json!({})).is_err(), "{tool}");
-    }
-    assert!(tools.iter().any(|t| t == "skill_list"));
-    let silent = |what: &str, text: &str| {
-        for tool in ["run_python", "skill_run"] {
-            assert!(!text.contains(tool), "{what} names {tool}: {text}");
-        }
-    };
-    let served = s.message("tools/list", json!({}));
-    for tool in served["result"]["tools"].as_array().unwrap() {
-        silent(tool["name"].as_str().unwrap(), &tool.to_string());
-    }
-    let hello = s.message("initialize", json!({}));
-    let told = hello["result"]["instructions"].as_str().unwrap();
-    assert!(told.contains("skill_create"), "{told}");
-    silent("the server", told);
-    wait_for("the bundle", || {
-        s.skills().iter().any(|n| n == "writer-skills")
-    });
-    assert!(!s.skills().iter().any(|n| n == "writer-python"));
-    let out = s.shell(&["run_python", "code=print(1)"]);
-    assert_eq!(out.stderr, format!("writer: {REFUSAL}\n"));
-
-    // the layer below, which a skill's script reaches too
-    let refused = crate::pysandbox::app_run::engine_of(&*s.host.ipc_host());
-    let refused = refused.err().unwrap();
-    assert_eq!(refused.message, REFUSAL);
-
-    let find = |name: &str| Some(PathBuf::from("/usr/bin").join(name));
-    let said =
-        |dir: &Path| crate::features::agent_guidance(dir, &find, crate::features::HostKind::Host);
-    let rules = said(&s.data);
-    assert!(rules.shell_denied.is_empty(), "{:?}", rules.shell_denied);
-    assert!(!rules.shell_instructions.is_empty());
-    silent("the rules", &rules.instructions.join(" "));
-    silent("the shell's rules", &rules.shell_instructions.join(" "));
-    silent("the late route", &rules.shell_route.join(" "));
-    let (child, _settings) = crate::cli::Env::for_child(&s.child_env());
-    assert!(said(&child.data_dir().unwrap()).shell_denied.is_empty());
-}
-
 /// On a bare machine too a chat is handed Writer's bundle and the vault's skills, from the data
 /// folder as on the desktop.
 #[test]

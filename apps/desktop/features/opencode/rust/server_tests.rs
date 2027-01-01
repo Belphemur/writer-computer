@@ -1741,19 +1741,19 @@ fn files_of_a_host(id: &crate::spawn_identity::SpawnIdentity) -> std::path::Path
     let home = spec.env.iter().filter(|(k, _)| k == "XDG_CONFIG_HOME");
     let home: Vec<&str> = home.map(|(_, v)| v.as_str()).collect();
     assert_eq!(home, [dir.join(CONFIG_HOME_NAME).to_str().unwrap()]);
-    // the tools are the host's, not those of the thread that writes them (this one is no host's)
+    // its plugin serves the tools of a chat, as on the desktop
     let plugin = std::fs::read_to_string(dir.join("vault.tools/server.js")).unwrap();
-    assert!(plugin.contains("const TOOLS = [];"), "{plugin}");
-    assert!(!dir.join("vault.tools/tool-key").exists());
+    assert!(plugin.contains("\"temp_write\""), "{plugin}");
     server.shutdown();
     dir
 }
 
 /// What the program of a host reads, in the folder [`files_of_a_host`] gives, as a shell sees it.
 #[cfg(unix)]
-const READS: [&str; 5] = [
+const READS: [&str; 6] = [
     "cat \"$1/vault.json\"",
     "cat \"$1/vault.tools/server.js\"",
+    "cat \"$1/vault.tools/tool-key\"",
     "test -x \"$1/writer-shell\" && cat \"$1/writer-shell\"",
     "ls \"$1/xdg-config/opencode\"",
     "test -L \"$1/../bin/writer\"",

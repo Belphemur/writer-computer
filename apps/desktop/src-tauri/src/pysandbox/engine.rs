@@ -92,7 +92,7 @@ impl Engine {
     /// [`Self::layer_for`] and, for a vault the machine cannot give a layer though the sandbox
     /// offers one, the cause the answer names.
     pub fn layer_decision(&self, vault: &Path) -> (Layer, Option<String>) {
-        let offered = self.sandbox.layer();
+        let offered = self.sandbox.layer(&self.data_dir);
         if offered == Layer::Mounts {
             return (Layer::Mounts, None);
         }

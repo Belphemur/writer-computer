@@ -16,8 +16,7 @@
 //! the arguments as JSON on standard input, and hands the output back. The schema of each tool is
 //! the one the MCP server lists (`cli::mcp::input_schema`). Pure except [`ensure`].
 //!
-//! On a Writer server the chat-bound tools have no way to the host (`cli::mcp::cut_off`): the plugin
-//! declares none there, has no key, and keeps its hooks (the shell gate's and the permission one).
+//! It is the same on a Writer server, whose host opens the app's socket for it (`serve::host`).
 //!
 //! The plugin is a folder, `<app data>/opencode/<vault id>.tools/` (on a server below the folder the
 //! agents only read, `ChildFiles`), of one file, `server.js` (the
