@@ -28,6 +28,7 @@ use super::remote_url::{self, RemoteUrl, Scheme};
 use super::ssh;
 use super::vouch;
 use crate::features::scope::Spawner;
+use crate::features::secrets::SecretValue;
 use crate::features::HostKind;
 use crate::process_run::{run as run_bounded, RunOptions};
 pub use crate::process_run::{Output, RunError};
@@ -82,6 +83,9 @@ pub struct Exec {
     /// The key a headless host reaches an SSH remote with, instead of the one in use (one that is
     /// being checked).
     ssh_key: Option<ssh::Slot>,
+    /// A headless host keeps its agents from what this runner's children hold
+    /// ([`Exec::with_agents_confined`]).
+    agents_confined: bool,
 }
 
 impl Exec {
@@ -101,6 +105,7 @@ impl Exec {
             vouch_allowed: true,
             probe_cap: PROBE_CAP,
             ssh_key: None,
+            agents_confined: false,
         }
     }
 
@@ -122,6 +127,17 @@ impl Exec {
     pub fn with_ssh_key(mut self, slot: Option<ssh::Slot>) -> Exec {
         self.ssh_key = slot;
         self
+    }
+
+    /// The host's agents are confined: without it, a key that the user mounted is not used
+    /// ([`ssh::check_mounted`]).
+    pub fn with_agents_confined(mut self, confined: bool) -> Exec {
+        self.agents_confined = confined;
+        self
+    }
+
+    pub(super) fn agents_confined(&self) -> bool {
+        self.agents_confined
     }
 
     /// A smaller cap on a probe's output (tests).
@@ -602,10 +618,11 @@ impl Exec {
     /// [`Exec::run_git`] on a headless host: the same checks whether Writer has a login or not, since
     /// nothing there is anybody's own setup. The remote must be one a host talks to
     /// ([`RemoteUrl::for_server`]) as git itself will use it, the one address for both directions (git
-    /// pushes to every `pushurl` there is), and the configuration must run nothing. Over SSH the call has
-    /// an agent of its own ([`ssh::Session`]), started when everything else is ready; the configuration
-    /// is looked at again right before `git` starts, since that took a while. (What changes after that is
-    /// read by `git`, whose `ssh` still knows only the accepted host and has the one repository's key.)
+    /// pushes to every `pushurl` there is), and the configuration must run nothing. Over SSH the call is
+    /// given the key ([`ssh::Session`]) when everything else is ready; the configuration is looked at
+    /// again right before `git` starts, since the store may take a while to answer. (What changes after
+    /// that is read by `git`, whose `ssh` still knows only the accepted host and has the one
+    /// repository's key.)
     fn run_host_git(
         &self,
         root: &Path,
@@ -639,7 +656,7 @@ impl Exec {
         if url.scheme == Scheme::Ssh {
             let mut cmd = self.git(root, None, args);
             let what = describe(&cmd);
-            let _session = self.ssh_session(root, &url, timeout, Some(&mut cmd))?;
+            let _session = self.ssh_session(root, &url, Some(&mut cmd))?;
             if !watched.unchanged() {
                 let line = guard::refusal_line("config changed");
                 return Err(TransportError::line(&line));
@@ -659,7 +676,6 @@ impl Exec {
         &self,
         root: &Path,
         url: &RemoteUrl,
-        life: Duration,
         cmd: Option<&mut Command>,
     ) -> Result<ssh::Session, TransportError> {
         let no_key = || TransportError::line("The server has no key for this remote");
@@ -667,18 +683,15 @@ impl Exec {
             Some(slot) => slot,
             None => ssh::Known::read(root)?.in_use.ok_or_else(no_key)?,
         };
-        let key = match slot {
-            ssh::Slot::Mounted => match ssh::mounted(root) {
-                Some(ssh::Mounted::Key(key)) => Some(key),
-                _ => None,
-            },
-            slot => self
-                .vouch_ports
-                .as_ref()
-                .and_then(|p| p.secrets.deploy_key(slot)),
-        };
-        let key = key.ok_or_else(no_key)?;
-        let session = ssh::Session::open(self, root, url, slot, &key, life)?;
+        let open = |key: &SecretValue| ssh::Session::open(self, root, url, key);
+        let session = match slot {
+            ssh::Slot::Mounted => open(&ssh::known_mounted(self, root)?.secret),
+            slot => {
+                let ports = self.vouch_ports.as_ref();
+                let key = ports.and_then(|p| p.secrets.deploy_key(slot));
+                open(&key.ok_or_else(no_key)?)
+            }
+        }?;
         if let Some(cmd) = cmd {
             session.apply(cmd);
         }
@@ -687,7 +700,7 @@ impl Exec {
 
     /// How the forge of `url` greets the vault's key ([`ssh::Session::greeting`]).
     pub fn ssh_greeting(&self, root: &Path, url: &RemoteUrl) -> Option<String> {
-        self.ssh_session(root, url, QUICK_TIMEOUT, None)
+        self.ssh_session(root, url, None)
             .ok()?
             .greeting(self, root, url)
     }
@@ -857,7 +870,7 @@ impl Exec {
     }
 
     /// `timeout`, cut to what the [`Exec::with_deadline`] has left (`Timeout` when nothing is).
-    pub(super) fn budget(&self, timeout: Duration) -> Result<Duration, RunError> {
+    fn budget(&self, timeout: Duration) -> Result<Duration, RunError> {
         match self.deadline {
             Some(d) => {
                 let left = d.saturating_duration_since(Instant::now());

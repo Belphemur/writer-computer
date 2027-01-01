@@ -53,6 +53,7 @@ use super::guard::Watched;
 use super::ssh;
 use super::transport::{Exec, Helper};
 use crate::features::scope::Spawner;
+use crate::features::secrets::SecretValue;
 use crate::features::{Host, HostKind};
 use crate::ipc::peer::{self, PeerId, Processes};
 #[cfg(unix)]
@@ -98,8 +99,8 @@ pub trait Secrets: Send + Sync {
     fn token(&self) -> Option<String>;
     /// The forge CLI's token for a host: [`Forge::token`].
     fn cli(&self, forge: &Forge, host: &str) -> Option<String>;
-    /// The private half of a deploy key of a headless host, for an `ssh-agent` of one call.
-    fn deploy_key(&self, _slot: ssh::Slot) -> Option<String> {
+    /// The private half of a deploy key of a headless host, for the `ssh` of one call.
+    fn deploy_key(&self, _slot: ssh::Slot) -> Option<SecretValue> {
         None
     }
 }
@@ -115,21 +116,20 @@ struct HostSecrets {
 }
 
 impl HostSecrets {
-    fn stored(&self, key: &str) -> Option<String> {
+    fn stored(&self, key: &str) -> Option<SecretValue> {
         crate::features::secrets::secret_with(self.host.secrets()?, "git", key)
             .ok()
             .flatten()
-            .map(|v| v.expose().to_string())
-            .filter(|t| !t.is_empty())
+            .filter(|v| !v.expose().is_empty())
     }
 }
 
 impl Secrets for HostSecrets {
     fn token(&self) -> Option<String> {
-        self.stored(self.token)
+        self.stored(self.token).map(|v| v.expose().to_string())
     }
 
-    fn deploy_key(&self, slot: ssh::Slot) -> Option<String> {
+    fn deploy_key(&self, slot: ssh::Slot) -> Option<SecretValue> {
         self.stored(slot.secret()?)
     }
 
@@ -280,10 +280,13 @@ impl Drop for Vouch {
     }
 }
 
+/// How the name of every [`private_dir`] begins.
+pub(super) const PRIVATE_DIR: &str = "wgc-";
+
 /// A new directory in `within`, the OS temp dir for a socket (a short path: a Unix socket's is capped
 /// near 100 bytes), mode 0700, with a name nobody can guess.
 pub(super) fn private_dir(within: &Path) -> std::io::Result<PathBuf> {
-    let name = format!("wgc-{}", &crate::ipc::endpoint::new_token()[..16]);
+    let name = format!("{PRIVATE_DIR}{}", &crate::ipc::endpoint::new_token()[..16]);
     let dir = within.join(name);
     let mut make = std::fs::DirBuilder::new();
     #[cfg(unix)]

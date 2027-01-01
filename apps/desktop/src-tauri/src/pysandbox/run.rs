@@ -659,7 +659,6 @@ pub(super) fn seccomp_pipe(
 ) -> Result<(std::os::fd::OwnedFd, std::os::fd::RawFd), Error> {
     use std::io::Write;
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-    use std::os::unix::process::CommandExt;
     let mut fds = [0 as libc::c_int; 2];
     // close-on-exec from the start, so no program started meanwhile inherits either end
     // SAFETY: the call fills two descriptors that this function owns from here on.
@@ -688,15 +687,7 @@ pub(super) fn seccomp_pipe(
     w.write_all(bytes).map_err(Error::from)?;
     drop(w);
     let number = read.as_raw_fd();
-    // SAFETY: between fork and exec the closure only clears one flag with `fcntl`.
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::fcntl(number, libc::F_SETFD, 0) == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
+    crate::process_run::inherit(cmd, number);
     Ok((read, number))
 }
 

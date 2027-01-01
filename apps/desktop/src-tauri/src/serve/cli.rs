@@ -1145,7 +1145,7 @@ mod tests {
         // SAFETY: as above, `low` is this test's own.
         unsafe { libc::close(low) };
         assert!(fd >= 200);
-        assert!(matches!(take_git_key(fd), Mounted::Key(k) if k == "a key\n"));
+        assert!(matches!(take_git_key(fd), Mounted::Key(k) if k.secret.expose() == "a key\n"));
         assert!(matches!(take_git_key(fd), Mounted::Unreadable));
     }
 
@@ -1191,7 +1191,7 @@ mod tests {
         writer.write_all(b"a key\n").unwrap();
         drop(writer);
         let key = take_git_key(reader.into_raw_fd());
-        assert!(matches!(key, Mounted::Key(k) if k == "a key\n"));
+        assert!(matches!(key, Mounted::Key(k) if k.secret.expose() == "a key\n"));
     }
 
     #[test]

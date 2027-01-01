@@ -8,6 +8,7 @@ use super::*;
 use crate::agent::api::{
     FileChange, FileChangeKind, TurnFinished, TurnStarted, TURN_FINISHED, TURN_STARTED,
 };
+use crate::agent_confinement::Confinement;
 use crate::cli::EXIT_FAIL;
 use crate::config::ConfigValue;
 use crate::features::git::sync::{self, fake_git, Mode, Ran};
@@ -74,6 +75,18 @@ impl Rig {
 
     fn over(dir: Arc<tempfile::TempDir>) -> Rig {
         Rig::of(Served::at(dir, |_| {}, Some))
+    }
+
+    /// A host whose agents are confined. (What it starts for them is not this machine's to confine.)
+    fn confined(dir: Arc<tempfile::TempDir>) -> Rig {
+        Rig::of(Served::at(
+            dir,
+            |_| {},
+            |mut agents| {
+                agents.rule.by = Confinement::Landlock { scoped: false };
+                Some(agents)
+            },
+        ))
     }
 
     fn of(s: Served) -> Rig {
@@ -785,7 +798,7 @@ impl Rig {
         let bin = self.s.dir.path().join("bin");
         std::fs::create_dir_all(&bin).unwrap();
         let text = format!(
-            "#!/bin/sh\nfor a in \"$@\"; do last=$a; case \"$a\" in IdentityAgent=*) s=${{a#*=}};; esac; done\nSSH_AUTH_SOCK=\"$s\" ssh-add -L >> '{}'\n{first}\neval \"exec '{}/git' ${{last#git-}}\"\n",
+            "#!/bin/sh\nwas=\nfor a in \"$@\"; do last=$a; if [ \"$was\" = -i ]; then key=$a; fi; was=$a; done\nssh-keygen -y -P '' -f \"$key\" >> '{}'\n{first}\neval \"exec '{}/git' ${{last#git-}}\"\n",
             self.s.dir.path().join("held").display(),
             test_script::git_dir().unwrap().display()
         );
@@ -809,6 +822,18 @@ impl Rig {
         self.shows(HOST_KEY);
         let url = format!("ssh://git@forge.test{}", bare.display());
         (bare, url)
+    }
+
+    /// The user's own key, as `writer serve` takes it at its start.
+    fn mount_a_key(&self) {
+        let file = self.home.path().join("key");
+        let made = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "mine", "-f"])
+            .arg(&file)
+            .status();
+        assert!(made.unwrap().success());
+        let key = crate::git::ssh::read_mounted(std::fs::File::open(&file).unwrap());
+        crate::git::ssh::mount(&self.s.root, key);
     }
 
     fn prepare(&self, args: Value) -> Value {
@@ -1278,19 +1303,12 @@ fn a_mounted_key_is_used_from_memory() {
     if !test_script::openssh() {
         return;
     }
-    let r = Rig::new(&[("Plan.md", "one\n")]);
+    let r = Rig::confined(folder(&[("Plan.md", "one\n")]));
     let (_, url) = r.ssh_remote();
     let args = json!({"url":url,"key":"mounted"});
     let none = r.ask("git.ssh.prepare", args.clone()).unwrap_err();
     assert_eq!(none, "This server has no key file");
-    let file = r.home.path().join("key");
-    let made = std::process::Command::new("ssh-keygen")
-        .args(["-q", "-t", "ed25519", "-N", "", "-C", "mine", "-f"])
-        .arg(&file)
-        .status();
-    assert!(made.unwrap().success());
-    let key = crate::git::ssh::read_mounted(std::fs::File::open(&file).unwrap());
-    crate::git::ssh::mount(&r.s.root, key);
+    r.mount_a_key();
     assert_eq!(r.status()["keyFile"], true);
     let s = r.prepare(args);
     assert_eq!(s["ssh"]["key"]["source"], "mounted");
@@ -1352,6 +1370,45 @@ fn a_mounted_key_is_used_from_memory() {
         r.stored("deploy-key"),
         None,
         "a key that is not used is not kept"
+    );
+}
+
+/// An agent that nothing confines can copy the key out of a call, and a key file may be the user's own.
+/// The key the server makes is used there.
+#[test]
+fn a_mounted_key_is_refused_where_nothing_confines_the_agents() {
+    if !test_script::openssh() {
+        return;
+    }
+    let r = Rig::confined(folder(&[("Plan.md", "one\n")]));
+    let (_, url) = r.ssh_remote();
+    r.mount_a_key();
+    let mounted = json!({"url":url,"key":"mounted"});
+    r.prepare(mounted.clone());
+    let setup = json!({"url":url,"auth":"mounted-key","hostKeys":r.fingerprints()});
+    assert_eq!(r.setup(setup.clone())["error"], Value::Null);
+
+    // started again without the confinement: the key that worked is not used either
+    let r = r.restarted();
+    r.play_ssh(":");
+    r.held();
+    let s = r.sync();
+    assert_eq!(
+        (&s["error"], &s["errorKind"]),
+        (&json!(crate::git::ssh::UNCONFINED), &json!("key-file")),
+        "{s}"
+    );
+    for (command, args) in [("git.ssh.prepare", mounted), ("git.setup", signed(setup))] {
+        let line = r.ask(command, args).unwrap_err();
+        assert_eq!(line, crate::git::ssh::UNCONFINED, "{command}");
+    }
+    assert_eq!(r.held(), "", "no child had it");
+    r.prepare(json!({"url":url,"key":"made"}));
+    let s = r.setup(json!({"url":url,"auth":"deploy-key"}));
+    assert_eq!(
+        (&s["error"], &s["auth"]),
+        (&Value::Null, &json!("deploy-key")),
+        "{s}"
     );
 }
 

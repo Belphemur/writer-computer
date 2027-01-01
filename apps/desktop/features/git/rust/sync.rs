@@ -18,6 +18,7 @@
 //!   claim the watcher's events and apply them after the typing idle (`web/lib/remote-apply.ts`).
 
 use super::runtime::{self, Needs, SyncFailure, Vaults};
+use crate::agent_confinement::Confinement;
 use crate::features::scope::FeatureScope;
 use crate::features::{lifecycle, Host};
 use crate::git::sync::{self as engine, Options};
@@ -84,11 +85,18 @@ pub(super) fn token_in(store: &crate::plugin_secrets::PluginSecrets) -> bool {
         .is_ok_and(|keys| keys.iter().any(|k| k == TOKEN_KEY))
 }
 
+/// Does something keep the agents of this host from what its other children hold?
+pub(super) fn agents_confined(host: &dyn Host) -> bool {
+    host.spawn_identity()
+        .is_some_and(|agents| agents.rule.by != Confinement::None)
+}
+
 /// The children runner of the running feature (its scope's), `None` while it is off.
 pub fn exec_of(host: &dyn Host) -> Option<Exec> {
     let exec = Exec::new(scope_of(host)?.spawner())
         .on(host.features()?.host_kind)
-        .with_vouch_ports(vouch::Ports::of(host));
+        .with_vouch_ports(vouch::Ports::of(host))
+        .with_agents_confined(agents_confined(host));
     // tests never read the user's git configuration (a global `commit.gpgsign` would call the
     // user's signer)
     #[cfg(test)]
