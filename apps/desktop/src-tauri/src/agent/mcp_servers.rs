@@ -42,9 +42,9 @@ pub enum McpTransport {
     Stdio,
 }
 
-/// The name of one value of a server that can be a secret: `header.<name>`, `env.<name>`, `args`,
-/// `path`, `client-secret` or `client-id` (only where the program does not say it). The same text on the wire, in the list and at the end of the name it is
-/// stored under. `args` is the JSON array of the arguments.
+/// The name of one value of a server that can be a secret: `header.<name>`, `env.<name>`, `args` (the
+/// JSON array of the arguments), `path`, `client-secret`, or `client-id` where the agent's program does
+/// not say it itself. It is the same text on the wire, in the list and at the end of [`store_key`].
 #[derive(
     Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, specta::Type,
 )]
@@ -600,7 +600,7 @@ pub fn replace(
     if !ready() {
         return Err(Refused::GivenUp);
     }
-    let (count, secret_count) = (servers.len(), values.len());
+    let (count, value_count) = (servers.len(), values.len());
     let (prefix, values) = (store_prefix(backend), SecretValues(values));
     // The values first, then the list, then the old values go. Until the list is there the old one
     // starts, so what it has for another place than any of the new servers stays; what it has for the
@@ -641,7 +641,7 @@ pub fn replace(
     {
         log::warn!(target: "agent", "the values of replaced mcp servers could not be removed");
     }
-    log::info!(target: "agent", "mcp servers replaced (servers={count}, values={secret_count})");
+    log::info!(target: "agent", "mcp servers replaced (servers={count}, values={value_count})");
     Ok(())
 }
 

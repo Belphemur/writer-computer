@@ -24,6 +24,7 @@ On the other machine:
 - An SSH server.
 - A user who can run `docker` without `sudo`: a member of the `docker` group, or a user with rootless Docker. Members of the `docker` group have the same power as root on that machine.
 - An x86_64 (amd64) processor. The Writer server image is made for it.
+- Linux 6.18 or newer. `uname -r` shows the version. On an older one the server still runs, and its row in Settings > Server says what that changes.
 
 On this computer:
 

@@ -384,6 +384,13 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+/// The password of every export a test makes, and one that opens none of them. What is nearly the
+/// right one is made from it.
+#[cfg(test)]
+pub(crate) const TEST_PASSWORD: &str = "correct horse battery";
+#[cfg(test)]
+pub(crate) const WRONG_PASSWORD: &str = "another password";
+
 /// [`seal`] at the least cost Argon2 takes with 4 lanes: a file is read with the cost it says, so a
 /// test that opens thousands of them does not wait for 64 MiB each.
 #[cfg(test)]
@@ -417,7 +424,7 @@ pub(crate) fn sealed_by_hand(text: &str, password: &Password) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{TEST_PASSWORD as PASSWORD, *};
     use crate::plugin_secrets::MAX_SECRET_BYTES;
 
     thread_local! {
@@ -425,7 +432,6 @@ mod tests {
         pub(super) static DERIVED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     }
 
-    const PASSWORD: &str = "correct horse battery";
     const DAMAGED: Error = Error::WrongPasswordOrDamaged;
 
     fn values(pairs: &[(&str, &str)]) -> SecretValues {
@@ -542,8 +548,9 @@ mod tests {
     #[test]
     fn a_password_typed_with_the_other_form_of_an_accent_opens_the_file() {
         let secrets = values(&[("A", "1")]);
-        let file = cheap(&secrets, "me\u{301}lange du matin");
-        assert_eq!(opened(&file, "m\u{e9}lange du matin").unwrap(), secrets.0);
+        let typed = |accent: &str| format!("{PASSWORD} {accent}");
+        let file = cheap(&secrets, &typed("e\u{301}"));
+        assert_eq!(opened(&file, &typed("\u{e9}")).unwrap(), secrets.0);
     }
 
     #[test]
@@ -606,7 +613,8 @@ mod tests {
     fn a_wrong_password_and_the_header_of_another_file_are_the_same_error() {
         let secrets = values(&[("A", "1")]);
         let (a, b) = (cheap(&secrets, PASSWORD), cheap(&secrets, PASSWORD));
-        for wrong in ["", "correct horse batter", "correct horse battery "] {
+        let (cut, longer) = (&PASSWORD[..PASSWORD.len() - 1], format!("{PASSWORD} "));
+        for wrong in [&PASSWORD[..0], cut, &longer] {
             assert_eq!(opened(&a, wrong).unwrap_err(), DAMAGED);
         }
         let swapped = format!(
@@ -719,14 +727,14 @@ mod tests {
         let decomposed = "e\u{301}".repeat(12);
         assert!(Password::chosen(&twelve, &decomposed).is_ok());
         let eleven = "e\u{301}".repeat(11);
-        for short in ["", "elevenchars", &eleven] {
+        for short in [&PASSWORD[..0], &PASSWORD[..11], &eleven] {
             assert_eq!(
                 Password::chosen(short, short).unwrap_err(),
                 Error::PasswordTooShort
             );
         }
         assert_eq!(
-            Password::chosen(&twelve, "something else").unwrap_err(),
+            Password::chosen(&twelve, PASSWORD).unwrap_err(),
             Error::PasswordsDiffer
         );
         assert!(Error::PasswordTooShort.to_string().contains("12"));

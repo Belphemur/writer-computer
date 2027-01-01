@@ -99,6 +99,10 @@ impl Confinement {
             Self::None => return "not confined".into(),
         };
         let open = match (self.reaches(bus), self) {
+            // it has no say over a socket file, the key agent's among them (accepted, 2027-01-01)
+            (false, Self::Landlock { .. }) if bus.is_some() => {
+                ", the secret store's key agent is reachable"
+            }
             (false, _) => "",
             // the one way the server comes to that by itself
             (true, Self::Landlock { scoped: false }) => {
@@ -296,7 +300,7 @@ mod tests {
         assert_eq!(label(bwrap(), Some(&file)), "confined (bubblewrap)");
         assert_eq!(
             label(landlock(true), Some(&abstract_)),
-            "confined (Landlock)"
+            "confined (Landlock, the secret store's key agent is reachable)"
         );
         // a server with no bus has nothing to reach
         assert_eq!(label(landlock(false), None), "confined (Landlock)");

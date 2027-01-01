@@ -7,6 +7,7 @@ Writer can set up its server for you, in Settings > Server. If you prefer to sta
 ## What you need
 
 - A machine with Docker Engine and Docker Compose, and an x86_64 (amd64) processor.
+- Linux 6.18 or newer on that machine. `uname -r` shows the version. On an older one the server still runs, with a weaker wall around the agents, and its row in Settings > Server says so.
 - A folder with your notes there, or an empty one.
 
 ## Start it
@@ -60,14 +61,13 @@ Do not put the passphrase itself in `environment`. Docker shows those values to 
 
 ## The wall around each agent
 
-Each agent, and each Python script it writes, is kept out of the server's own folders and secrets. How depends on the machine:
+Each agent, and each Python script it writes, is kept out of the server's own folders and secrets. The Compose file uses bubblewrap for that, as Writer's own setup does. What you get otherwise depends on the machine:
 
-| What the machine allows                    | What the server uses                                            |
-| ------------------------------------------ | --------------------------------------------------------------- |
-| The `security_opt` lines of the file       | bubblewrap: the agent does not see those folders at all         |
-| Docker's own settings, Linux 6.12 or newer | Landlock: the system refuses those folders and the secret store |
-| Docker's own settings, Linux 6.2 to 6.11   | Landlock, for the folders only                                  |
-| An older Linux, or no Landlock             | Writer's check of the agent's commands only                     |
+| What the machine allows              | What the server uses                                                                                                                                                                                                 |
+| ------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| The `security_opt` lines of the file | bubblewrap: the agent does not see those folders at all                                                                                                                                                              |
+| Docker's own settings                | Landlock: the system refuses those folders and the secret store. An agent can still reach the program that holds the key of the secrets, and make it forget the key until the next start. It cannot read the secrets |
+| No Landlock                          | Writer's check of the agent's commands only                                                                                                                                                                          |
 
 The server's row in Settings > Server says which one it is, and what Python scripts can do. Scripts reach the internet only with bubblewrap, and only once you turn that on for Python. The `security_opt` lines of the file allow bubblewrap:
 
@@ -75,7 +75,7 @@ The server's row in Settings > Server says which one it is, and what Python scri
 - `systempaths=unconfined` shows the container all of `/proc`. The sandbox needs that to make a `/proc` of its own.
 - `apparmor=unconfined` is needed on Debian and Ubuntu only, where Docker's AppArmor profile refuses every mount.
 
-These lines loosen Docker's own wall around the container a little, in exchange for a wall inside it, around each agent and script. If you do not want that, remove them. The table says what is left: with Landlock, scripts run offline only, and before Linux 6.12 they cannot install packages. Without Landlock, no script runs.
+These lines loosen Docker's own wall around the container a little, in exchange for a wall inside it, around each agent and script. If you do not want that, remove them. The table says what is left: with Landlock, scripts run offline only. Without Landlock, no script runs.
 
 ## Update
 
