@@ -153,17 +153,23 @@ impl Rpc for GitTool {
             let link = host.app_link_port().ok_or_else(no_server)?;
             let data = call.host.data_dir().ok_or_else(no_server)?;
             let root = call.vault()?.root.clone();
+            let wanted = call.wanted.clone();
             on_server(move || {
+                // it waited for a thread: whoever asked may be gone, and the tool may write
+                if !wanted.still() {
+                    let why = "the caller closed the connection";
+                    return Err(IpcError::new(ErrorCode::Unavailable, why));
+                }
                 // the server of a backend is of no chat, and none of these tools needs one
                 let link = link.link(InAppCall {
                     chat: String::new(),
                     tool_call: None,
-                    alive: Arc::new(|| true),
+                    alive: Arc::new(move || wanted.still()),
                 });
                 let env = Env::in_the_app(data, Spawner::detached(), link);
-                mcp::run_in_host(TOOL, args, &root, &env)
+                Ok(mcp::run_in_host(TOOL, args, &root, &env))
             })
-            .await
+            .await?
         })
     }
 }

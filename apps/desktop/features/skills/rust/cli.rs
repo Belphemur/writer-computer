@@ -115,7 +115,7 @@ fn python_live(env: &Env) -> bool {
                     data_dir: &dir,
                     spawner: Some(&spawner),
                 };
-                crate::pysandbox::skill_code_runs(&m, || crate::pysandbox::sandbox_found(&find))
+                crate::pysandbox::skill_code_runs(&m, crate::pysandbox::sandbox_found)
             });
             super::write::python_route(offered, true) == super::write::PythonRoute::Code
         })

@@ -28,7 +28,8 @@
 //!   decided with the user; it kept some cards before). What stands in `auto` is not a mode's: the
 //!   shell gate's refusals (secrets, pip, offline curl), the denies of the config file, and the cards
 //!   the app itself shows (a skill it is asked to write or that changed, a run with secrets). In a
-//!   chat of the gateway three requests are left to the gateway, which asks or refuses ([`ModePolicy::left_to_the_gateway`]);
+//!   chat of the gateway one request is left to the gateway, which refuses it: an edit of the vault's
+//!   configuration ([`ModePolicy::left_to_the_gateway`]);
 //! - creating a **worktree** is a card outside `auto` whatever was saved: OpenCode files it under
 //!   `edit`, and it runs the project's start command ([`creates_worktree`]).
 //!

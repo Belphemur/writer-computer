@@ -125,9 +125,8 @@ impl SpawnIdentity {
         self.rule.confine(cmd)
     }
 
-    /// The part of [`Self::apply`] every child of a server gets, also one held by a sandbox of its
-    /// own (`features::scope::Held`).
-    pub fn no_new_privileges(cmd: &mut Command) {
+    /// The part of [`Self::apply`] that is not the confinement.
+    fn no_new_privileges(cmd: &mut Command) {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::process::CommandExt;

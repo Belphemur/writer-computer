@@ -32,7 +32,7 @@ pub enum Reads {
     Only(Vec<PathBuf>),
     /// The whole disk, read-only. For the install phase, which runs `uv` and no script of the
     /// agent's: `uv` has to find the interpreter wherever the person put it. On a server, but for
-    /// the folders no agent may see (`Spawner::kept_from_children`).
+    /// the folders no agent may see (`Context::server`).
     Everything { but: Vec<PathBuf> },
 }
 
@@ -914,9 +914,8 @@ impl Sandbox for Bubblewrap {
             "-c",
             ":",
         ]);
-        probe(cmd).map_err(|why| {
-            format!("bwrap cannot start here ({why}); unprivileged user namespaces may be disabled")
-        })
+        // its own words, which say what is missing (`mode::Place::explain`)
+        probe(cmd)
     }
 
     fn wrap(&self, policy: &Policy, program: &Path, args: &[OsString]) -> Result<Wrapped, String> {
@@ -1004,22 +1003,37 @@ pub fn install_hint(os: crate::platform::Os) -> &'static str {
     match os {
         crate::platform::Os::MacOs => "sandbox-exec ships with macOS",
         crate::platform::Os::Linux => {
-            "install bubblewrap (apt install bubblewrap, dnf install bubblewrap)"
+            "install bubblewrap (apt install bubblewrap, dnf install bubblewrap) and allow unprivileged user namespaces"
         }
     }
 }
 
-/// The first of `candidates` that works here; when none does, every reason, so the error tells
-/// the person what each one lacked.
-pub fn pick(candidates: Vec<Box<dyn Sandbox>>) -> Result<Box<dyn Sandbox>, Error> {
-    let mut why = Vec::new();
+/// The first of `candidates` that works here, and what each one before it said.
+pub(super) fn first_working(candidates: Vec<Box<dyn Sandbox>>) -> Picked {
+    let mut failed = Vec::new();
     for c in candidates {
         match c.check() {
-            Ok(()) => return Ok(c),
-            Err(reason) => why.push(format!("{}: {reason}", c.name())),
+            Ok(()) => return (Some(c), failed),
+            Err(why) => failed.push((c.name(), why)),
         }
     }
-    Err(Error::NoSandbox(why.join("; ")))
+    (None, failed)
+}
+
+/// What [`first_working`] finds.
+pub(super) type Picked = (Option<Box<dyn Sandbox>>, Vec<(&'static str, String)>);
+
+/// [`first_working`]; when none does, every reason, so the error tells the person what each one
+/// lacked.
+pub fn pick(candidates: Vec<Box<dyn Sandbox>>) -> Result<Box<dyn Sandbox>, Error> {
+    let (found, failed) = first_working(candidates);
+    found.ok_or_else(|| {
+        let why: Vec<String> = failed
+            .iter()
+            .map(|(n, why)| format!("{n}: {why}"))
+            .collect();
+        Error::NoSandbox(why.join("; "))
+    })
 }
 
 /// What this machine may have, best first: macOS `sandbox-exec`; Linux `bwrap`, else Landlock.

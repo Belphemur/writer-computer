@@ -55,5 +55,6 @@ pub fn fake_engine(dir: &Path, network: bool) -> Arc<Engine> {
         env: vec![("PATH".into(), "/usr/bin:/bin".into())],
         find: Arc::new(move |n: &str| (n == "python3").then(|| py.clone())),
         sandbox: Box::new(Passthrough),
+        server: None,
     })
 }

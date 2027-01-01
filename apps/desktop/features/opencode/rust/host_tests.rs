@@ -1097,7 +1097,15 @@ fn it_has_every_tool_on_one_route_and_follows_the_switches() {
         s.ok("git_status", json!({})),
         "as a Claude chat's"
     );
-    assert_eq!(shell(&s, &env, &["git:status"]).code, EXIT_FAIL);
+    // not with the mark of Writer's MCP server either, which a shell can set
+    let mut marked = env.clone();
+    let mark = crate::cli::mcp::NATIVE_CHAT_BOUND;
+    marked.push((crate::cli::mcp::NATIVE_ENV.into(), mark.into()));
+    for env in [&env, &marked] {
+        let out = shell(&s, env, &["git:status"]);
+        assert_eq!(out.code, EXIT_FAIL);
+        assert!(out.stderr.contains("only the server"), "{}", out.stderr);
+    }
 
     let text = |reply: &Value| reply.to_string();
     assert!(text(rows).contains("Projects/A.md") || text(rows).contains("hours"));

@@ -6,7 +6,8 @@
 //! only copies the answer. In a child of a headless host those facts are the host's, as it published
 //! them (`settings_snapshot`), under what holds in every mode of the host's chats: what is refused in
 //! auto (the mode is not known here). Whether a command that is not refused needs an approval is the
-//! host's answer, when the backend asks it. Not a tool of the agent (`mcp::EXCLUDED`), and it writes nothing.
+//! host's answer, which the plugin of a server has the backend ask for every command, whatever rule
+//! is saved (`ASKS_SHELL` in its `server.js`). Not a tool of the agent (`mcp::EXCLUDED`), and it writes nothing.
 
 use super::args::Args;
 use super::registry::CommandSpec;

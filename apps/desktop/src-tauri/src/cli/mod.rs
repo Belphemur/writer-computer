@@ -735,13 +735,24 @@ pub(crate) fn feature_off(spec: &registry::CommandSpec, env: &Env) -> Option<Str
             None => {}
         }
     }
-    if spec.in_host.is_some() && env.outside_the_host() && !env.is_backends_server() {
-        return Some(format!(
-            "{}: only the server can run it; use Writer's tools for this",
-            spec.name
-        ));
+    // the `writer mcp` of a backend offers them: it has the server run them (`mcp::call_result`)
+    if !env.is_backends_server() {
+        if let Some(why) = only_in_the_host(spec, env) {
+            return Some(why);
+        }
     }
     spec.gate.and_then(|gate| gate(env))
+}
+
+/// Why this process cannot run `spec` itself, whatever it says it is: what the command works on is
+/// in the server's own folder (`CommandSpec::in_host`).
+fn only_in_the_host(spec: &registry::CommandSpec, env: &Env) -> Option<String> {
+    (spec.in_host.is_some() && env.outside_the_host()).then(|| {
+        format!(
+            "{}: only the server can run it; use Writer's tools for this",
+            spec.name
+        )
+    })
 }
 
 /// Run one invocation. `argv` excludes the program name.
@@ -801,7 +812,7 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
         Ok(a) => a,
         Err(e) => return usage_outcome(e.text(), Some(spec.name)),
     };
-    if let Some(message) = feature_off(spec, env) {
+    if let Some(message) = feature_off(spec, env).or_else(|| only_in_the_host(spec, env)) {
         return Outcome {
             code: EXIT_FAIL,
             stdout: String::new(),

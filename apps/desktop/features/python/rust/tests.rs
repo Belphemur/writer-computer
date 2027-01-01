@@ -188,7 +188,7 @@ fn the_tool_is_always_listed_and_its_description_says_whether_the_network_is_ava
 
 /// The exact line of a call that asks for the network while the setting is off.
 const NETWORK_OFF: &str =
-    "Network is off for Python: turn it on in Settings > Agent > Python, or run without online=true.";
+    "Python runs offline only here (the network is off for Python; turn it on in Writer's Settings > Agent > Python): run without online=true.";
 
 mod guidance_tests {
     use super::super::guidance::{
@@ -1137,12 +1137,30 @@ mod secrets {
     /// not only by the command, and opens no card: no answer could run it.
     #[test]
     fn where_scripts_run_offline_only_an_online_run_is_refused_with_no_card() {
-        let (h, _home) = host_with_home();
-        let server = tempfile::tempdir().unwrap();
-        let _server = crate::settings_snapshot::ChildGuard::of_server(
-            server.path(),
-            crate::pysandbox::Mode::OfflineOnly("the reason".into()),
-        );
+        struct Offline;
+        impl crate::pysandbox::Sandbox for Offline {
+            fn name(&self) -> &'static str {
+                "offline"
+            }
+            fn check(&self) -> Result<(), String> {
+                Ok(())
+            }
+            fn wrap(
+                &self,
+                policy: &crate::pysandbox::Policy,
+                program: &Path,
+                args: &[std::ffi::OsString],
+            ) -> Result<crate::pysandbox::Wrapped, String> {
+                crate::pysandbox::testkit::Passthrough.wrap(policy, program, args)
+            }
+            fn online(&self) -> bool {
+                false
+            }
+        }
+        let (mut h, _home) = host_with_home();
+        let engine = Arc::get_mut(&mut h).map(|h| &mut h.engine);
+        let engine = engine.and_then(Arc::get_mut).unwrap();
+        engine.sandbox = Box::new(Offline);
         for more in [json!({}), json!({"secrets": "JIRA_TOKEN"})] {
             let mut args = json!({"code": "echo hi", "online": true, "chat": "chat-1"});
             let map = args.as_object_mut().unwrap();
@@ -1150,7 +1168,7 @@ mod secrets {
             let e = call(&h, ipc::RUN_ONLINE, args).unwrap_err();
             let said = e.message;
             assert!(
-                said.contains("offline only here (the reason)"),
+                said.contains("Python runs offline only here ("),
                 "{more}: {said}"
             );
         }

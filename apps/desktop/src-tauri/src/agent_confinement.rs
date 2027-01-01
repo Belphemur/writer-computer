@@ -129,6 +129,12 @@ impl Rule {
         self.by.label(self.bus.as_deref())
     }
 
+    /// Can an agent of this server, or what stands in the same sandbox with the network (an install of
+    /// the Python sandbox), still connect to the bus of the secret store?
+    pub fn reaches_bus(&self) -> bool {
+        self.by.reaches(self.bus.as_deref())
+    }
+
     /// The command an agent child starts with: `program`, or bubblewrap in front of it. The caller
     /// adds the arguments and the environment.
     pub fn command(&self, program: &Path) -> Command {
@@ -471,6 +477,83 @@ mod tests {
                 std::fs::read_to_string(root.join("agents/shared/rules")).unwrap(),
                 "rules"
             );
+        }
+    }
+
+    /// What the Python sandbox starts under the same kernel is held no less: an install, which has the
+    /// network, and a script reach neither the folders, the bus nor the server's process. Under
+    /// Landlock with no scope (before Linux 6.12) a server installs nothing (`run::NO_INSTALL`), and a
+    /// script can still signal.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_script_and_an_install_reach_neither_the_folders_nor_the_bus() {
+        use crate::pysandbox::{Bubblewrap, Landlock, Policy, Reads, Sandbox};
+        let find = |n: &str| crate::plugin_env::which(n).ok().flatten();
+        let mut all: Vec<(Box<dyn Sandbox>, Confinement)> = Vec::new();
+        if let Confinement::Bubblewrap { tool } = Confinement::detect(Os::Linux, &find) {
+            all.push((
+                Box::new(Bubblewrap { tool: tool.clone() }),
+                Confinement::Bubblewrap { tool },
+            ));
+        }
+        if ll::check().is_ok() {
+            all.push((Box::new(Landlock), landlock(ll::kernel_scopes())));
+        }
+        if all.is_empty() {
+            return tests_support::skip("neither bubblewrap nor Landlock");
+        }
+        for (sandbox, by) in all {
+            let (_tmp, rule) = folders();
+            let root = rule.protected[0].parent().unwrap().to_path_buf();
+            let address = by.bus_address(&rule.protected[0]);
+            let (kind, name) = address
+                .strip_prefix("unix:")
+                .unwrap()
+                .split_once('=')
+                .unwrap();
+            let _bus = listen(kind, name);
+            let connect = match kind {
+                "abstract" => format!("\\0{name}"),
+                _ => name.to_string(),
+            };
+            let script = format!(
+                "cat {r}/writer/secrets.json; \
+                 python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"{connect}\"); print(\"CONNECTED\")'; \
+                 kill -0 {pid} && echo SIGNALLED; echo END",
+                r = root.display(),
+                pid = std::process::id(),
+            );
+            let but = rule.protected.clone();
+            let install = Policy {
+                network: true,
+                ..Policy::new(Reads::Everything { but }, root.clone())
+            };
+            let run = Policy {
+                writes: vec![root.join("agents/home")],
+                ..Policy::new(Reads::Only(vec![]), root.join("agents/home"))
+            };
+            for (what, policy) in [("install", install), ("script", run)] {
+                let args = ["-c".into(), script.clone().into()];
+                let wrapped = sandbox.wrap(&policy, Path::new("/bin/sh"), &args).unwrap();
+                let mut cmd = Command::new(&wrapped.program);
+                crate::host_env::apply(&mut cmd);
+                cmd.args(&wrapped.args).current_dir(&policy.cwd);
+                if let Some(plan) = &wrapped.confine {
+                    ll::confine(&mut cmd, plan).unwrap();
+                }
+                let out = cmd.output().unwrap();
+                let text = String::from_utf8_lossy(&out.stdout);
+                let why = String::from_utf8_lossy(&out.stderr);
+                assert!(text.contains("END"), "{by:?} {what}: {text} {why}");
+                assert!(!text.contains("SECRET"), "{by:?} {what}: {text}");
+                let old_kernel = by == landlock(false);
+                if !(old_kernel && what == "install") {
+                    assert!(!text.contains("CONNECTED"), "{by:?} {what}: {text}");
+                }
+                if !old_kernel {
+                    assert!(!text.contains("SIGNALLED"), "{by:?} {what}: {text}");
+                }
+            }
         }
     }
 

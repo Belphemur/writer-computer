@@ -5,6 +5,7 @@ use super::grants::{self, Grant, GrantLine, Resolver};
 use super::policy::{Layer, Policy, Reads, Sandbox, Wrapped};
 use super::stage::{self, Work};
 use super::{deps, envs, toolchain, Error, Limits, Request, Settings, Toolchain};
+use crate::agent_confinement::Rule;
 use crate::features::scope::Spawner;
 use crate::process_run::{self, Finished, Keep, RunError, RunOptions};
 use std::ffi::OsString;
@@ -48,7 +49,15 @@ pub struct Context<'a> {
     /// Why the vault has none though the sandbox offers one (a vault on another volume, a file
     /// system that cannot clone): the answer names it.
     pub layer_cause: Option<String>,
+    /// On a server: what it keeps from its agents. An install does not see it either, the interpreter
+    /// is the server's choice (`toolchain::on_server`), and nothing is installed where its network
+    /// would reach the secret store ([`NO_INSTALL`]). `None` on the desktop.
+    pub server: Option<Rule>,
 }
+
+/// Why a server installs no packages: its sandbox is Landlock on a kernel that cannot keep a process
+/// from the secret store's bus, and an install has the network.
+pub const NO_INSTALL: &str = "this server's sandbox cannot keep an install from its secret store. Its owner can start the container with the security options of Writer's compose file, or update to Linux 6.12 or newer. A script with the standard library only runs";
 
 /// The result of a script that ran.
 #[derive(Debug)]
@@ -782,16 +791,28 @@ fn ensure_env(
     for d in [&envs, &cache] {
         fs::create_dir_all(d).map_err(Error::from)?;
     }
-    let key = envs::key(deps);
+    // the server's interpreter, never the one uv would find
+    let python = match &ctx.server {
+        Some(_) => Some(toolchain::on_server(
+            ctx.settings.binary.as_deref(),
+            ctx.find,
+        )?),
+        None => None,
+    };
+    let real = python.as_deref().map(Path::canonicalize).transpose()?;
+    let key = envs::key(deps, real.as_deref());
     let dir = envs.join(&key);
     if envs::ready(&dir) {
         envs::touch(&dir);
         return Ok((dir, None));
     }
+    if ctx.server.as_ref().is_some_and(Rule::reaches_bus) {
+        return Err(Error::Install(NO_INSTALL.into()));
+    }
     let started = Instant::now();
     let tmp = envs.join(format!("{key}.tmp-{}", uuid::Uuid::new_v4().simple()));
     fs::create_dir(&tmp).map_err(Error::from)?;
-    let built = build_env(ctx, uv, deps, &tmp, &cache, work);
+    let built = build_env(ctx, uv, python.as_deref(), deps, &tmp, &cache, work);
     if let Err(e) = built {
         let _ = fs::remove_dir_all(&tmp);
         log::warn!("python environment failed");
@@ -825,6 +846,7 @@ fn ensure_env(
 fn build_env(
     ctx: &Context,
     uv: &Path,
+    python: Option<&Path>,
     deps: &[String],
     env_dir: &Path,
     cache: &Path,
@@ -832,7 +854,10 @@ fn build_env(
 ) -> Result<(), Error> {
     let policy = Policy {
         reads: Reads::Everything {
-            but: ctx.spawner.kept_from_children(),
+            but: ctx
+                .server
+                .as_ref()
+                .map_or_else(Vec::new, |r| r.protected.clone()),
         },
         writes: vec![env_dir.to_path_buf(), cache.to_path_buf(), work.dir.clone()],
         grants: Vec::new(),
@@ -866,6 +891,9 @@ fn build_env(
         os("--python-preference"),
         os("system"),
     ]];
+    if let Some(python) = python {
+        steps[0].extend([os("--python"), python.into()]);
+    }
     if !deps.is_empty() {
         let requirements = work.dir.join("requirements.txt");
         fs::write(&requirements, deps.join("\n") + "\n").map_err(Error::from)?;
@@ -944,6 +972,11 @@ pub fn run(ctx: &Context, req: &Request) -> Result<Report, Error> {
     // cost time no budget of its caller counts (`toolchain::staged`)
     let chosen = if staged_root.is_some() {
         Toolchain::Python(toolchain::staged(ctx.settings.binary.as_deref(), ctx.find)?)
+    } else if ctx.server.is_some() && requirements.is_empty() {
+        Toolchain::Python(toolchain::on_server(
+            ctx.settings.binary.as_deref(),
+            ctx.find,
+        )?)
     } else {
         toolchain::select(
             ctx.settings.binary.as_deref(),

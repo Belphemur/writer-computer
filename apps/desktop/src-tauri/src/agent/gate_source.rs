@@ -74,6 +74,7 @@ impl GateSource for DiskGateSource {
         let network_on = data_dir.as_deref().is_some_and(|d| {
             crate::pysandbox::app_run::online_refusal(
                 crate::pysandbox::settings_from_config(d).network,
+                crate::pysandbox::mode,
             )
             .is_none()
         });

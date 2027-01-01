@@ -1226,7 +1226,8 @@ impl OpencodeServer {
             codemode: table.name_of(Role::Codemode).unwrap_or("execute"),
             edit: table.name_of(Role::Replace).unwrap_or("edit"),
         };
-        let text = plugin_tools::render(prefix, &tools, &key_file, &names);
+        let asks_shell = settings.host == crate::features::HostKind::Host;
+        let text = plugin_tools::render(prefix, &tools, &key_file, &names, asks_shell);
         let entry = json!({
             "package": plugin_tools::dir_of(&settings.config_file),
             "options": {"reloadKey": plugin_tools::reload_key(&text)},

@@ -134,6 +134,10 @@ impl IpcHost for ControlHost {
         self.inner.feature_recovery()
     }
 
+    fn warnings(&self) -> Vec<String> {
+        self.inner.warnings()
+    }
+
     fn command_panicked(&self, feature: Option<&'static str>) {
         self.inner.command_panicked(feature);
     }
@@ -439,6 +443,8 @@ impl Rpc for HostInfoCmd {
                     state: "off".to_string(),
                     ..GatewayStatus::default()
                 });
+                let mut warnings = host.warnings();
+                warnings.extend(crate::local_time::zone_warning());
                 Ok(HostInfo {
                     version,
                     host_id: identity.host_id,
@@ -456,7 +462,7 @@ impl Rpc for HostInfoCmd {
                     python: Some(crate::pysandbox::mode_of_host(&data_dir).label()),
                     gateway,
                     paired_devices: paired.len(),
-                    warning: crate::local_time::zone_warning(),
+                    warning: Some(warnings.join(" ")).filter(|w| !w.is_empty()),
                     turn_running: Some(
                         host.existing_chat_sessions()
                             .is_some_and(|sessions| sessions.working_total() > 0),

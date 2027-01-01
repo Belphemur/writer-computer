@@ -79,7 +79,8 @@ pub(super) fn live(data_dir: &Path, find: &Finder<'_>) -> bool {
 pub(super) fn facts(data_dir: &Path, available: bool) -> Facts {
     Facts {
         available,
-        online: cli::online_refusal(cli::settings(data_dir).network).is_none(),
+        online: cli::online_refusal(cli::settings(data_dir).network, crate::pysandbox::mode)
+            .is_none(),
         shell_allowed: crate::config::read_global_string(data_dir, "agent.python.shell")
             .is_some_and(|v| v.trim() == SHELL_ALLOWED),
     }

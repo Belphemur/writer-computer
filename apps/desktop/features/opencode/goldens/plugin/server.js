@@ -33,6 +33,7 @@ const SHELL_TOOL = "shell";
 const CODEMODE_TOOL = "execute";
 const EDIT_ACTION = "edit";
 const API_ACTION = "opencode_api";
+const ASKS_SHELL = false;
 
 // `writer tool`: the registry's own validation, feature gate and handler. The arguments go in as
 // JSON on standard input; the output is the tool's text, a failure its error line.
@@ -118,14 +119,16 @@ async function sessionDirectory(ctx, sessionID) {
   return typeof dir === "string" && dir.startsWith("/") ? dir : undefined;
 }
 
-// Two rules no permission rule may lift, a saved one or a session's own included (this hook has the
+// Rules no permission rule may lift, a saved one or a session's own included (this hook has the
 // last word on what the rules say; probed: `fixtures/global-c15-api-and-shell-gate.json`):
 //
 // - a project's start command is a shell command no hook sees when a new worktree runs it, so the one
 //   route that sets it is refused: it would run anything past the shell gate;
 // - creating a worktree runs that command. OpenCode files it under `edit` with the project's folder
 //   as the file, so a saved "always edit" would allow it: it is asked, and Writer answers or shows
-//   what it is.
+//   what it is;
+// - on a Writer server (ASKS_SHELL) every shell command is asked: whether one may run is the mode of
+//   its chat, which Writer knows and a rule saved in another chat does not.
 const SETS_START_COMMAND = /^PATCH \/api\/project(\/|$)/;
 const CREATES_WORKTREE = "POST /api/worktree";
 const START_COMMAND_REFUSED = "Writer keeps a project's settings to the user: its start command would run unchecked";
@@ -144,6 +147,7 @@ async function judge(ctx, event) {
     return;
   }
   if (event.effect !== "allow") return;
+  if (ASKS_SHELL && event.action === SHELL_TOOL) event.effect = "ask";
   if (event.action === API_ACTION && resources.includes(CREATES_WORKTREE)) event.effect = "ask";
   if (event.action !== EDIT_ACTION) return;
   const dir = await sessionDirectory(ctx, event.sessionID);

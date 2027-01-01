@@ -132,20 +132,6 @@ impl ChildGuard {
         });
         Self(CHILD.replace(source))
     }
-
-    /// A child of a server whose Python can do `python`; the server's copy is written in `dir`.
-    pub(crate) fn of_server(dir: &Path, python: crate::pysandbox::Mode) -> Self {
-        let facts = HostFacts {
-            data_dir: dir.to_path_buf(),
-            agents: None,
-            protected: Vec::new(),
-            python,
-        };
-        let settings = Settings::new_with_schema(dir.to_path_buf(), HostKind::Host).unwrap();
-        write(dir, facts, &settings).unwrap();
-        let copy = dir.join(SNAPSHOT_FILE).to_string_lossy().into_owned();
-        Self::new(&[(SNAPSHOT_ENV.to_string(), copy)])
-    }
 }
 
 #[cfg(test)]
@@ -173,6 +159,13 @@ fn current() -> Option<Result<Snapshot, String>> {
 /// that cannot be read says nothing runs.
 pub fn python() -> Option<crate::pysandbox::Mode> {
     Some(host()?.map_or_else(crate::pysandbox::Mode::Nothing, |h| h.python))
+}
+
+/// What the copy in `dir` says Python can do, for the host that wrote it; `None` when it cannot be
+/// read.
+pub fn python_in(dir: &Path) -> Option<crate::pysandbox::Mode> {
+    let copy = read(Some(&dir.join(SNAPSHOT_FILE))).ok()?;
+    Some(copy.host.python)
 }
 
 /// The folder the host this process is a child of keeps for its children, its socket included

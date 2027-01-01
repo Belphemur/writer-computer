@@ -3,7 +3,7 @@
 //! commands of its agents (`settings_snapshot::HostFacts`), which run in the agents' confinement and
 //! cannot find out themselves. The candidates and their checks are the runs' own (`policy`).
 
-use super::policy::{candidates, Sandbox};
+use super::policy::{candidates, first_working, Picked};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -21,6 +21,23 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// What is left of it while the person's setting `agent.python.network` is `on` or not.
+    pub fn with_network(self, on: bool) -> Self {
+        match self {
+            Self::Online if !on => Self::OfflineOnly(network_off()),
+            other => other,
+        }
+    }
+
+    /// Why an online run is not available, `None` when it is. With no sandbox at all the run itself
+    /// says so.
+    pub fn refuses_online(self) -> Option<String> {
+        match self {
+            Self::OfflineOnly(why) => Some(why),
+            Self::Online | Self::Nothing(_) => None,
+        }
+    }
+
     /// Said of a server (`host.info`, Settings > Server).
     pub fn label(&self) -> String {
         match self {
@@ -29,6 +46,12 @@ impl Mode {
             Self::Nothing(why) => format!("not available: {why}"),
         }
     }
+}
+
+/// The setting's reason, for a call, a card and a server's row alike.
+fn network_off() -> String {
+    let on = crate::features::HostKind::running().turn_on("it", "Agent > Python");
+    format!("the network is off for Python; {on}")
 }
 
 /// How long an answer other than [`Mode::Online`] is kept: the person may have changed the machine.
@@ -48,37 +71,37 @@ pub fn mode() -> Mode {
     }
     let find = |name: &str| crate::plugin_env::which(name).ok().flatten();
     let place = Place::here();
-    let mode = of(candidates(crate::platform::Os::current(), &find), &place);
+    let mode = of(
+        first_working(candidates(crate::platform::Os::current(), &find)),
+        &place,
+    );
     *known = Some((Instant::now(), mode.clone()));
     mode
 }
 
-/// [`mode`] of a server whose settings are in `data_dir`, for the person: with no program to run a
-/// script with, no sandbox helps.
+/// [`mode`] of a server whose settings are in `data_dir`, for the person: what its settings leave of
+/// it, and with no program to run a script with, no sandbox helps.
 pub fn mode_of_host(data_dir: &Path) -> Mode {
     let find = |name: &str| crate::plugin_env::which(name).ok().flatten();
-    match super::runtime_found(&super::settings_from_config(data_dir), &find) {
-        true => mode(),
-        false => Mode::Nothing("neither uv nor Python is installed".into()),
+    let settings = super::settings_from_config(data_dir);
+    match super::toolchain::select(settings.binary.as_deref(), &find, false) {
+        Ok(_) => mode().with_network(settings.network),
+        // a bad `agent.python.binary` says which
+        Err(bad @ super::Error::BadBinary(_)) => Mode::Nothing(bad.to_string()),
+        Err(_) => Mode::Nothing("neither uv nor Python is installed".into()),
     }
 }
 
-fn of(candidates: Vec<Box<dyn Sandbox>>, place: &Place) -> Mode {
-    let mut why = None;
-    for sandbox in candidates {
-        match sandbox.check() {
-            Ok(()) if sandbox.online() => return Mode::Online,
-            Ok(()) => {
-                let why = why.unwrap_or_else(|| "bubblewrap is not installed".into());
-                return Mode::OfflineOnly(why);
-            }
-            Err(raw) => {
-                log::warn!("the {} sandbox does not work here: {raw}", sandbox.name());
-                why.get_or_insert_with(|| place.explain(&raw));
-            }
-        }
+fn of((found, failed): Picked, place: &Place) -> Mode {
+    for (name, raw) in &failed {
+        log::warn!("the {name} sandbox does not work here: {raw}");
     }
-    Mode::Nothing(why.unwrap_or_else(|| "no sandbox was found".into()))
+    let why = failed.first().map(|(_, raw)| place.explain(raw));
+    match found {
+        Some(sandbox) if sandbox.online() => Mode::Online,
+        Some(_) => Mode::OfflineOnly(why.unwrap_or_else(|| "bubblewrap is not installed".into())),
+        None => Mode::Nothing(why.unwrap_or_else(|| "no sandbox was found".into())),
+    }
 }
 
 /// What about this machine explains a sandbox that does not start.
@@ -106,7 +129,7 @@ impl Place {
     /// The one line for the person, from what bubblewrap said (`raw`, its last line): what stops it
     /// and, in a container, the option it was started without.
     fn explain(&self, raw: &str) -> String {
-        if self.container && raw.contains("namespace") {
+        if self.container && raw.contains("new namespace") {
             "Docker blocks the sandbox; start the container with --security-opt seccomp=<Writer's seccomp.json>".into()
         } else if self.container && raw.contains("mount proc") {
             "Docker hides /proc; start the container with --security-opt systempaths=unconfined"
@@ -123,7 +146,7 @@ impl Place {
 
 #[cfg(test)]
 mod tests {
-    use super::super::policy::{Policy, Wrapped};
+    use super::super::policy::{Policy, Sandbox, Wrapped};
     use super::*;
     use std::ffi::OsString;
 
@@ -152,7 +175,7 @@ mod tests {
             let (works, online) = (*works, *online);
             Box::new(Fake { works, online }) as Box<dyn Sandbox>
         };
-        of(fakes.iter().map(boxed).collect(), place)
+        of(first_working(fakes.iter().map(boxed).collect()), place)
     }
 
     #[test]
@@ -209,9 +232,55 @@ mod tests {
         ] {
             let said = place.explain(raw);
             assert!(said.contains(option), "{raw}: {said}");
+            // and as the sandbox's own check gives it, from the program
+            #[cfg(unix)]
+            {
+                let dir = tempfile::tempdir().unwrap();
+                let tool = dir.path().join("bwrap");
+                let body = format!("#!/bin/sh\necho noise >&2\necho \"{raw}\" >&2\nexit 1\n");
+                crate::test_script::write_program(&tool, &body);
+                let bwrap = super::super::policy::Bubblewrap { tool };
+                let found = of(first_working(vec![Box::new(bwrap)]), &place);
+                assert_eq!(found, Mode::Nothing(said));
+            }
         }
         // a computer of its own is told nothing of Docker
         assert_eq!(Place::default().explain(proc), proc);
+    }
+
+    #[test]
+    fn the_setting_takes_the_network_from_a_sandbox_that_has_it_and_says_who_turns_it_on() {
+        use crate::features::{HostGuard, HostKind};
+        let less = Mode::OfflineOnly("x".into());
+        assert_eq!(Mode::Online.with_network(true), Mode::Online);
+        assert_eq!(less.clone().with_network(false), less);
+        for (kind, who) in [
+            (
+                HostKind::Desktop,
+                "turn it on in Writer's Settings > Agent > Python",
+            ),
+            (HostKind::Host, "only the server's owner can turn it on"),
+        ] {
+            let _kind = (kind == HostKind::Host).then(HostGuard::host);
+            let label = Mode::Online.with_network(false).label();
+            assert!(
+                label.starts_with("offline only: the network is off"),
+                "{label}"
+            );
+            assert!(label.contains(who), "{label}");
+        }
+    }
+
+    /// `agent.python.network` is off until the person turns it on, and a program that is not there is
+    /// named.
+    #[test]
+    fn a_servers_mode_follows_its_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_ne!(mode_of_host(dir.path()), Mode::Online);
+        let config = "agent.python.network = true\nagent.python.binary = /no/such/uv\n";
+        std::fs::write(dir.path().join("config"), config).unwrap();
+        let said = mode_of_host(dir.path()).label();
+        assert!(said.contains("agent.python.binary: /no/such/uv"), "{said}");
     }
 
     #[test]

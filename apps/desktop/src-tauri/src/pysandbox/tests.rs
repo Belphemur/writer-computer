@@ -181,8 +181,9 @@ impl Rig {
             ask: false,
             boot: None,
             // what the sandbox offers, with no probe of this machine: a test says it outright
-            layer: sandbox.layer(Path::new("/")),
+            layer: sandbox.layer(&self.data),
             layer_cause: None,
+            server: None,
         }
     }
 }
@@ -2583,6 +2584,93 @@ mod fake {
         assert!(run(&ctx, &other).unwrap().installed.is_some());
     }
 
+    /// What a server over `data` keeps from its agents.
+    fn server_of(data: &Path, bus: Option<&str>) -> crate::agent_confinement::Rule {
+        let mut rule = crate::spawn_identity::SpawnIdentity::for_host_data_dir(data).rule;
+        rule.protected.push("/data/pass".into());
+        rule.by = crate::agent_confinement::Confinement::Landlock { scoped: false };
+        rule.bus = bus.map(Into::into);
+        rule
+    }
+
+    /// On a server the interpreter is the server's choice, named to uv and part of the environment's
+    /// key, and the install does not see what is kept from the agents: a `python3` an agent put on its
+    /// own PATH is never looked at.
+    #[test]
+    fn on_a_server_the_environment_is_built_on_the_servers_own_interpreter() {
+        let rig = Rig::new();
+        let (uv, log) = fake_uv(&rig);
+        let other = tempfile::tempdir().unwrap();
+        let pythons = [fake_python(rig.tools.path()), fake_python(other.path())];
+        let sb = Recording::default();
+        let built_on = |server: bool, python: &Path| {
+            let find = |n: &str| match n {
+                "uv" => Some(uv.clone()),
+                "python3" => Some(python.to_path_buf()),
+                _ => None,
+            };
+            let mut ctx = rig.context(&sb, &find, Settings::default());
+            ctx.server = server.then(|| server_of(&rig.data, None));
+            let _ = fs::remove_file(&log);
+            let req = Request {
+                dependencies: "rich".into(),
+                ..request("echo ran")
+            };
+            assert_eq!(run(&ctx, &req).unwrap().stdout, "ran\n");
+            fs::read_to_string(&log).unwrap_or_default()
+        };
+        // uv chooses on the desktop
+        assert!(!built_on(false, &pythons[0])
+            .lines()
+            .next()
+            .unwrap()
+            .contains("--python "));
+        sb.policies.lock().unwrap().clear();
+        for python in &pythons {
+            let calls = built_on(true, python);
+            let want = format!("--python-preference system --python {}", python.display());
+            assert!(calls.lines().next().unwrap().ends_with(&want), "{calls}");
+        }
+        assert_eq!(built_on(true, &pythons[1]), "", "the same one: kept");
+        let kept = server_of(&rig.data, None).protected;
+        let policies = sb.policies.lock().unwrap();
+        let installs = policies.iter().filter_map(|p| match &p.reads {
+            Reads::Everything { but } => Some(but),
+            Reads::Only(_) => None,
+        });
+        assert_eq!(installs.clone().count(), 4);
+        assert!(installs.clone().all(|but| *but == kept));
+    }
+
+    /// Where the kernel cannot keep an install from the secret store's bus, a server installs nothing
+    /// and says what to do; a script that needs no package starts nothing but the interpreter.
+    #[test]
+    fn a_server_whose_sandbox_reaches_the_secret_store_installs_nothing() {
+        let rig = Rig::new();
+        let (uv, log) = fake_uv(&rig);
+        let python = fake_python(rig.tools.path());
+        let find = move |n: &str| match n {
+            "uv" => Some(uv.clone()),
+            "python3" => Some(python.clone()),
+            _ => None,
+        };
+        let sb = Recording::default();
+        let mut ctx = rig.context(&sb, &find, Settings::default());
+        ctx.server = Some(server_of(&rig.data, Some("unix:abstract=writer-secrets-x")));
+        let req = Request {
+            dependencies: "rich".into(),
+            ..request(":")
+        };
+        let said = run(&ctx, &req).unwrap_err().to_string();
+        assert!(
+            said.contains("Linux 6.12") && said.contains("security options"),
+            "{said}"
+        );
+        assert_eq!(run(&ctx, &request("echo plain")).unwrap().stdout, "plain\n");
+        assert!(!log.exists(), "uv did not start");
+        assert!(sb.policies.lock().unwrap().iter().all(|p| !p.network));
+    }
+
     #[test]
     fn a_failed_install_reports_uvs_message_and_keeps_no_environment() {
         let rig = Rig::new();
@@ -2703,7 +2791,7 @@ mod fake {
             ..request(":")
         };
         let envs = rig.data.join("python/envs");
-        let key = |dep: &str| envs.join(super::envs::key(&[dep.to_string()]));
+        let key = |dep: &str| envs.join(super::envs::key(&[dep.to_string()], None));
         for dep in ["one", "two", "three"] {
             run(&ctx, &with(dep)).unwrap();
             std::thread::sleep(Duration::from_millis(30));

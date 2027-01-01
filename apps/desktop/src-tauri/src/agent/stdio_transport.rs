@@ -1370,7 +1370,11 @@ impl StdioTransport {
         restart
     }
 
-    pub(super) fn finish_refusal(&self, r: Restart) {
+    pub(super) fn finish_refusal(&self, mut r: Restart) {
+        // a mode picked since `r` was taken is the new process's
+        if let Some(now) = &self.state.lock().restart {
+            r.launch.settings.permission_mode = now.launch.settings.permission_mode;
+        }
         let req = StartRequest {
             gen: r.gen,
             session_id: &r.session_id,
@@ -1539,6 +1543,10 @@ impl Transport for StdioTransport {
         let id = st.next_id("mode");
         st.mode_request = Some(id.clone());
         st.auto = mode == AgentPermissionMode::Auto;
+        // a process started again in this one's place starts in it
+        if let Some(restart) = &mut st.restart {
+            restart.launch.settings.permission_mode = mode;
+        }
         self.write(encode_set_permission_mode(&id, mode));
     }
 

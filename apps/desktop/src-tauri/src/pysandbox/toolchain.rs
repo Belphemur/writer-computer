@@ -76,6 +76,19 @@ pub fn staged(
     }
 }
 
+/// The interpreter of every run on a server: the python the setting names, else the `python3` the
+/// server's own lookup finds. The server names it to uv, which would otherwise take the first one it
+/// sees, and a script with no packages runs on it as it is.
+pub fn on_server(
+    binary: Option<&Path>,
+    find: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Result<PathBuf, Error> {
+    match binary.map(named).transpose()? {
+        Some(Toolchain::Python(python)) => Ok(python),
+        Some(Toolchain::Uv(_)) | None => find("python3").ok_or(Error::NoRuntime),
+    }
+}
+
 /// Does `python` start and end well (`python -I -c pass`, nothing of the environment, a short
 /// bound)? A found file is not a usable interpreter: macOS's `/usr/bin/python3` is a shim that,
 /// without the developer tools, opens an install dialog and fails, so it is not started then (its

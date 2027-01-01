@@ -17,10 +17,13 @@
 //! - a run with the network on is not available under Landlock (`policy.rs`): it would reach
 //!   localhost and the host's local sockets. Only the install phase (`uv`) has the network.
 //!
-//! Known gaps, unlike `bwrap`: no pid, mount or ipc namespace, and a process that already holds a
-//! socket (none is inherited) could use it. The ADR says so.
+//! From Linux 6.12 a run also connects to no abstract socket and signals no process of anyone outside
+//! it ([`Plan::scoped`]). Known gaps, unlike `bwrap`: on an older kernel a script can signal the
+//! processes of its user (an install, which has the network, is then refused where it would reach a
+//! server's secret store: `run::NO_INSTALL`); no pid, mount or ipc namespace; and a process that
+//! already holds a socket (none is inherited) could use it. The ADR says so.
 //!
-//! [`Plan::from_policy`] is pure (the rules, testable anywhere); the crate is named only here and
+//! [`Plan::from_policy`] is testable anywhere (it only asks the kernel for its scopes); the crate is named only here and
 //! only on Linux.
 
 use super::policy::{Policy, Reads, NETWORK_ETC};
@@ -58,8 +61,8 @@ pub struct Plan {
     pub read_write: Vec<PathBuf>,
     /// `socket()` fails (a seccomp filter): nothing can open a network or unix socket.
     pub deny_network: bool,
-    /// No abstract socket of a process outside, and no signal to one (ABI 6, Linux 6.12): a server's
-    /// agents (`agent_confinement`). Only where [`kernel_scopes`].
+    /// No abstract socket of a process outside, and no signal to one (ABI 6, Linux 6.12). Only where
+    /// [`kernel_scopes`].
     pub scoped: bool,
 }
 
@@ -94,7 +97,7 @@ impl Plan {
             read,
             read_write,
             deny_network: !policy.network,
-            scoped: false,
+            scoped: kernel_scopes(),
         }
     }
 }

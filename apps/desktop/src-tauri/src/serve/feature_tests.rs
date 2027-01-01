@@ -574,8 +574,43 @@ fn the_host_says_what_python_can_do() {
     assert!(!said.is_empty());
     let find = |name: &str| crate::plugin_env::which(name).ok().flatten();
     if crate::pysandbox::runtime_found(&Default::default(), &find) {
-        assert_eq!(said, told.label());
+        // the setting `agent.python.network` is off here: no online run is promised
+        assert_eq!(said, told.with_network(false).label());
+        assert!(!said.starts_with("online"), "{said}");
     }
+}
+
+/// The agents are told again once the machine can do something else than when the server started.
+#[test]
+fn the_agents_hear_of_a_python_that_changed() {
+    let s = Served::new();
+    let copy = s.published();
+    let now = std::fs::read_to_string(&copy).unwrap();
+    let mut old: Value = serde_json::from_str(&now).unwrap();
+    old["host"]["python"] = json!({"runs": "nothing", "why": "as it was at the start"});
+    std::fs::write(&copy, old.to_string()).unwrap();
+    s.info();
+    let again: Value = serde_json::from_str(&std::fs::read_to_string(&copy).unwrap()).unwrap();
+    let before: Value = serde_json::from_str(&now).unwrap();
+    assert_eq!(again["host"], before["host"]);
+}
+
+/// A server whose agents' folder is too deep for a socket runs, and says what they miss.
+#[test]
+fn a_server_with_no_socket_runs_and_says_so() {
+    let s = Served::as_identity(
+        |_| {},
+        |mut identity| {
+            identity.shared_dir = identity.shared_dir.join("x".repeat(100));
+            Some(identity)
+        },
+    );
+    let warning = s.info()["warning"].as_str().unwrap().to_string();
+    assert!(warning.contains("only part of Writer's tools"), "{warning}");
+    assert!(warning.contains("too long for a socket"), "{warning}");
+    assert_eq!(s.shell(&["read", "path=Words.md"]).code, EXIT_OK);
+    let out = s.shell(&["status"]);
+    assert_eq!(out.code, crate::cli::EXIT_NOT_RUNNING, "{}", out.stdout);
 }
 
 /// The agent may read the copy: settings both hosts know, no secret, and nothing of the gateway's.

@@ -69,18 +69,17 @@ Each agent, and each Python script it writes, is kept out of the server's own fo
 | Docker's own settings, Linux 6.2 to 6.11   | Landlock, for the folders only                                  |
 | An older Linux, or no Landlock             | Writer's check of the agent's commands only                     |
 
-The server's row in Settings > Server says which one it is, and what Python scripts can do. Scripts reach the internet only with bubblewrap. The `security_opt` lines of the file allow it:
-`security_opt` lines:
+The server's row in Settings > Server says which one it is, and what Python scripts can do. Scripts reach the internet only with bubblewrap, and only once you turn that on for Python. The `security_opt` lines of the file allow bubblewrap:
 
 - `seccomp=./seccomp.json` is Docker's own list of allowed system calls, with the seven that make a sandbox.
 - `systempaths=unconfined` shows the container all of `/proc`. The sandbox needs that to make a `/proc` of its own.
 - `apparmor=unconfined` is needed on Debian and Ubuntu only, where Docker's AppArmor profile refuses every mount.
 
-These lines loosen Docker's own wall around the container a little, in exchange for a wall inside it, around each agent and script. If you do not want that, remove them: everything else works, and scripts run offline only.
+These lines loosen Docker's own wall around the container a little, in exchange for a wall inside it, around each agent and script. If you do not want that, remove them. The table says what is left: with Landlock, scripts run offline only, and before Linux 6.12 they cannot install packages. Without Landlock, no script runs.
 
 ## Update
 
-Set `image` to the new version, then:
+Set `image` to the new version. If your `compose.yaml` has no `security_opt` lines, it is from before scripts had a sandbox: add the three lines of the current file, and put [seccomp.json](https://github.com/Belphemur/writer-computer/blob/writer-computer-agents/packaging/docker/seccomp.json) beside it. Then:
 
 ```sh
 docker compose pull

@@ -230,7 +230,7 @@ pub(super) use crate::pysandbox::app_run::online_refusal;
 /// `agent.python.network`, and what the sandbox can do (`pysandbox::mode`).
 fn network_refusal(env: &Env) -> Option<String> {
     let on = env.data_dir().is_ok_and(|dir| settings(&dir).network);
-    online_refusal(on)
+    online_refusal(on, pysandbox::mode)
 }
 
 /// The sentence the tool's description ends with: whether `online` works now.

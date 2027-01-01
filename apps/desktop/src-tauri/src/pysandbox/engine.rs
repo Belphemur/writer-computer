@@ -5,7 +5,8 @@
 use super::policy::Layer;
 use super::run::{run, Context, Report};
 use super::secrets::Approver;
-use super::{Error, Limits, Request, Settings};
+use super::{Error, Limits, Mode, Request, Settings};
+use crate::agent_confinement::Rule;
 use crate::features::scope::Spawner;
 use crate::platform::Os;
 use crate::spawn_identity::SpawnIdentity;
@@ -26,6 +27,8 @@ pub struct Engine {
     pub env: Vec<(String, String)>,
     pub find: Find,
     pub sandbox: Box<dyn super::Sandbox>,
+    /// What a server keeps from its agents, and so from a run ([`Context::server`]).
+    pub server: Option<Rule>,
 }
 
 /// `agent.python.*` from the global config file in `data_dir` (the CLI reads it like the other
@@ -128,17 +131,18 @@ impl Engine {
 
     /// This machine's engine: the real lookup, the host's sandbox and the agent's environment.
     /// On the host `identity` builds the child environment (host dirs, the `ANTHROPIC_*`/
-    /// `CLAUDE_CODE_*` drop) and `home` through the one spawn seam; the desktop passes `None`.
+    /// `CLAUDE_CODE_*` drop) and `home` through the one spawn seam; the desktop passes `None`. Not its
+    /// `PATH`: the first folder there is the agents' own, and a run starts nothing an agent can write.
     pub fn system(data_dir: PathBuf, identity: Option<&SpawnIdentity>) -> Result<Engine, Error> {
         let find = |name: &str| crate::plugin_env::which(name).ok().flatten();
         let os = Os::current();
         let sandbox = super::host(os, &find)?;
-        let env = crate::agent::env::child_env_with(
-            identity,
-            &[],
-            &crate::plugin_env::login_path(),
-            None,
-        );
+        let login = crate::plugin_env::login_path();
+        let mut env = crate::agent::env::child_env_with(identity, &[], &login, None);
+        if identity.is_some() {
+            env.retain(|(name, _)| name != "PATH");
+            env.push(("PATH".into(), login));
+        }
         Ok(Engine {
             os,
             settings: settings_from_config(&data_dir),
@@ -149,7 +153,20 @@ impl Engine {
             env,
             find: Arc::new(find),
             sandbox,
+            server: identity.map(|i| i.rule.clone()),
         })
+    }
+
+    /// What its sandbox can run. Only the reason is the machine's ([`super::mode`]), so an engine with
+    /// a sandbox of its own (a test's) says nothing of the machine it is on.
+    pub fn mode(&self) -> Mode {
+        if self.sandbox.online() {
+            return Mode::Online;
+        }
+        match super::mode() {
+            less @ Mode::OfflineOnly(_) => less,
+            _ => Mode::OfflineOnly(format!("its sandbox is {}", self.sandbox.name())),
+        }
     }
 
     /// Runs `req` over the vault `vault_root` (canonical). `network` is the tool's own (the
@@ -186,6 +203,7 @@ impl Engine {
             boot: super::boot::id(),
             layer,
             layer_cause,
+            server: self.server.clone(),
         };
         run(&ctx, req)
     }
@@ -295,11 +313,11 @@ mod tests {
                 "{name} comes from the identity"
             );
         }
-        assert!(
-            value(&host, "PATH")
-                .is_some_and(|p| { std::env::split_paths(&p).any(|dir| dir == identity.bin_dir) }),
-            "the identity's bin dir is on PATH"
-        );
+        // nothing an agent writes is looked in: neither its programs nor its home
+        let path = value(&host, "PATH").unwrap();
+        let agents = identity.home.parent().unwrap();
+        assert!(!path.is_empty() && std::env::split_paths(&path).all(|d| !d.starts_with(agents)));
+        assert_eq!(host.server, Some(identity.rule.clone()));
         for dropped in keys {
             assert_eq!(
                 value(&host, dropped),
@@ -311,6 +329,7 @@ mod tests {
         let desktop =
             Engine::system(data.path().to_path_buf(), None).expect("the system engine builds");
         assert_eq!(desktop.home, crate::plugin_env::home_dir());
+        assert_eq!(desktop.server, None);
         assert_eq!(
             value(&desktop, "ANTHROPIC_API_KEY").as_deref(),
             Some("operator-secret"),

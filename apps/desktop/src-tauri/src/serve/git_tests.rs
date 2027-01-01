@@ -422,6 +422,48 @@ fn an_agent_reads_the_history_with_writers_tools_and_not_from_its_shell() {
     r.s.ok("git_log", json!({}));
 }
 
+/// A restore asked over the socket by a program that is gone when its turn comes changes nothing.
+#[test]
+fn a_git_tool_nobody_waits_for_is_not_run() {
+    use crate::ipc::registry::{Ctx, InAppCaller, Origin, Vault, Wanted};
+    let r = Rig::new(&[("Plan.md", "one\n")]);
+    r.setup(json!({}));
+    r.turn_saved(1, &[("Plan.md", "two\n")]);
+    let log = r.s.ok("git_log", json!({"path":"Plan.md"}));
+    let first = log.lines().last().unwrap().split(' ').next().unwrap();
+    let registry = crate::ipc::Registry::new(crate::features::ipc_commands());
+    let command = registry.find("git:tool").unwrap();
+    let args = json!({"tool":"git_restore","arguments":{"path":"Plan.md","rev":first}});
+    for waits in [false, true] {
+        let wanted = Wanted::default();
+        if !waits {
+            wanted.give_up();
+        }
+        let ctx = Ctx {
+            host: r.s.host.ipc_host(),
+            vault: Some(Vault {
+                root: r.s.root.clone(),
+                open: true,
+            }),
+            command,
+            routing: Default::default(),
+            wanted,
+        };
+        let args = crate::ipc::protocol::to_wire(&args).unwrap();
+        let origin = Origin::InApp(InAppCaller {
+            chat: String::new(),
+            tool_call: None,
+        });
+        let done = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(command.call_dyn(ctx, args, origin));
+        assert_eq!(done.is_ok(), waits, "{done:?}");
+        assert_eq!(r.note("Plan.md"), if waits { "one\n" } else { "two\n" });
+    }
+}
+
 // ---- a folder that is a clone -----------------------------------------------------------------------
 
 #[test]

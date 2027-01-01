@@ -64,6 +64,8 @@ struct ServeHostInner {
     /// The socket of the agents' `writer` commands, the desktop's own (`commands/ipc.rs`), while the
     /// host serves it.
     socket: parking_lot::Mutex<Option<crate::ipc::server::ServerHandle>>,
+    /// Why there is no socket, in words for the person (`host.info`).
+    no_socket: OnceLock<String>,
     /// The host→desktop `Ask` hub shared with the control listener (`ownership.request`).
     ask_hub: Arc<crate::control::server::AskHub>,
 }
@@ -128,6 +130,7 @@ impl ServeHost {
                 secrets: store.map(|s| Arc::new(s.secrets)),
                 app_link: OnceLock::new(),
                 socket: parking_lot::Mutex::new(None),
+                no_socket: OnceLock::new(),
                 ask_hub: Arc::new(crate::control::server::AskHub::default()),
             }),
         })
@@ -137,8 +140,7 @@ impl ServeHost {
     /// settings say is applied (after `features::boot`, which may have switched a crashed feature
     /// off), the agents' socket is opened, then the features this host runs are started. A host with
     /// no settings, or that cannot give them to its agents, does not start: nothing would then say
-    /// what is switched off. Nor does one without its socket: OpenCode would miss most of Writer's
-    /// tools and nothing would say so.
+    /// what is switched off. Nor does one whose data folder another Writer runs on.
     pub fn start_features(&self, boot: Boot) -> Result<Arc<Features>, String> {
         let features = Arc::new(Features::new(
             boot,
@@ -161,24 +163,40 @@ impl ServeHost {
     }
 
     /// Opens the desktop's own socket for the agents' `writer` commands: the same registry, token and
-    /// checks, in the folder the agents can read, over the dispatcher of the in-process tools.
+    /// checks, in the folder the agents can read, over the dispatcher of the in-process tools. Only
+    /// another live Writer on the folder is an error; without a socket for another reason (a path too
+    /// long for one, a file system that has none) the server runs, and says what its agents miss.
     pub(super) fn open_socket(&self) -> Result<(), String> {
+        use crate::ipc::endpoint::EndpointError;
+        match self.start_socket() {
+            Ok(handle) => *self.inner.socket.lock() = Some(handle),
+            Err(EndpointError::InUse(_)) => {
+                return Err("another Writer is running on this data folder".to_string())
+            }
+            Err(other) => {
+                let why = format!(
+                    "The agents have only part of Writer's tools: their socket could not be opened ({other})."
+                );
+                log::error!("{why}");
+                let _ = self.inner.no_socket.set(why);
+            }
+        }
+        Ok(())
+    }
+
+    fn start_socket(
+        &self,
+    ) -> Result<crate::ipc::server::ServerHandle, crate::ipc::endpoint::EndpointError> {
         use crate::ipc::endpoint::EndpointError;
         let dir = crate::spawn_identity::child_readable_dir(
             self.inner.identity.as_ref(),
             &self.inner.data_dir,
-        )?;
+        )
+        .map_err(EndpointError::Io)?;
         let link = self
             .app_link()
-            .ok_or("the server's tools could not be started")?;
-        let started =
-            crate::ipc::server::start(link.runtime.handle(), &dir, Arc::clone(&link.dispatcher));
-        let handle = started.map_err(|e| match e {
-            EndpointError::InUse(_) => "another Writer is running on this data folder".to_string(),
-            other => format!("the socket of the agents' tools could not be opened ({other})"),
-        })?;
-        *self.inner.socket.lock() = Some(handle);
-        Ok(())
+            .ok_or_else(|| EndpointError::Io("no thread for it".into()))?;
+        crate::ipc::server::start(link.runtime.handle(), &dir, Arc::clone(&link.dispatcher))
     }
 
     /// Closes the agents' socket, first of all when the host stops: no call begins in a feature that
@@ -212,6 +230,21 @@ impl ServeHost {
             python: crate::pysandbox::mode(),
         };
         crate::settings_snapshot::write(&dir, facts, settings)
+    }
+
+    /// Publishes the settings again when Python can do something else here than the agents were told:
+    /// the person may have changed the machine since.
+    fn renew_python(&self) {
+        let dir = crate::spawn_identity::child_readable_root(
+            self.inner.identity.as_ref(),
+            &self.inner.data_dir,
+        );
+        if crate::settings_snapshot::python_in(dir) == Some(crate::pysandbox::mode()) {
+            return;
+        }
+        if let Some(Err(e)) = self.with_settings(|settings| self.publish_settings(settings)) {
+            log::warn!("{e}");
+        }
     }
 
     /// The composition root's runtime, once composed.
@@ -636,6 +669,11 @@ impl IpcHost for ServeHost {
         self.features_arc()
             .map(|f| f.containment.recovery())
             .unwrap_or_default()
+    }
+
+    fn warnings(&self) -> Vec<String> {
+        self.renew_python();
+        self.inner.no_socket.get().cloned().into_iter().collect()
     }
 
     fn command_panicked(&self, feature: Option<&'static str>) {

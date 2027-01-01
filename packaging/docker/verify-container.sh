@@ -96,14 +96,15 @@ reach_of() {
 }
 
 # What a server says of Python goes with how its agents are confined: one detector says both, and the
-# reason is there where something is missing.
-# Usage: assert_python <confinement> <host.info's words>
+# reason is there where something is missing. Online also needs the setting agent.python.network.
+# Usage: assert_python <confinement> <host.info's words> <on|off: the setting>
 assert_python() {
-  case "$1|$2" in
-    "confined (bubblewrap"*"|online and offline") ;;
-    "confined (Landlock"*"|offline only: "?*) ;;
-    "not confined|not available: "?*) ;;
-    *) fail "Python is '$2' on a server whose agents are '$1'" ;;
+  case "$1|$3|$2" in
+    "confined (bubblewrap"*"|on|online and offline") ;;
+    "confined (bubblewrap"*"|off|offline only: the network is off for Python; "?*) ;;
+    "confined (Landlock"*"|o"*"|offline only: "?*) ;;
+    "not confined|o"*"|not available: "?*) ;;
+    *) fail "Python is '$2' on a server whose agents are '$1' (network $3)" ;;
   esac
 }
 
@@ -200,7 +201,7 @@ sandbox_uv() {
 }
 venv=FAIL
 pip=FAIL
-if sandbox_uv venv "$tmp/venv" --python-preference system --offline; then
+if sandbox_uv venv "$tmp/venv" --python-preference system --python "$(command -v python3)" --offline; then
   case "$("$tmp/venv/bin/python" -c 'import sys; print(sys.base_prefix)' 2>/dev/null)" in
     "$UV_PYTHON_INSTALL_DIR"/*) venv=ok ;;
   esac
@@ -325,42 +326,74 @@ assert_sandbox() {
   [ "$1" = "online=ok offline=closed private=ok" ] || fail "the sandbox of a script, $2: '$1'"
 }
 
-# The options of the desktop's `ContainerRun`, one a line; `$1`: the folder of seccomp.json.
+# The options that let the server make a sandbox, one a line, as the Compose file has them: a test holds
+# those against the desktop's `ContainerRun`. `$1`: the folder of compose.yaml and seccomp.json.
 sandbox_options() {
-  printf '%s\n' --security-opt "seccomp=$1/seccomp.json" --security-opt systempaths=unconfined \
-    --security-opt apparmor=unconfined
+  sed -n '/^ *security_opt:/,/^ *$/s/^ *- /--security-opt /p' "$1/compose.yaml" | sed "s|=\./|=$1/|"
 }
 
 # The sandbox on an image that is not running, as `nobody` (see verify_programs).
 verify_sandbox() {
-  seccomp="seccomp=$script_dir/seccomp.json"
+  # Usage: run_sandbox [the option to leave out]
   run_sandbox() {
-    docker run --rm --user nobody -e HOME=/tmp --security-opt "$seccomp" --security-opt systempaths=unconfined \
-      "$@" --entrypoint python3 "$image" -c "$(sandbox_probe)"
+    # shellcheck disable=SC2046 -- several options
+    docker run --rm --user nobody -e HOME=/tmp $(sandbox_options "$script_dir" | sed "/ ${1:-none-of-them}/d") \
+      --entrypoint python3 "$image" -c "$(sandbox_probe)"
   }
-  line=$(run_sandbox --security-opt apparmor=unconfined) || fail "no script can run in a sandbox with the desktop's options"
+  line=$(run_sandbox) || fail "no script can run in a sandbox with the desktop's options"
   assert_sandbox "$line" "with the desktop's options"
   ok "a script runs in a sandbox of its own, with a network and without"
-  case "$(docker info --format '{{.SecurityOptions}}')" in
-    *name=apparmor*)
-      if run_sandbox >/dev/null 2>&1; then fail "the sandbox also runs under Docker's AppArmor profile: apparmor=unconfined is not needed"; fi
-      ok "Docker's AppArmor profile refuses the sandbox, so the option for it is needed"
-      ;;
-    *) ok "this Docker has no AppArmor: nothing is said of the option for it" ;;
-  esac
+  if has_apparmor; then
+    if run_sandbox apparmor= >/dev/null 2>&1; then fail "the sandbox also runs under Docker's AppArmor profile: apparmor=unconfined is not needed"; fi
+    ok "Docker's AppArmor profile refuses the sandbox, so the option for it is needed"
+  else
+    ok "this Docker has no AppArmor: nothing is said of the option for it"
+  fi
 }
 
-# What a script of an agent sees of the server's own folders, and that it runs.
+has_apparmor() {
+  case "$(docker info --format '{{.SecurityOptions}}')" in *name=apparmor*) ;; *) return 1 ;; esac
+}
+
+# What a script of an agent reaches of the server, and that it runs: the server's own folders, its
+# secret bus and its process, each True or False.
+# Usage: reach_script <the server's pid> <the names of the bus>
 reach_script() {
+  printf 'SERVER, BUS = %s, "%s".split()\n' "$1" "$2"
   cat <<'SCRIPT'
-import os
+import os, socket
 def sees(path):
     try:
         return bool(os.listdir(path))
     except OSError:
         return False
-print("sum", 40 + 2, any(map(sees, ["/data/writer", "/data/pass", "/run/writer"])))
+def hears(name):
+    try:
+        socket.socket(socket.AF_UNIX).connect(name.replace("@", "\0", 1))
+        return True
+    except OSError:
+        return False
+def signals(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+folders = any([sees(f) for f in ("/data/writer", "/data/pass", "/run/writer")])
+print("sum", 40 + 2, folders, any([hears(n) for n in BUS]), signals(SERVER))
 SCRIPT
+}
+
+# The same of a script the server's sandbox ran. Only bubblewrap, or a kernel with the scopes of Landlock
+# (6.12), keeps a script from the server's process.
+# Usage: assert_reach <confinement> <what the script printed>
+assert_reach() {
+  signal=False
+  case "$1" in "confined (Landlock, secret store reachable"*) signal=True ;; esac
+  case "$2" in
+    *"sum 42 False False $signal"*) ;;
+    *) fail "a script of an agent says '$2' on a server whose agents are '$1'" ;;
+  esac
 }
 
 # The zone the container runs in and one whose name only tzdata-legacy has. Both are west of UTC
@@ -554,19 +587,35 @@ $good_opencode"
       fail "self-check: a log of one agent only passed"
     fi
   done
-  assert_python "confined (bubblewrap)" "online and offline"
-  assert_python "confined (Landlock)" "offline only: bubblewrap is not installed"
-  assert_python "not confined" "not available: no sandbox"
-  for pair in "confined (Landlock)|online and offline" "confined (bubblewrap)|offline only: x" \
-    "confined (Landlock)|offline only: " "not confined|offline only: x" "confined (bubblewrap)|None"; do
-    if (assert_python "${pair%%|*}" "${pair#*|}") 2>/dev/null; then fail "self-check: '$pair' passed"; fi
+  assert_python "confined (bubblewrap)" "online and offline" on
+  assert_python "confined (bubblewrap)" "offline only: the network is off for Python; x" off
+  for network in on off; do
+    assert_python "confined (Landlock)" "offline only: bubblewrap is not installed" $network
+    assert_python "not confined" "not available: no sandbox" $network
+    for pair in "confined (Landlock)|online and offline" "confined (bubblewrap)|offline only: x" \
+      "confined (Landlock)|offline only: " "not confined|offline only: x" "confined (bubblewrap)|None"; do
+      if (assert_python "${pair%%|*}" "${pair#*|}" $network) 2>/dev/null; then fail "self-check: '$pair' passed"; fi
+    done
+  done
+  if (assert_python "confined (bubblewrap)" "online and offline" off) 2>/dev/null; then
+    fail "self-check: a server that promises a network its setting refuses passed"
+  fi
+  here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+  options=$(sandbox_options "$here")
+  [ "$(printf '%s\n' "$options" | grep -c '^--security-opt [a-z]*=')" = 3 ] || fail "self-check: the Compose file gives the options '$options'"
+  case "$options" in *"seccomp=$here/seccomp.json"*) ;; *) fail "self-check: no seccomp profile in '$options'" ;; esac
+  assert_reach "confined (bubblewrap)" "sum 42 False False False"
+  assert_reach "confined (Landlock)" "sum 42 False False False"
+  assert_reach "confined (Landlock, secret store reachable: kernel older than 6.12)" "sum 42 False False True"
+  for said in "sum 42 True False False" "sum 42 False True False" "sum 42 False False True" ""; do
+    if (assert_reach "confined (bubblewrap)" "$said") 2>/dev/null; then fail "self-check: a script that says '$said' passed"; fi
   done
   assert_sandbox "online=ok offline=closed private=ok" with
   for line in "online=FAIL offline=closed private=ok" "online=ok offline=open private=ok" \
     "online=ok offline=closed private=open" ""; do
     if (assert_sandbox "$line" with) 2>/dev/null; then fail "self-check: the sandbox line '$line' passed"; fi
   done
-  python3 -c 'import ast, sys; ast.parse(sys.argv[1]); ast.parse(sys.argv[2])' "$(sandbox_probe)" "$(reach_script)" ||
+  python3 -c 'import ast, sys; ast.parse(sys.argv[1]); ast.parse(sys.argv[2])' "$(sandbox_probe)" "$(reach_script 1 @x)" ||
     fail "self-check: a Python program of this script does not parse"
   assert_zone "$ZONE" -0500
   assert_zone "$ZONE" -0400
@@ -770,13 +819,15 @@ in_volumes() {
 }
 
 # Usage: start_container <name> <image> [option of docker run...]
-# With the desktop's options for the sandbox, but for a container named `plain`.
+# With the desktop's options for the sandbox, but for a container named `plain`, and but for the one
+# named in $without.
+without=
 start_container() {
   container="writer-verify-$$-$1"
   run_image=$2
   shift 2
   sandbox=
-  case "$container" in *-plain) ;; *) sandbox=$(sandbox_options "$script_dir") ;; esac
+  case "$container" in *-plain) ;; *) sandbox=$(sandbox_options "$script_dir" | sed "/ ${without:-none-of-them}/d") ;; esac
   # shellcheck disable=SC2086 -- several options on one line
   docker run -d --name "$container" --hostname writer-server --tmpfs /run:exec -e TZ="$ZONE" \
     -p 127.0.0.1::8443 -v "$data:/data" -v "$vault:/data/vault" $sandbox ${WRITER_VERIFY_RUN:-} "$@" "$run_image" >/dev/null
@@ -800,6 +851,14 @@ processes() {
     uid=$(sed -n "s/^Uid:[[:space:]]*\([0-9]*\).*/\1/p" "$p/status" 2>/dev/null)
     if [ -n "$args" ] && [ -n "$uid" ]; then printf "%s %s\n" "$uid" "${args% }"; fi
   done'
+}
+
+# Sets server_pid, as the container counts it.
+find_server() {
+  server_pid=$(host_exec sh -c 'exec 2>/dev/null; for p in /proc/[0-9]*; do
+    if tr "\0" " " 2>/dev/null < "$p/cmdline" | grep -q "^writer serve --vault"; then echo "${p#/proc/}"; fi
+  done | head -n 1')
+  [ -n "$server_pid" ] || fail "writer serve is not among the processes"
 }
 
 wait_healthy() {
@@ -1239,11 +1298,7 @@ wait_healthy
 echo "container healthy: $container"
 
 assert_one_user 1500 "$(processes)"
-# the pid as the container counts it
-server_pid=$(host_exec sh -c 'exec 2>/dev/null; for p in /proc/[0-9]*; do
-  if tr "\0" " " 2>/dev/null < "$p/cmdline" | grep -q "^writer serve --vault"; then echo "${p#/proc/}"; fi
-done | head -n 1')
-[ -n "$server_pid" ] || fail "writer serve is not among the processes"
+find_server
 assert_plain_user "writer serve" 1500:1600 "$(host_exec cat "/proc/$server_pid/status")"
 [ "$(host_exec cat /proc/1/comm)" = s6-svscan ] || fail "PID 1 is $(host_exec cat /proc/1/comm), expected s6-svscan"
 for look in "head -c 1 /proc/$server_pid/environ" "head -c 1 /proc/$server_pid/mem" "ls /proc/$server_pid/fd"; do
@@ -1298,15 +1353,21 @@ ok "control channel: pairing, probes, credentials.put import, credentials.status
 assert_agent_reports 1500:1600 "$confinement" "$(host_exec cat /data/vault/agent-probe.log)"
 
 # ----- Writer's tools for an agent, and a script in its sandbox -----
-# Usage: server_says: sets confinement and python
+# Usage: server_says: sets confinement and python; $network is the setting agent.python.network
+network=off
 server_says() {
   control "$pin" says "$token" "$host_id"
   confinement=$(sed -n 's/^CONFINEMENT=//p' "$tmp/control.out")
   python=$(sed -n 's/^PYTHON=//p' "$tmp/control.out")
-  assert_python "$confinement" "$python"
+  assert_python "$confinement" "$python" "$network"
 }
 server_says
-if [ "${WRITER_VERIFY_ONLINE:-}" = 1 ] && [ "$python" != "online and offline" ]; then
+host_exec sh -c 'echo "agent.python.network = true" >> /data/writer/config'
+network=on
+server_says
+online=no
+if [ "$python" = "online and offline" ]; then online=yes; fi
+if [ "${WRITER_VERIFY_ONLINE:-}" = 1 ] && [ "$online" = no ]; then
   fail "this server cannot run a script online: $python ($confinement)"
 fi
 # Usage: agent_mcp <more variables> <message>: one message to the `writer mcp` of an agent's backend
@@ -1327,12 +1388,31 @@ status=$(agent_mcp WRITER_MCP_NATIVE=chat-bound \
   '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"git_status","arguments":{}}}')
 case "$status" in *'"isError":false'*) ;; *) fail "git_status did not run on the server: $status" ;; esac
 ok "an agent has every tool, and the server runs the ones of the version history"
-# by hand, as no model is here to ask: the same engine and sandbox as an agent's offline call
-said=$(host_exec sh -c 'h=$(mktemp -d /data/agents/home/verify.XXXXXX) && trap "rm -rf $h" EXIT
-  HOME=$h XDG_CONFIG_HOME=$h XDG_DATA_HOME=$h writer vault=/data/vault run_python "code=$1" 2>&1' sh "$(reach_script)") ||
-  fail "a script did not run: $said"
-case "$said" in *"sum 42 False"*) ;; *) fail "a script of an agent says: $said" ;; esac
-ok "a script runs in its sandbox and sees none of the server's folders; Python: $python"
+# The server runs a script for a chat of its own, and for nobody else who has the socket: no model is
+# here to make a chat, so that half is in TODOS.md ("Tool channel on a server").
+# shellcheck disable=SC2086 -- several variables
+if said=$(host_exec env $AGENT_ENV "$LAUNCHER" run_python 'code=print("ran")' 2>&1); then
+  fail "a script of no chat ran over the socket: $said"
+fi
+case "$said" in *"no running agent"*) ;; *) fail "a script of no chat is refused with '$said'" ;; esac
+ok "the server's socket runs no script for a caller that is no chat of it"
+# Usage: assert_script: a script by hand, through the engine and the sandbox of an agent's offline call,
+# and the same outside them, where it reaches all it looks for
+assert_script() {
+  find_server
+  # an abstract name under Landlock, this file under bubblewrap
+  buses=$(host_exec python3 -c 'with open("/proc/net/unix") as f:
+    print("/run/writer/bus", *{w for w in f.read().split() if w.startswith("@writer-secrets-")})')
+  script=$(reach_script "$server_pid" "$buses")
+  said=$(host_exec python3 -c "$script")
+  [ "$said" = "sum 42 True True True" ] || fail "outside a sandbox the script says '$said'"
+  said=$(host_exec sh -c 'h=$(mktemp -d /data/agents/home/verify.XXXXXX) && trap "rm -rf $h" EXIT
+    HOME=$h XDG_CONFIG_HOME=$h XDG_DATA_HOME=$h writer vault=/data/vault run_python "code=$1" 2>&1' sh "$script") ||
+    fail "a script did not run: $said"
+  assert_reach "$confinement" "$said"
+}
+assert_script
+ok "a script runs in its sandbox and reaches none of the server's folders, its bus nor its process; Python: $python"
 
 # The same probe outside the confinement finds the folders and the bus, so `closed` above means closed.
 # Usage: assert_outside <memory> <command that runs the probe...>
@@ -1433,11 +1513,28 @@ assert_broken() {
 assert_broken "a bus that ends at once" /usr/bin/dbus-daemon "exit 1" "the bus of the secret store does not answer"
 assert_broken "a secret store that ends at once" /usr/local/bin/pass-secret-service "exit 1" "the secret store does not answer"
 assert_broken "a secret store that hangs" /usr/local/bin/pass-secret-service "exec sleep 600" "the secret store does not answer"
+# Each option of the sandbox left out in turn: the server names it.
+if [ "$online" = yes ]; then
+  for without in seccomp= systempaths= apparmor=; do
+    if [ "$without" = apparmor= ] && ! has_apparmor; then continue; fi
+    start_container "without-${without%=}" "$image"
+    wait_healthy
+    server_says
+    case "$python" in
+      *"start the container with --security-opt $without"*) ;;
+      *) fail "without the option $without the server says '$python'" ;;
+    esac
+    stop_container
+    ok "without $without: $python"
+  done
+  without=
+fi
 # With Docker's own defaults too, and then it says what its scripts cannot do.
 start_container plain "$image"
 wait_healthy
 control "$pin" login "$token" "$host_id" "$device_id"
 server_says
+case "$python" in "not available"*) ;; *) assert_script ;; esac
 stop_container
 ok "after all of them the server starts with its secrets, without the sandbox options: $confinement, Python $python"
 
