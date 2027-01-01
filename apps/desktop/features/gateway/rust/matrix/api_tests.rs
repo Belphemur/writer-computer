@@ -28,6 +28,8 @@ struct State {
     to_device_events: Vec<(String, String, Value)>,
     /// What was uploaded, or put there by [`TestApi::put_media`], by the id in its address.
     media: HashMap<String, Media>,
+    /// The header lines of the last download, in small letters.
+    last_download: Vec<String>,
     /// Sync answers waiting for the bot.
     syncs: VecDeque<Value>,
     /// `(event id, event type, content)` of every message sent to a room.
@@ -53,6 +55,8 @@ pub enum Media {
     Says(u64),
     /// No file: this status and body.
     Status(u16, String),
+    /// The head as it is, then these bytes, then these again and again until the client goes.
+    Raw(String, Vec<u8>, Vec<u8>),
     /// Each answer once, in order; the last one again and again.
     Turns(Vec<Media>),
 }
@@ -179,6 +183,10 @@ impl TestApi {
         self.state.lock().media.insert(id.to_string(), media);
     }
 
+    pub fn last_download(&self) -> Vec<String> {
+        self.state.lock().last_download.clone()
+    }
+
     /// The ids of what was uploaded, in no order.
     pub fn media_ids(&self) -> Vec<String> {
         self.state.lock().media.keys().cloned().collect()
@@ -230,12 +238,13 @@ fn answer(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     reader.read_line(&mut line)?;
     let mut words = line.split_whitespace();
     let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
-    let (mut token, mut length) = (String::new(), 0usize);
+    let (mut token, mut length, mut headers) = (String::new(), 0usize, Vec::new());
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 || header.trim().is_empty() {
             break;
         }
+        headers.push(header.trim().to_ascii_lowercase());
         let Some((name, value)) = header.split_once(':') else {
             continue;
         };
@@ -254,7 +263,8 @@ fn answer(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
         .trim_start_matches("/_matrix/client/")
         .replace("%21", "!")
         .replace("%3A", ":");
-    if path.contains("media/download/") {
+    if path.contains("media/download/") || path.contains("media/v3/download/") {
+        state.lock().last_download = headers;
         return download(stream, &mut reader, state, &path);
     }
     if method == "POST" && path.ends_with("media/v3/upload") {
@@ -324,6 +334,14 @@ fn download(
             until_it_goes(stream, reader)
         }
         Media::Says(size) => write!(stream, "{head}Content-Length: {size}\r\n\r\nx"),
+        Media::Raw(head, start, again) => {
+            stream.write_all(head.as_bytes())?;
+            stream.write_all(&start)?;
+            while !again.is_empty() {
+                stream.write_all(&again)?;
+            }
+            Ok(())
+        }
         Media::Turns(_) => unreachable!("no turns in turns"),
         Media::Status(status, text) => write!(
             stream,

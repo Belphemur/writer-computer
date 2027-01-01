@@ -362,9 +362,9 @@ pub trait GatewayTransport: Send + Sync {
         txn_id: &str,
     ) -> Result<(), TransportError>;
 
-    /// The bytes of a file, decrypted and checked against the hash its sender gave. Blocking: one
-    /// attempt that ends after `within`, when more than `limit` bytes come, or soon after `cancel`
-    /// fired. Never called from the worker's thread, so no message and no sync waits for it.
+    /// The bytes of a file: an encrypted one decrypted and checked against the hash its sender gave, one
+    /// at a plain address as the homeserver gives them, which nothing can check. Blocking: one attempt
+    /// that ends after `within`, when more than `limit` bytes come, or soon after `cancel` fired. Never called from the worker's thread, so no message and no sync waits for it.
     fn fetch_file(
         &self,
         file: &RoomFile,

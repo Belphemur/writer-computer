@@ -2473,36 +2473,20 @@ fn watcher_changes_reconcile_only_chat_notes_not_written_by_the_gateway() {
 
 // ---- the gateway boundary (SPECs/server-mode-spec.md §6.1, §8) -------------------------------
 
-/// The production part of a file: everything before its `#[cfg(test)] mod`.
-fn gateway_production(text: &str) -> &str {
-    ["#[cfg(test)]\nmod ", "#[cfg(test)]\npub(crate) mod "]
-        .iter()
-        .filter_map(|m| text.find(m))
-        .min()
-        .map_or(text, |i| &text[..i])
-}
-
-/// Scan `(relative path, source)` pairs: only `rust/matrix/` may name `matrix_sdk`/`matrix-sdk`,
-/// and `rust/core/` names neither `tauri::`/`AppHandle` nor `matrix_sdk`.
-fn gateway_boundary_violations(files: &[(String, String)]) -> Vec<String> {
+/// What of this live code (`path_inventory_tests::live_code`) names what is not its own: only the adapter
+/// names the Matrix SDK's crates, in the whole app, and the gateway's core names nothing of Tauri.
+fn gateway_boundary_violations<'a>(
+    code: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<String> {
     let mut out = Vec::new();
-    for (path, raw) in files {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        if name == "tests.rs" || name == "test_support.rs" || name.ends_with("_tests.rs") {
-            continue;
+    for (path, text) in code {
+        // the log filter names the SDK's target, as a text
+        let names_sdk = text.replace("\"matrix_sdk\"", "").contains("matrix_sdk");
+        if names_sdk && !path.starts_with("features/gateway/rust/matrix/") {
+            out.push(format!("{path}: matrix_sdk outside rust/matrix/"));
         }
-        let text: String = gateway_production(raw)
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let is_matrix = path.contains("/matrix/") || path.starts_with("matrix/");
-        let is_core = path.contains("/core/") || path.starts_with("core/");
-        if !is_matrix && (text.contains("matrix_sdk") || text.contains("matrix-sdk")) {
-            out.push(format!("{path}: matrix-sdk outside rust/matrix/"));
-        }
-        if is_core {
-            for bad in ["tauri::", "AppHandle", "matrix_sdk"] {
+        if path.starts_with("features/gateway/rust/core/") {
+            for bad in ["tauri::", "AppHandle"] {
                 if text.contains(bad) {
                     out.push(format!("{path}: {bad} in rust/core/"));
                 }
@@ -2512,87 +2496,28 @@ fn gateway_boundary_violations(files: &[(String, String)]) -> Vec<String> {
     out
 }
 
-fn gateway_rust_files(
-    dir: &std::path::Path,
-    base: &std::path::Path,
-    out: &mut Vec<(String, String)>,
-) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            gateway_rust_files(&path, base, out);
-        } else if path.extension().is_some_and(|x| x == "rs") {
-            let rel = path
-                .strip_prefix(base)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            out.push((rel, text));
-        }
-    }
-}
-
 #[test]
 fn only_the_matrix_adapter_imports_matrix_sdk_and_the_core_is_tauri_free() {
-    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../features/gateway");
-    let mut files = Vec::new();
-    gateway_rust_files(&base, &base, &mut files);
-    assert!(files.len() >= 15, "scanned {} gateway files", files.len());
-    let violations = gateway_boundary_violations(&files);
-    assert!(
-        violations.is_empty(),
-        "gateway boundary broken: {violations:#?}"
-    );
-    // non-vacuity: the same scan catches a matrix_sdk import in core and a Tauri type in core,
-    // and accepts the same import under matrix/
-    let sample = vec![
-        (
-            "rust/core/bad.rs".to_string(),
-            "use matrix_sdk::Client;".to_string(),
-        ),
-        (
-            "rust/core/tauri.rs".to_string(),
-            "use tauri::AppHandle;".to_string(),
-        ),
-        (
-            "rust/matrix/ok.rs".to_string(),
-            "use matrix_sdk::Client;".to_string(),
-        ),
-    ];
-    let found = gateway_boundary_violations(&sample);
-    assert!(found.len() >= 2, "{found:#?}");
-    assert!(found.iter().any(|v| v.contains("rust/core/bad.rs")));
-    assert!(found.iter().any(|v| v.contains("rust/core/tauri.rs")));
-    assert!(!found.iter().any(|v| v.contains("rust/matrix/ok.rs")));
-    // test-only sections are stripped before the scan; a production filename proves the sample
-    // passes through stripping, never through the test-file name skip
-    let test_only = vec![(
-        "rust/core/embedded.rs".to_string(),
-        "#[cfg(test)]\nmod tests { use matrix_sdk::Client; }".to_string(),
-    )];
-    assert!(gateway_boundary_violations(&test_only).is_empty());
-    let unstripped = vec![(
-        "rust/core/embedded.rs".to_string(),
-        "use matrix_sdk::Client;".to_string(),
-    )];
-    assert!(!gateway_boundary_violations(&unstripped).is_empty());
-    let base_crate = vec![(
-        "rust/host.rs".to_string(),
-        "use matrix_sdk_base::crypto::AttachmentDecryptor;".to_string(),
-    )];
-    assert!(!gateway_boundary_violations(&base_crate).is_empty());
-    // and in the whole app: the SDK's second crate is there for the decryption of a file alone
-    let naming: Vec<String> = crate::path_inventory_tests::live_code()
-        .into_iter()
-        .filter(|(_, code)| code.contains("matrix_sdk::") || code.contains("matrix_sdk_base"))
-        .map(|(file, _)| file)
-        .collect();
-    let adapter = "features/gateway/rust/matrix/";
-    assert!(
-        !naming.is_empty() && naming.iter().all(|file| file.starts_with(adapter)),
-        "{naming:?}"
-    );
+    let code = crate::path_inventory_tests::live_code();
+    let under = |part: &str| code.keys().filter(|path| path.contains(part)).count();
+    assert!(under("gateway/rust/core/") >= 10 && under("gateway/rust/matrix/") >= 4);
+    let found = gateway_boundary_violations(code.iter().map(|(p, t)| (p.as_str(), t.as_str())));
+    assert!(found.is_empty(), "gateway boundary broken: {found:#?}");
+    // what the rule refuses, and what it takes
+    let refused = |path, text| !gateway_boundary_violations([(path, text)]).is_empty();
+    for sdk in [
+        "use matrix_sdk::Client;",
+        "use matrix_sdk_base::crypto::AttachmentDecryptor;",
+    ] {
+        assert!(refused("features/gateway/rust/core/bad.rs", sdk));
+        assert!(refused("features/gateway/rust/host.rs", sdk));
+        assert!(refused("serve/bad.rs", sdk));
+        assert!(!refused("features/gateway/rust/matrix/ok.rs", sdk));
+    }
+    assert!(!refused("logging.rs", "[\"matrix_sdk\", \"ruma\"]"));
+    let tauri = "use tauri::AppHandle;";
+    assert!(refused("features/gateway/rust/core/bad.rs", tauri));
+    assert!(!refused("features/gateway/rust/mod.rs", tauri));
 }
 
 #[test]
