@@ -156,6 +156,11 @@ pub trait Host: Send + Sync + 'static {
     }
     /// The desktop keeps this server: its update is over and will not go back (`host.accept`).
     fn accepted(&self) {}
+    /// The files the paired desktop of this call brings for a message (`chat.file.put`): its
+    /// connection's own. `None` off the control channel.
+    fn uploads(&self) -> Option<std::sync::Arc<crate::control::uploads::Uploads>> {
+        None
+    }
     /// The workspace state of window `label`, for the host control channel's own-write marks.
     fn host_workspace_state(
         &self,

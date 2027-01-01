@@ -7,6 +7,7 @@ pub mod commands;
 pub mod config;
 pub mod control;
 pub mod engine;
+pub(crate) mod incoming;
 mod outbox;
 pub mod policy;
 pub mod render;

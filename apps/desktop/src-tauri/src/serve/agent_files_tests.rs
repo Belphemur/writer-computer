@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 /// In the name and in the bytes of the files here: no log may have it.
 const MARKER: &str = "zqMARKERqz";
-const ASSETS: &str = ".writer/chats/assets";
+pub(crate) const ASSETS: &str = ".writer/chats/assets";
 
 /// A picture too small to be looked into: it goes as it is.
 fn picture() -> Vec<u8> {
@@ -52,13 +52,13 @@ fn model(id: &str, reads: Option<bool>) -> AgentModel {
 }
 
 /// Two models are known: one that reads no file, one that does not say.
-fn know_models(h: &AgentHost) {
+pub(super) fn know_models(h: &AgentHost) {
     let models = [model("words", Some(false)), model("quiet", None)];
     model_cache::write(&h.served.data, "claude", &models).unwrap();
 }
 
 /// The content of every user message the agent got, in order.
-fn received(h: &AgentHost) -> Vec<Value> {
+pub(crate) fn received(h: &AgentHost) -> Vec<Value> {
     let log = std::fs::read_to_string(&h.log).unwrap_or_default();
     log.lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())
@@ -67,22 +67,22 @@ fn received(h: &AgentHost) -> Vec<Value> {
         .collect()
 }
 
-fn block(kind: &str, media_type: &str, bytes: &[u8]) -> Value {
+pub(crate) fn block(kind: &str, media_type: &str, bytes: &[u8]) -> Value {
     let data = base64::engine::general_purpose::STANDARD.encode(bytes);
     json!({"type": kind, "source": {"type": "base64", "media_type": media_type, "data": data}})
 }
 
-fn has_block(content: &Value, block: &Value) -> bool {
+pub(crate) fn has_block(content: &Value, block: &Value) -> bool {
     content.as_array().is_some_and(|a| a.contains(block))
 }
 
-fn text_of(content: &Value) -> &str {
+pub(super) fn text_of(content: &Value) -> &str {
     let parts = content.as_array().unwrap();
     let text = parts.iter().find(|p| p["type"] == "text").unwrap();
     text["text"].as_str().unwrap()
 }
 
-fn assets(h: &AgentHost) -> Vec<String> {
+pub(crate) fn assets(h: &AgentHost) -> Vec<String> {
     let Ok(dir) = std::fs::read_dir(h.served.root.join(ASSETS)) else {
         return Vec::new();
     };

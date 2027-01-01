@@ -147,8 +147,18 @@ impl PersistentConfig {
     }
 }
 
+/// When a call may leave.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum When {
+    /// As soon as there is a connection, until the caller's deadline.
+    Connected,
+    /// On the connection there is, or never.
+    Now,
+}
+
 enum Command {
     Call {
+        when: When,
         cmd: String,
         args: rmpv::Value,
         /// The caller's deadline, stamped when the command was enqueued: never re-armed at
@@ -308,8 +318,21 @@ impl PersistentClient {
     }
 
     /// Send one control call over the persistent connection and wait for its answer.
+    #[cfg(test)]
     pub fn call(
         &self,
+        cmd: &str,
+        args: rmpv::Value,
+        timeout: Option<Duration>,
+    ) -> Result<rmpv::Value, ControlError> {
+        self.call_when(When::Connected, cmd, args, timeout)
+    }
+
+    /// One call that leaves `when` it may. An error of one that is known never to have left is marked
+    /// [`ControlError::unsent`].
+    fn call_when(
+        &self,
+        when: When,
         cmd: &str,
         args: rmpv::Value,
         timeout: Option<Duration>,
@@ -319,12 +342,13 @@ impl PersistentClient {
         let (tx, rx) = sync_channel(1);
         self.tx
             .send(Command::Call {
+                when,
                 cmd: cmd.to_string(),
                 args,
                 expires_at,
                 reply: tx,
             })
-            .map_err(|_| ControlError::unavailable("the control connection is closed"))?;
+            .map_err(|_| ControlError::unavailable("the control connection is closed").unsent())?;
         match rx.recv_timeout(timeout) {
             Ok(result) => result,
             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(ControlError::new(
@@ -344,11 +368,21 @@ impl PersistentClient {
         args: Option<&A>,
         timeout: Option<Duration>,
     ) -> Result<T, ControlError> {
+        self.call_typed_when(When::Connected, cmd, args, timeout)
+    }
+
+    pub fn call_typed_when<T: DeserializeOwned, A: Serialize>(
+        &self,
+        when: When,
+        cmd: &str,
+        args: Option<&A>,
+        timeout: Option<Duration>,
+    ) -> Result<T, ControlError> {
         let value = match args {
-            Some(args) => to_wire(args)?,
+            Some(args) => to_wire(args).map_err(|e| ControlError::from(e).unsent())?,
             None => rmpv::Value::Map(Vec::new()),
         };
-        let reply = self.call(cmd, value, timeout)?;
+        let reply = self.call_when(when, cmd, value, timeout)?;
         crate::features::server::control::decode_reply(reply).map_err(|_| {
             ControlError::new(
                 ControlErrorCode::Internal,
@@ -553,6 +587,7 @@ fn refused_resubscribe_snapshot(
         resync: true,
         stream: None,
         open_cards: None,
+        takes: Some(crate::control::protocol::ChatTakes::not_known_now()),
     })
     .map(|v| snapshot_json(&v))
     .unwrap_or(serde_json::Value::Null)
@@ -587,7 +622,8 @@ fn prune_expired_commands(queue: &mut VecDeque<Command>, call_timeout: Duration)
                 let _ = reply.send(Err(ControlError::new(
                     ControlErrorCode::Timeout,
                     "the host did not answer in time",
-                )));
+                )
+                .unsent()));
             }
             other => kept.push_back(other),
         }
@@ -903,6 +939,7 @@ async fn connected_loop(
         match cmd {
             Command::Shutdown => return Ended::Shutdown,
             Command::Call {
+                when: _,
                 cmd,
                 args,
                 expires_at,
@@ -912,7 +949,8 @@ async fn connected_loop(
                     let _ = reply.send(Err(ControlError::new(
                         ControlErrorCode::Timeout,
                         "the host did not answer in time",
-                    )));
+                    )
+                    .unsent()));
                     continue;
                 }
                 let id = conn.alloc_id();
@@ -1031,7 +1069,7 @@ enum Offline {
 }
 
 /// Takes one command while no connection is up: a call or a subscribe waits in the bounded
-/// queue, an unsubscribe is done at once.
+/// queue, a call that is for now is refused and an unsubscribe is done, both at once.
 fn take_offline(
     cmd: Option<Command>,
     queue: &mut VecDeque<Command>,
@@ -1043,6 +1081,14 @@ fn take_offline(
         Some(Command::Unsubscribe { local_id, reply }) => {
             subs.remove(&local_id);
             let _ = reply.send(Ok(()));
+        }
+        Some(
+            cmd @ Command::Call {
+                when: When::Now, ..
+            },
+        ) => {
+            let why = "The server is not connected. Nothing was sent.";
+            fail_command(cmd, &ControlError::unavailable(why));
         }
         Some(cmd) => {
             prune_expired_commands(queue, call_timeout);
@@ -1062,7 +1108,7 @@ fn take_offline(
 fn fail_command(cmd: Command, error: &ControlError) {
     match cmd {
         Command::Call { reply, .. } => {
-            let _ = reply.send(Err(error.clone()));
+            let _ = reply.send(Err(error.clone().unsent()));
         }
         Command::Subscribe { reply, .. } => {
             let _ = reply.send(Err(error.clone()));
@@ -1276,6 +1322,35 @@ mod tests {
                 Err(ControlError::unknown_command())
             }
         }
+    }
+
+    /// A call that is for now does not wait for a connection: it is refused at once as one that never
+    /// left, and nothing of it stays to be sent. Another one waits.
+    #[test]
+    fn a_call_for_now_is_never_queued() {
+        let (mut queue, mut subs) = (VecDeque::new(), HashMap::new());
+        let limit = Duration::from_secs(30);
+        let mut offline = |when| {
+            let (reply, answer) = sync_channel(1);
+            let call = Command::Call {
+                when,
+                cmd: "secrets.import".into(),
+                args: rmpv::Value::Nil,
+                expires_at: Instant::now() + limit,
+                reply,
+            };
+            take_offline(Some(call), &mut queue, &mut subs, limit);
+            (answer.try_recv().ok(), queue.len())
+        };
+        let (answer, queued) = offline(When::Now);
+        let error = answer.unwrap().unwrap_err();
+        assert_eq!(
+            error.message,
+            "The server is not connected. Nothing was sent."
+        );
+        assert!(!error.may_be_done() && queued == 0);
+        let (answer, queued) = offline(When::Connected);
+        assert!(answer.is_none() && queued == 1);
     }
 
     #[test]
@@ -1973,6 +2048,7 @@ mod tests {
         let mut queue = VecDeque::new();
         let (expired_tx, expired_rx) = sync_channel(1);
         queue.push_back(Command::Call {
+            when: When::Connected,
             cmd: "secrets.put".into(),
             args: rmpv::Value::Map(Vec::new()),
             expires_at: Instant::now() - Duration::from_millis(1),
@@ -1980,6 +2056,7 @@ mod tests {
         });
         let (live_tx, live_rx) = sync_channel(1);
         queue.push_back(Command::Call {
+            when: When::Connected,
             cmd: "chat.read".into(),
             args: rmpv::Value::Map(Vec::new()),
             expires_at: Instant::now() + Duration::from_secs(60),

@@ -128,7 +128,8 @@ fn overflow_reader(action: &EngineAction) -> Option<(String, Reader)> {
 }
 
 impl Outbox {
-    pub fn push(&mut self, action: EngineAction) {
+    /// `false`: it is full, and `action` was dropped.
+    pub fn push(&mut self, action: EngineAction) -> bool {
         if self.queue.len() >= OUTBOX_MAX {
             self.dropped += 1;
             if self.dropped == 1 || self.dropped.is_multiple_of(256) {
@@ -142,7 +143,7 @@ impl Outbox {
             // A structural action or a silent message is only itself dropped; nothing queued is
             // touched for a line nobody can read.
             if overflow_reader(&action).is_none() {
-                return;
+                return false;
             }
             // Only an answerable message ever makes room for the failure line, and it is the
             // newest one: the leave, card, join or pairing action behind it always survives.
@@ -152,14 +153,14 @@ impl Outbox {
                     EngineAction::Deliver { to, .. } if !matches!(to, Reader::Nobody)
                 )
             }) else {
-                return;
+                return false;
             };
             let (room, to) = match &self.queue[at] {
                 EngineAction::Deliver { room, to, .. } => (room.clone(), to.clone()),
                 _ => unreachable!("picked a Deliver above"),
             };
             if !self.told_full.insert(room.clone()) {
-                return;
+                return false;
             }
             // Tell the evicted message's own room/reader, replacing it in place so the queue
             // stays at the cap without popping an arbitrary action.
@@ -171,9 +172,10 @@ impl Outbox {
                 attempts: 0,
                 hook: DeliverHook::GivenUp,
             };
-            return;
+            return false;
         }
         self.queue.push_back(action);
+        true
     }
 
     /// Put an action in front: the next part of a message just sent, or what the queued messages

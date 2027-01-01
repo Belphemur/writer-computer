@@ -11,9 +11,12 @@ pub(crate) mod connection;
 pub(crate) mod connections;
 pub(crate) mod control;
 mod followed_cards;
+mod followed_send;
+mod git_setup;
 mod login;
 mod questions;
 mod remote_setup;
+mod secret_send;
 pub(crate) mod store;
 mod terminal;
 mod update;
@@ -54,6 +57,8 @@ fn start_in<R: Runtime>(app: &AppHandle<R>, scope: &FeatureScope) -> Result<(), 
         }
     });
     scope.manage(remote_setup::RemoteChecks::new(scope.spawner()));
+    scope.manage(followed_send::Sends::default());
+    scope.manage(git_setup::Forges::new(scope.spawner()));
     let told = app.clone();
     connections.on_operation(move || commands::hosts_changed(&told));
     let weak_connections = std::sync::Arc::downgrade(&connections);
@@ -80,6 +85,8 @@ impl<R: Runtime> TauriFeature<R> for Server {
 
 #[cfg(test)]
 mod remote_setup_tests;
+#[cfg(test)]
+mod secret_send_tests;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]

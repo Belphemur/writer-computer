@@ -40,6 +40,7 @@ pub static FORGE: Forge = Forge {
     accepts: |host, bound| bound.is_some_and(|b| b.eq_ignore_ascii_case(host)),
     create,
     owner,
+    api: |host| format!("https://{host}/api/v1"),
     default_host: None,
     value_options: &["-H", "--host"],
 };

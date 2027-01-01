@@ -389,6 +389,12 @@ impl ChatNoteWriter {
         self.update(chat_id, |note| chat_fold::unrecord_send(note, &id), true)
     }
 
+    /// The turn of a message that was never taken leaves the note: the message is on its way again.
+    pub fn forget_unsent(&self, chat_id: &str, message_id: &str) -> bool {
+        let id = message_id.to_string();
+        self.update(chat_id, |note| chat_fold::forget_unsent(note, &id), true)
+    }
+
     /// One backend event. Streaming deltas do not schedule a write; `turn-finished`, session
     /// changes and `system/init` do. `false`: the slot is missing, closing or being replaced.
     pub fn event(

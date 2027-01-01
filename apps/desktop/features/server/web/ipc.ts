@@ -76,6 +76,10 @@ export const secretsList = (id: string) => commands.serverSecretsList(id);
 /** Opens the secret-entry window for a name the host lists; the window sends the value to the host
  *  and tells `secret-entry:done`. */
 export const secretEnter = (id: string, name: string) => commands.serverSecretEnter(id, name);
+/** Opens that window to choose secrets of this computer for the host's agent. */
+export const secretsSendOpen = (id: string) => commands.serverSecretsSendOpen(id);
+/** Opens it to import an exported file on the host. */
+export const secretsImportOpen = (id: string) => commands.serverSecretsImportOpen(id);
 export const secretsDelete = (id: string, name: string) => commands.serverSecretsDelete(id, name);
 export const forwardLogin = (id: string, backend: string) =>
   commands.serverForwardLogin(id, backend);
@@ -149,6 +153,15 @@ export const chatCardAnswer = (
   cardId: string,
   reply: wire.CardReply,
 ) => commands.serverChatCardAnswer(hostId, chatId, cardId, reply);
+export type ChatMessage = wire.ChatMessage;
+export const chatSend = (hostId: string, message: wire.ChatMessage) =>
+  commands.serverChatSend(hostId, message);
+/** True: the message will not go. False: the server has been asked to send it. */
+export const chatSendCancel = (messageId: string) => commands.serverChatSendCancel(messageId);
+export const chatFileStamps = (paths: string[]) => commands.serverChatFileStamps(paths);
+/** Null: the open vault has the same picture. */
+export const chatPicture = (hostId: string, chatId: string, path: string) =>
+  commands.serverChatPicture(hostId, chatId, path);
 export const ownershipTake = (hostId: string, chatId: string, requestId: string) =>
   commands.serverOwnershipTake(hostId, chatId, requestId);
 export const ownershipTakeCancel = (hostId: string, chatId: string, requestId: string) =>
@@ -174,13 +187,50 @@ export const gatewayVerificationAccept = (hostId: string, flowId: string) =>
 export const gatewayVerificationReject = (hostId: string, flowId: string) =>
   commands.serverGatewayVerificationReject(hostId, flowId);
 
+export type GitDefaults = wire.GitDefaults;
+export type GitView = wire.GitView;
+export type GitSetup = wire.GitSetup;
+export type GitAuth = wire.GitAuth;
+export type GitKeySource = wire.GitKeySource;
+export type KeyAdded = wire.KeyAdded;
+export type KeyLeft = wire.KeyLeft;
+/** The repository of the vault in this window, or `url`, in both ways to write it. */
+export const gitDefaults = (url: string | null) => commands.serverGitDefaults(url);
+export const gitView = (id: string) => commands.serverGitView(id);
+/** The server makes its key and reads the host's keys; `gitView` says how far it is. `chosen`: the
+ *  user confirmed this address here, so a key may be added to it without another question. */
+export const gitPrepare = (
+  id: string,
+  url: string,
+  key: wire.GitKeySource,
+  newKey: boolean,
+  chosen: boolean,
+) => commands.serverGitPrepare(id, url, key, newKey, chosen);
+/** Checks the access and syncs. Null: the user did not trust the host's key (the app asks). */
+export const gitSetup = (id: string, setup: wire.GitSetup) => commands.serverGitSetup(id, setup);
+export const gitSync = (id: string) => commands.serverGitSync(id);
+/** Whether the user's `gh` or `fj` can add the key. */
+export const gitCanAdd = (id: string) => commands.serverGitCanAdd(id);
+/** Adds the key that was shown to the repository that was shown. Null: the user said no to the app. */
+export const gitKeyAdd = (id: string, url: string, publicKey: string) =>
+  commands.serverGitKeyAdd(id, url, publicKey);
+/** Takes the old keys off the forge and answers with those it cannot, less the `dismissed` ones. */
+export const gitTidy = (id: string, dismissed: string[]) => commands.serverGitTidy(id, dismissed);
+/** The same of the keys of servers that were removed. */
+export const gitKeysLeft = (dismissed: string[]) => commands.serverGitKeysLeft(dismissed);
+/** The app asks first. Null: the user said no, or is being asked. */
+export const gitRemove = (id: string) => commands.serverGitRemove(id);
+
 export type FollowEventPayload = wire.FollowEventPayload;
 export type FollowResyncPayload = wire.FollowResyncPayload;
 const followEvents = featureEvents<{
   "follow-event": FollowEventPayload;
   "follow-resync": FollowResyncPayload;
+  "chat-send-progress": wire.ChatSendProgress;
 }>(manifest.id);
 export const listenFollowEvent = (fn: (p: FollowEventPayload) => void) =>
   followEvents.listen("follow-event", fn);
 export const listenFollowResync = (fn: (p: FollowResyncPayload) => void) =>
   followEvents.listen("follow-resync", fn);
+export const listenChatSendProgress = (fn: (p: wire.ChatSendProgress) => void) =>
+  followEvents.listen("chat-send-progress", fn);

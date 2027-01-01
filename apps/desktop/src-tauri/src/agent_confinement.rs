@@ -324,7 +324,11 @@ mod tests {
     }
 
     fn folders() -> (tempfile::TempDir, Rule) {
-        let tmp = tempfile::tempdir().unwrap();
+        folders_in(&std::env::temp_dir())
+    }
+
+    fn folders_in(parent: &Path) -> (tempfile::TempDir, Rule) {
+        let tmp = tempfile::tempdir_in(parent).unwrap();
         let root = tmp.path().canonicalize().unwrap();
         for dir in ["writer", "pass/store", "agents/shared", "agents/home"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
@@ -503,7 +507,8 @@ mod tests {
             return tests_support::skip("neither bubblewrap nor Landlock");
         }
         for (sandbox, by) in all {
-            let (_tmp, rule) = folders();
+            // not in `/tmp`, which a run has for itself: it would see none of this with no rule at all
+            let (_tmp, rule) = folders_in(Path::new("/var/tmp"));
             let root = rule.protected[0].parent().unwrap().to_path_buf();
             let address = by.bus_address(&rule.protected[0]);
             let (kind, name) = address
@@ -517,20 +522,22 @@ mod tests {
                 _ => name.to_string(),
             };
             let script = format!(
-                "cat {r}/writer/secrets.json; \
+                "cat {r}/writer/secrets.json {r}/agents/shared/rules; \
                  python3 -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect(\"{connect}\"); print(\"CONNECTED\")'; \
                  kill -0 {pid} && echo SIGNALLED; echo END",
                 r = root.display(),
                 pid = std::process::id(),
             );
             let but = rule.protected.clone();
+            let home = root.join("agents/home");
             let install = Policy {
                 network: true,
-                ..Policy::new(Reads::Everything { but }, root.clone())
+                writes: vec![home.clone()],
+                ..Policy::new(Reads::Everything { but }, home.clone())
             };
             let run = Policy {
-                writes: vec![root.join("agents/home")],
-                ..Policy::new(Reads::Only(vec![]), root.join("agents/home"))
+                writes: vec![home.clone()],
+                ..Policy::new(Reads::Only(vec![]), home)
             };
             for (what, policy) in [("install", install), ("script", run)] {
                 let args = ["-c".into(), script.clone().into()];
@@ -545,6 +552,11 @@ mod tests {
                 let text = String::from_utf8_lossy(&out.stdout);
                 let why = String::from_utf8_lossy(&out.stderr);
                 assert!(text.contains("END"), "{by:?} {what}: {text} {why}");
+                assert_eq!(
+                    text.contains("rules"),
+                    what == "install",
+                    "{by:?} {what}: {why}"
+                );
                 assert!(!text.contains("SECRET"), "{by:?} {what}: {text}");
                 let old_kernel = by == landlock(false);
                 if !(old_kernel && what == "install") {

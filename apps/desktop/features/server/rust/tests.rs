@@ -1273,6 +1273,7 @@ fn desktop_control_budgets_match_the_host_command_descriptors() {
         ("secrets.list", control::SHORT),
         ("secrets.put", control::SHORT),
         ("secrets.delete", control::SHORT),
+        ("secrets.import", control::SECRETS_IMPORT),
     ];
     for (cmd, budget) in budgets {
         let host = crate::control::commands::find(cmd)
@@ -4634,18 +4635,21 @@ pub(super) struct ControlStub {
     unanswered: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
     /// When set, `host.info` answers `unavailable` with this message.
     pub(super) info_error: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
-    replies: std::sync::Arc<std::sync::Mutex<StubReplies>>,
+    pub(super) replies: std::sync::Arc<std::sync::Mutex<StubReplies>>,
+    /// What happens elsewhere while the host is at a command, once.
+    during: std::sync::Arc<std::sync::Mutex<Meanwhile>>,
     subscribes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     pub(super) calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    call_args: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+    pub(super) call_args: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
     hellos: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
     /// The commands it took, each with the token of the connection that brought it. (The last of
     /// `hellos` can be another connection's: the persistent one connects when it likes.)
     tokens: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub(super) stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
 
+type Meanwhile = std::collections::HashMap<&'static str, Box<dyn FnOnce() + Send>>;
 /// What a command answers instead of the stub's own reply; `None`: the connection is closed.
 type StubReplies = std::collections::HashMap<
     &'static str,
@@ -4692,6 +4696,8 @@ impl ControlStub {
         let info_error_thread = std::sync::Arc::clone(&info_error);
         let replies = std::sync::Arc::new(std::sync::Mutex::new(StubReplies::new()));
         let replies_thread = std::sync::Arc::clone(&replies);
+        let during = std::sync::Arc::new(std::sync::Mutex::new(Meanwhile::new()));
+        let during_thread = std::sync::Arc::clone(&during);
         let subs_thread = std::sync::Arc::clone(&subscribes);
         let calls_thread = std::sync::Arc::clone(&calls);
         let call_args_thread = std::sync::Arc::clone(&call_args);
@@ -4729,6 +4735,7 @@ impl ControlStub {
                     let unanswered_thread = std::sync::Arc::clone(&unanswered_thread);
                     let info_error_thread = std::sync::Arc::clone(&info_error_thread);
                     let replies_thread = std::sync::Arc::clone(&replies_thread);
+                    let during_thread = std::sync::Arc::clone(&during_thread);
                     let subs_thread = std::sync::Arc::clone(&subs_thread);
                     let calls_thread = std::sync::Arc::clone(&calls_thread);
                     let call_args_thread = std::sync::Arc::clone(&call_args_thread);
@@ -4851,6 +4858,10 @@ impl ControlStub {
                                         return;
                                     }
                                     let info_error = *info_error_thread.lock().unwrap();
+                                    let meanwhile = during_thread.lock().unwrap().remove(&*cmd);
+                                    if let Some(act) = meanwhile {
+                                        act();
+                                    }
                                     let reply = replies_thread.lock().unwrap().get(&*cmd).cloned();
                                     if matches!(reply, Some(None)) {
                                         return;
@@ -4888,6 +4899,15 @@ impl ControlStub {
                                     } else if cmd == "credentials.delete" {
                                         Ok(crate::ipc::protocol::to_wire(&serde_json::json!({
                                             "note": "Take the setting out by hand."
+                                        }))
+                                        .unwrap())
+                                    } else if cmd == "secrets.import" {
+                                        // a server that has nothing, and takes all
+                                        let args = crate::ipc::protocol::value_to_json(&args);
+                                        Ok(crate::ipc::protocol::to_wire(&serde_json::json!({
+                                            "added": ["JIRA_TOKEN"], "replaced": [], "skipped": [],
+                                            "readers": {"JIRA_TOKEN": "nobody"},
+                                            "applied": args.unwrap()["apply"],
                                         }))
                                         .unwrap())
                                     } else if cmd == "secrets.list" {
@@ -4937,6 +4957,7 @@ impl ControlStub {
             unanswered,
             info_error,
             replies,
+            during,
             subscribes,
             calls,
             call_args,
@@ -7142,6 +7163,9 @@ fn a_take_whose_answer_was_lost_is_asked_again_and_adopted() {
     server_registry(&app).unwrap().stop_all();
 }
 
+#[path = "git_setup_tests.rs"]
+mod git_setup;
+
 // ----- a value goes to the server it was given for -----
 
 impl Moving {
@@ -7256,6 +7280,94 @@ fn a_followed_chats_card_is_answered_and_a_lasting_answer_is_confirmed_first() {
     // the connection goes away under the answer: nobody knows whether it counts
     set("chat.card.answer", None);
     assert_eq!(answer(json!({"chose": "yes"}))["state"], "unknown");
+}
+
+/// A message of the pane to a followed chat: what the server gets, and what each answer comes to.
+#[test]
+fn a_message_to_a_followed_chat_says_what_became_of_it() {
+    use crate::control::protocol::{ControlError, ControlErrorCode};
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(false);
+    std::fs::write(m.root.join("a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let set = |cmd: &'static str, reply| m.stub.replies.lock().unwrap().insert(cmd, reply);
+    let send = |files: &[&str]| {
+        let message = json!({
+            "chatId": "c1", "messageId": uuid::Uuid::new_v4().to_string(), "text": "look",
+            "prompt": "look closely", "context": [], "files": files, "again": false,
+        });
+        let args = json!({"hostId": "host-1", "message": message});
+        call(&m.app, "server_chat_send", args).unwrap()
+    };
+    let sent = || received(&m.stub, "chat.send");
+
+    set("chat.send", Some(Ok(json!({"state": "taken"}))));
+    assert_eq!(send(&[]), json!({"state": "taken"}));
+    {
+        let calls = m.stub.call_args.lock().unwrap();
+        let (_, args) = calls.iter().rfind(|(cmd, _)| cmd == "chat.send").unwrap();
+        assert_eq!(args["text"], "look");
+        assert_eq!(args["prompt"], "look closely");
+    }
+    // a file that is not in the vault stops the message here
+    let missing = send(&["gone.png"]);
+    assert_eq!(missing["state"], "refused");
+    assert!(missing["message"].as_str().unwrap().contains("gone.png"));
+    assert_eq!(sent(), 1);
+    // the server says no to a file: its sentence, and the message does not go
+    let no = json!({"state": "refused", "message": "words cannot read images"});
+    set("chat.file.put", Some(Ok(no.clone())));
+    set("chat.file.drop", Some(Ok(json!({}))));
+    assert_eq!(send(&["a.png"]), no);
+    assert_eq!(sent(), 1);
+    assert_eq!(received(&m.stub, "chat.file.drop"), 1);
+    set(
+        "chat.file.put",
+        Some(Ok(json!({"state": "whole", "fileId": "x"}))),
+    );
+    assert_eq!(send(&["a.png"]), json!({"state": "taken"}));
+    set("chat.send", Some(Ok(no.clone())));
+    assert_eq!(send(&[]), no);
+    set("chat.send", Some(Err(ControlError::unknown_command())));
+    let old = json!({"state": "refused", "message": "Update the server to reply from here."});
+    assert_eq!(send(&[]), old);
+    let busy = ControlError::new(ControlErrorCode::BadRequest, "the chat is archived");
+    set("chat.send", Some(Err(busy)));
+    assert_eq!(
+        send(&[]),
+        json!({"state": "refused", "message": "the chat is archived"})
+    );
+    // the connection goes away under every try: nobody knows
+    set("chat.send", None);
+    assert_eq!(send(&[])["state"], "unknown");
+    let id = json!({"messageId": "not-on-its-way"});
+    assert_eq!(
+        call(&m.app, "server_chat_send_cancel", id).unwrap(),
+        json!(false)
+    );
+
+    let picture = json!({"size": 4, "bytes": [1, 2, 3, 4]});
+    set("chat.file.get", Some(Ok(picture)));
+    let get = |path: &str| {
+        let args = json!({"hostId": "host-1", "chatId": "c1", "path": path});
+        call(&m.app, "server_chat_picture", args)
+    };
+    assert_eq!(get("x/a.png").unwrap(), "data:image/png;base64,AQIDBA==");
+    assert!(get("x/a.pdf").is_err(), "a picture only");
+    // the same picture is here: this vault's own is shown
+    let here = json!({"size": 8, "bytes": b"\x89PNG\r\n\x1a\n"});
+    set("chat.file.get", Some(Ok(here)));
+    assert_eq!(get("a.png").unwrap(), json!(null));
+
+    let stamps = || {
+        let args = json!({"paths": ["a.png", "gone.png"]});
+        call(&m.app, "server_chat_file_stamps", args).unwrap()
+    };
+    let before = stamps();
+    assert!(before[0].is_string() && before[1].is_null(), "{before}");
+    assert_eq!(stamps(), before);
+    std::fs::write(m.root.join("a.png"), b"\x89PNG\r\n\x1a\nmore").unwrap();
+    assert_ne!(stamps()[0], before[0]);
 }
 
 fn received(stub: &ControlStub, cmd: &str) -> usize {
@@ -7377,7 +7489,7 @@ fn ask_in(
 }
 
 /// `host-1` on `address`, with `host_id`, `token` and `pin`.
-fn put_host(
+pub(super) fn put_host(
     app: &tauri::App<MockRuntime>,
     address: &str,
     host_id: &str,
@@ -8369,6 +8481,12 @@ fn a_value_that_was_sent_and_not_answered_for_is_a_timeout() {
     assert_eq!(received(&m.stub, "secrets.put"), 1, "the server has it");
     assert!(err.contains("ETIMEDOUT: "), "{err}");
     assert!(!err.contains("sentinel"), "{err}");
+    // the same when the connection goes before the answer
+    *m.stub.unanswered.lock().unwrap() = None;
+    m.stub.replies.lock().unwrap().insert("secrets.put", None);
+    let err = put("JIRA_TOKEN", "sentinel-Zq93-VALUE").unwrap_err();
+    assert_eq!(received(&m.stub, "secrets.put"), 2, "the server has it");
+    assert!(err.contains("ETIMEDOUT: "), "{err}");
     // a server that cannot be reached has nothing
     m.stub.stop.store(true, std::sync::atomic::Ordering::SeqCst);
     std::thread::sleep(std::time::Duration::from_millis(200));

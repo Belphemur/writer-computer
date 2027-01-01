@@ -12,7 +12,7 @@ use super::opencode_api::MIN_VERSION;
 use crate::agent::cli_launcher::{self, LAUNCHER_NAME};
 use crate::cli::{Env, Outcome, EXIT_FAIL, EXIT_OK};
 use crate::config::ConfigValue;
-use crate::features::gateway::core::agent::{AgentOpen, AgentPort};
+use crate::features::gateway::core::agent::{AgentOpen, AgentPort, HostMessage};
 use crate::features::gateway::host_agent::HostAgent;
 use crate::features::host::Host;
 use crate::features::lifecycle;
@@ -327,7 +327,9 @@ fn a_chat_of_the_gateway_runs_on_it_and_the_hosts_exit_ends_it() {
     let gateway = gateway(&s);
     let (chat, _said) = open_chat(&s, &gateway, None);
     assert!(!program.was_started(), "an open chat starts nothing");
-    gateway.send(&chat, "water the plants").unwrap();
+    gateway
+        .send(&chat, HostMessage::text("water the plants"))
+        .unwrap();
     let (env, server) = serving.join().unwrap();
     wait_for("the prompt arrives", || {
         server
@@ -432,6 +434,39 @@ fn auto_answers_the_requests_of_a_gateway_chat_as_the_desktop_does() {
     }
 }
 
+/// An agent can make a session of its own through OpenCode's API. Nobody sees what it asks, so it is
+/// refused with the reason: its call ends, and does not wait for good.
+#[test]
+fn a_request_of_a_session_no_chat_has_is_refused_at_once() {
+    let (s, program) = served(true);
+    s.set("agent.permission-mode", ConfigValue::String("auto".into()));
+    let (gateway, _chat, _env, server) = chatting(&s, &program);
+    for (id, session, action, resource) in [
+        ("per_stray", "ses_stray", "shell", "ls -la"),
+        ("per_edit", "ses_stray", "edit", "a.md"),
+        ("per_ours", SESSION, "edit", "a.md"),
+    ] {
+        let ask = json!({"id": "e", "created": 1, "type": "permission.asked", "data": {
+            "id": id, "sessionID": session, "action": action, "resources": [resource],
+            "save": [], "source": {"type": "tool", "messageID": "msg_1", "id": "call_1"}}});
+        server.emit(&ask.to_string());
+    }
+    let replies =
+        |session: &str, id: &str| server.find("POST", &format!("/{session}/permission/{id}/reply"));
+    for id in ["per_stray", "per_edit"] {
+        wait_for(id, || !replies("ses_stray", id).is_empty());
+        let body = &replies("ses_stray", id)[0].body;
+        assert_eq!(body["decision"], "reject");
+        assert_eq!(body["message"], "Writer runs this only in a chat it opened");
+    }
+    wait_for("the chat's own", || {
+        !replies(SESSION, "per_ours").is_empty()
+    });
+    let ours = replies(SESSION, "per_ours");
+    assert_eq!((ours.len(), &ours[0].body["decision"]), (1, &json!("once")));
+    gateway.shutdown();
+}
+
 const SESSION: &str = "ses_fake0001";
 
 /// A chat of the gateway whose first message reached the program, its stream open.
@@ -439,7 +474,9 @@ fn chatting(s: &Served, program: &Program) -> (HostAgent, (String, Said), Vars, 
     let serving = program.serve();
     let gateway = gateway(s);
     let (chat, said) = open_chat(s, &gateway, None);
-    gateway.send(&chat, "water the plants").unwrap();
+    gateway
+        .send(&chat, HostMessage::text("water the plants"))
+        .unwrap();
     let (env, server) = serving.join().unwrap();
     wait_for("the prompt arrives", || !server.prompts().is_empty());
     wait_for("the stream", || server.streams() == 1);
@@ -948,7 +985,9 @@ fn a_chat_of_the_gateway_runs_on_opencodes_own_settings() {
             listed[2].id.clone()
         };
         let (chat, _said) = open_chat(&s, &gateway, None);
-        gateway.send(&chat, "water the plants").unwrap();
+        gateway
+            .send(&chat, HostMessage::text("water the plants"))
+            .unwrap();
         let (_env, server) = serving.join().unwrap();
         wait_for("the prompt arrives", || !server.prompts().is_empty());
         let ran = server.models();
@@ -959,7 +998,9 @@ fn a_chat_of_the_gateway_runs_on_opencodes_own_settings() {
         // back to the agent's default: the same rule, never the server's own default
         gateway.set_model(&chat, Some(&listed[3].id)).unwrap();
         gateway.set_model(&chat, None).unwrap();
-        gateway.send(&chat, "and the garden").unwrap();
+        gateway
+            .send(&chat, HostMessage::text("and the garden"))
+            .unwrap();
         wait_for("the second prompt", || server.prompts().len() > 1);
         assert_eq!(server.models().last(), Some(&expected));
         gateway.shutdown();
@@ -979,7 +1020,7 @@ fn a_chat_on_a_model_that_is_off_is_refused_in_the_hosts_words() {
         ConfigValue::List(vec![off.clone()]),
     );
     let (chat, said) = open_chat(&s, &gateway, Some(&off));
-    let sent = gateway.send(&chat, "water the plants");
+    let sent = gateway.send(&chat, HostMessage::text("water the plants"));
     let told = || format!("{sent:?} {:?}", said.lock());
     wait_for("the refusal", || told().contains("is switched off"));
     assert!(told().contains("config file"), "{}", told());

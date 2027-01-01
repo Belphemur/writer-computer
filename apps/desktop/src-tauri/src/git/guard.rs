@@ -52,13 +52,17 @@ pub const PINS: &[&str] = &[
     "push.recurseSubmodules=no",
 ];
 
+/// What a headless host adds: the `ssh` of a call is Writer's, given by the environment
+/// (`ssh::Session`), and no config names another. On a desktop that is the user's own setup.
+pub const HOST_PINS: [&str; 2] = ["-c", "core.sshCommand="];
+
 /// [`PINS`] as git's arguments.
 pub fn pin_args() -> impl Iterator<Item = &'static str> {
     PINS.iter().flat_map(|pin| ["-c", *pin])
 }
 
 /// The vaults of tests whose remote is a bare repository on this disk. Production has no such thing:
-/// a host refuses every `file://` URL ([`super::transport::check_host_url`]).
+/// a host refuses every `file://` URL ([`super::remote_url::RemoteUrl::for_server`]).
 #[cfg(test)]
 static FILE_REMOTES: parking_lot::Mutex<Vec<PathBuf>> = parking_lot::Mutex::new(Vec::new());
 
@@ -137,7 +141,7 @@ pub fn refusal_line(key: &str) -> String {
 /// entry `scope NUL origin NUL key NL value NUL` (a key without a value has no NL). Entries
 /// Writer itself passed on the command line (scope `command`) are not the repository's. A listing
 /// that does not parse refuses.
-pub fn refusal_from(listing: &[u8]) -> Option<String> {
+pub fn refusal_from(listing: &[u8], host: bool) -> Option<String> {
     let text = String::from_utf8_lossy(listing);
     let mut fields: Vec<&str> = text.split('\0').collect();
     if fields.last() == Some(&"") {
@@ -162,7 +166,7 @@ pub fn refusal_from(listing: &[u8]) -> Option<String> {
         let name = full[..first].to_ascii_lowercase();
         let key = full[last + 1..].to_ascii_lowercase();
         let sub = (first < last).then(|| &full[first + 1..last]);
-        if refuses(&name, sub, &key, value, local) {
+        if refuses(&name, sub, &key, value, local) || (host && refuses_on_host(&name, sub, &key)) {
             let shown = if sub.is_some() {
                 format!("{name}.*.{key}")
             } else {
@@ -180,6 +184,20 @@ fn truthy(value: &str) -> bool {
         value.trim().to_ascii_lowercase().as_str(),
         "" | "true" | "yes" | "on" | "1"
     )
+}
+
+/// What names another `ssh`, or another way to a host: on a headless host only, where nobody's setup
+/// has a use for it.
+fn refuses_on_host(name: &str, sub: Option<&str>, key: &str) -> bool {
+    match name {
+        "core" => matches!(key, "sshcommand" | "gitproxy"),
+        "ssh" => key == "variant",
+        "lfs" => sub.is_some_and(|s| {
+            let s = s.to_ascii_lowercase();
+            s == "ssh" || s.starts_with("ssh.")
+        }),
+        _ => false,
+    }
 }
 
 fn refuses(name: &str, sub: Option<&str>, key: &str, value: &str, local: bool) -> bool {

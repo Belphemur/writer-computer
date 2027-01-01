@@ -1,7 +1,7 @@
 // Settings > Server (SPECs/server-mode-spec.md §5.2): one row per configured host (name, address,
-// status Connected/Offline/Not paired, version, what is wrong with it), "Set up server" and "Connect
-// to a server". Row actions: Configure, Matrix and Secrets (a connected host), Update, Show logs,
-// Stop or Start, Remove (volumes kept unless "Delete volumes" is ticked).
+// status Connected/Offline/Not paired, version, its Git, what is wrong with it), "Set up server" and
+// "Connect to a server". Row actions: Configure, Git, Matrix and Secrets (a connected host), Update,
+// Show logs, Stop or Start, Remove (volumes kept unless "Delete volumes" is ticked).
 import { useEffect, useRef, useState } from "react";
 import { errorMessage } from "@/lib/error-message";
 import { logger } from "@/lib/logger";
@@ -23,7 +23,8 @@ import { useUnusedContexts } from "../hooks/use-server-work";
 import { contextSettled, serverFailures, serverPhases } from "../stores/server-work-store";
 import { ConnectServerDialog } from "./connect-dialog";
 import { HostSecrets } from "./host-secrets";
-import { AGENTS_STEP, GATEWAY_STEP, ServerSetupDialog } from "./setup-dialog";
+import { GitRow, KeysLeft } from "./git-row";
+import { AGENTS_STEP, GATEWAY_STEP, GIT_STEP, ServerSetupDialog } from "./setup-dialog";
 import { StartFailure } from "./start-failure";
 import { UnusedContext } from "./target-facts";
 import { UpdateRow } from "./update-row";
@@ -32,6 +33,8 @@ const CARD =
   "overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]";
 const ROW = "flex items-center justify-between gap-4 px-4 py-3 text-[13px]";
 const MUTED = "text-[var(--text-muted)]";
+const isNotIn = (keys: readonly ipc.KeyLeft[]) => (key: ipc.KeyLeft) =>
+  !keys.some((k) => k.public === key.public);
 const STATUS_LABEL: Record<string, string> = {
   connected: "Connected",
   offline: "Offline",
@@ -71,6 +74,25 @@ export function ServerSection() {
   const [logsBusyFor, setLogsBusyFor] = useState<string | null>(null);
   const unusedContexts = useUnusedContexts();
   const [secretsFor, setSecretsFor] = useState<string | null>(null);
+  /** The deploy keys of removed servers that the user has to delete. The app keeps them, and tries
+   *  each again, until they are gone or dismissed. */
+  const [keysLeft, setKeysLeft] = useState<readonly ipc.KeyLeft[]>([]);
+  useEffect(() => {
+    let open = true;
+    void ipc
+      .gitKeysLeft([])
+      .then((left) => open && setKeysLeft((was) => [...left.filter(isNotIn(was)), ...was]))
+      .catch(() => {});
+    return () => {
+      open = false;
+    };
+  }, []);
+  const dismissKeys = () => {
+    // (a word that does not arrive is asked for again the next time)
+    void ipc.gitKeysLeft(keysLeft.map((k) => k.public)).catch(() => {});
+    setKeysLeft([]);
+  };
+
   /** What this page is doing, by server: one action on a server never holds another server. */
   const busy = useByKey<Action>();
   const phases = useByKey(serverPhases);
@@ -244,6 +266,8 @@ export function ServerSection() {
           forget: true,
           gone: answer.containerGone,
         });
+      // (those of a server removed before stay until they are dismissed)
+      if (answer?.end === "removed") setKeysLeft((was) => [...was, ...(answer.keysLeft ?? [])]);
       if (answer && answer.end !== "kept") await read(true);
     } catch (e) {
       // refused: this one did nothing, and one that failed before still did
@@ -377,6 +401,14 @@ export function ServerSection() {
                         <button
                           type="button"
                           className={LINK}
+                          data-server-git-open={h.id}
+                          onClick={() => setDialog({ kind: "setup", host: h, step: GIT_STEP })}
+                        >
+                          Git
+                        </button>
+                        <button
+                          type="button"
+                          className={LINK}
                           data-server-matrix={h.id}
                           onClick={() => setDialog({ kind: "setup", host: h, step: GATEWAY_STEP })}
                         >
@@ -447,6 +479,7 @@ export function ServerSection() {
                     />
                   </div>
                 </div>
+                {connected && <GitRow host={h} />}
                 <UpdateRow
                   host={h}
                   version={check?.version}
@@ -546,6 +579,7 @@ export function ServerSection() {
           </button>
         </div>
       ))}
+      <KeysLeft keys={keysLeft} onDismiss={dismissKeys} />
       {failedLate && (
         <div className="px-1" data-server-failed-late>
           {failedLate.context === undefined ? (

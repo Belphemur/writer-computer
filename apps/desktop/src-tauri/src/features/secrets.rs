@@ -32,6 +32,9 @@ pub struct SecretDecl {
     pub label: String,
     #[serde(default)]
     pub description: String,
+    /// Writer makes and reads it itself: it is listed nowhere, and nobody enters or sends one.
+    #[serde(default, rename = "hostMade")]
+    pub host_made: bool,
 }
 
 /// A stored secret value. No `Display`, no `Serialize`, no `Clone`, and a redacted `Debug`, so a
@@ -87,7 +90,7 @@ fn declared<'a>(
 
 /// Does feature `id` declare secret `key`? What the entry window checks before it opens.
 pub(crate) fn declares(id: &str, key: &str) -> bool {
-    declared(all_manifests(), id, key).is_ok()
+    declared(all_manifests(), id, key).is_ok_and(|s| !s.host_made)
 }
 
 fn io(e: String) -> AppError {
@@ -125,8 +128,8 @@ pub(crate) fn delete_in(
     store.feature_delete(key).map_err(io)
 }
 
-/// Every secret key declared by the manifests passing `keep`, in declaration order without
-/// duplicates: the one walk of `contributes.secrets` shared by the Feature secrets view and the
+/// Every secret key declared by the manifests passing `keep` that a user enters, in declaration order
+/// without duplicates: the one walk of `contributes.secrets` shared by the Feature secrets view and the
 /// host's control secret allowlist.
 fn keys_declared_by(
     manifests: &[Manifest],
@@ -135,7 +138,7 @@ fn keys_declared_by(
     let mut out = Vec::new();
     for manifest in manifests.iter().filter(|m| keep(m)) {
         for secret in &manifest.contributes.secrets {
-            if !out.contains(&secret.key) {
+            if !secret.host_made && !out.contains(&secret.key) {
                 out.push(secret.key.clone());
             }
         }
@@ -198,6 +201,16 @@ pub fn secret_with(
     key: &str,
 ) -> Result<Option<SecretValue>, AppError> {
     get_in(store, all_manifests(), id, key)
+}
+
+/// [`set_secret`] and [`delete_secret`] of an explicit store: for a feature's code that has a `Host`
+/// and no app.
+pub fn set_with(store: &PluginSecrets, id: &str, key: &str, value: &str) -> Result<(), AppError> {
+    set_in(store, all_manifests(), id, key, value)
+}
+
+pub fn delete_with(store: &PluginSecrets, id: &str, key: &str) -> Result<(), AppError> {
+    delete_in(store, all_manifests(), id, key)
 }
 
 pub fn set_secret<R: Runtime>(
@@ -330,6 +343,20 @@ mod tests {
         assert!(!e.to_string().contains(VALUE), "{e}");
         let e = set_in(&s, &ms, "other", KEY, VALUE).unwrap_err();
         assert!(!e.to_string().contains(VALUE), "{e}");
+    }
+
+    #[test]
+    fn a_secret_writer_makes_itself_is_listed_and_entered_nowhere() {
+        let (s, _) = store();
+        let (token, key) = ("features.git.token", "features.git.deploy-key");
+        for k in [token, key] {
+            set_with(&s, "git", k, VALUE).unwrap();
+        }
+        assert_eq!(keys_set(&s, "git").unwrap(), [token]);
+        assert!(declares("git", token) && !declares("git", key));
+        assert!(!declared_keys(all_manifests(), "git").contains(&key.to_string()));
+        delete_with(&s, "git", key).unwrap();
+        assert!(secret_with(&s, "git", key).unwrap().is_none());
     }
 
     #[test]

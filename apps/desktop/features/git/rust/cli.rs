@@ -239,7 +239,7 @@ fn status_cmd(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
             "setUp": s.set_up,
             "paused": s.paused,
             "syncPaused": s.sync_paused,
-            "remote": s.remote.url.as_deref().map_or("none".into(), crate::git::transport::display_url),
+            "remote": s.remote.url.as_deref().map_or("none".into(), crate::git::remote_url::display),
             "branch": s.remote.branch,
             "ahead": s.remote.ahead,
             "behind": s.remote.behind,
@@ -266,7 +266,7 @@ fn status_cmd(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
         Some(url) => {
             out.push_str(&format!(
                 "remote: {}\n",
-                crate::git::transport::display_url(url)
+                crate::git::remote_url::display(url)
             ));
             if s.sync_paused {
                 out.push_str("sync: paused\n");

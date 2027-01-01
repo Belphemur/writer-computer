@@ -784,11 +784,8 @@ fn a_hook_file_does_not_run_under_a_helper_carrying_call() {
     let marker = tmp.path().join("hook-ran");
     let hook = repo.join(".git/hooks/reference-transaction");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
-    std::fs::write(&hook, format!("#!/bin/sh\ntouch '{}'\n", marker.display())).unwrap();
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    }
+    let body = format!("#!/bin/sh\ntouch '{}'\n", marker.display());
+    crate::test_script::write_program(&hook, &body);
     let exec = vouched_exec(tmp.path(), tmp.path());
     // a local ref update fires `reference-transaction`
     exec.run_git(

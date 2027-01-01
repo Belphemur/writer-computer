@@ -19,6 +19,16 @@ const input = {
   image: "img:1",
 };
 
+const message = {
+  chatId: "chat-1",
+  messageId: "m1",
+  text: "look",
+  prompt: null,
+  context: [],
+  files: ["a.png"],
+  again: false,
+};
+const gitSetup = { auth: "deploy-key" as const, hostKeys: ["SHA256:x"] };
 const machine = { host: "homeserver", user: "me", port: 22, name: "homeserver" };
 
 describeFeatureIpc({
@@ -74,11 +84,29 @@ describeFeatureIpc({
       call: () => ipc.chatCardAnswer("h1", "chat-1", "card-1", { chose: "yes" }),
       args: { hostId: "h1", chatId: "chat-1", cardId: "card-1", reply: { chose: "yes" } },
     },
+    server_chat_send: {
+      call: () => ipc.chatSend("h1", message),
+      args: { hostId: "h1", message },
+    },
+    server_chat_send_cancel: {
+      call: () => ipc.chatSendCancel("m1"),
+      args: { messageId: "m1" },
+    },
+    server_chat_file_stamps: {
+      call: () => ipc.chatFileStamps(["a.png"]),
+      args: { paths: ["a.png"] },
+    },
+    server_chat_picture: {
+      call: () => ipc.chatPicture("h1", "chat-1", "assets/a.png"),
+      args: { hostId: "h1", chatId: "chat-1", path: "assets/a.png" },
+    },
     server_secrets_list: { call: () => ipc.secretsList("h1"), args: { id: "h1" } },
     server_secret_enter: {
       call: () => ipc.secretEnter("h1", "JIRA_TOKEN"),
       args: { id: "h1", name: "JIRA_TOKEN" },
     },
+    server_secrets_send_open: { call: () => ipc.secretsSendOpen("h1"), args: { id: "h1" } },
+    server_secrets_import_open: { call: () => ipc.secretsImportOpen("h1"), args: { id: "h1" } },
     server_secrets_delete: {
       call: () => ipc.secretsDelete("h1", "JIRA_TOKEN"),
       args: { id: "h1", name: "JIRA_TOKEN" },
@@ -181,6 +209,40 @@ describeFeatureIpc({
       call: () => ipc.gatewayStatus("h1"),
       args: { hostId: "h1" },
     },
+    server_git_defaults: {
+      call: () => ipc.gitDefaults("git@github.com:ada/notes.git"),
+      args: { url: "git@github.com:ada/notes.git" },
+    },
+    server_git_view: { call: () => ipc.gitView("h1"), args: { id: "h1" } },
+    server_git_prepare: {
+      call: () => ipc.gitPrepare("h1", "git@github.com:ada/notes.git", "made", true, false),
+      args: {
+        id: "h1",
+        url: "git@github.com:ada/notes.git",
+        key: "made",
+        newKey: true,
+        chosen: false,
+      },
+    },
+    server_git_setup: {
+      call: () => ipc.gitSetup("h1", gitSetup),
+      args: { id: "h1", setup: gitSetup },
+    },
+    server_git_sync: { call: () => ipc.gitSync("h1"), args: { id: "h1" } },
+    server_git_can_add: { call: () => ipc.gitCanAdd("h1"), args: { id: "h1" } },
+    server_git_key_add: {
+      call: () => ipc.gitKeyAdd("h1", "git@github.com:ada/notes.git", "ssh-ed25519 AAAA"),
+      args: { id: "h1", url: "git@github.com:ada/notes.git", publicKey: "ssh-ed25519 AAAA" },
+    },
+    server_git_tidy: {
+      call: () => ipc.gitTidy("h1", ["ssh-ed25519 AAAA"]),
+      args: { id: "h1", dismissed: ["ssh-ed25519 AAAA"] },
+    },
+    server_git_keys_left: {
+      call: () => ipc.gitKeysLeft(["ssh-ed25519 AAAA"]),
+      args: { dismissed: ["ssh-ed25519 AAAA"] },
+    },
+    server_git_remove: { call: () => ipc.gitRemove("h1"), args: { id: "h1" } },
     server_gateway_verification_accept: {
       call: () => ipc.gatewayVerificationAccept("h1", "flow-1"),
       args: { hostId: "h1", flowId: "flow-1" },

@@ -48,6 +48,13 @@ export const commands = {
 	/** Takes a secret off the host. */
 	serverSecretsDelete: (id: string, name: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_secrets_delete", { id, name }, options),
 	/**
+	 * "Send secrets…": opens the secret-entry window, where the names are chosen. The main window
+	 * hears `secret-entry:done` when the server has them.
+	 */
+	serverSecretsSendOpen: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_secrets_send_open", { id }, options),
+	/** "Import file…": the same window for a file of an export and its password. */
+	serverSecretsImportOpen: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<null>("plugin:server|server_secrets_import_open", { id }, options),
+	/**
 	 * Run the desktop's non-interactive OpenCode export CLI and forward its output to the host's
 	 * credential store (`credentials.put`) only: no desktop keychain copy is kept (only
 	 * `features.server.host-tokens` is stored locally). Claude Code uses the interactive streaming
@@ -107,6 +114,20 @@ export const commands = {
 	serverChatAction: (hostId: string, chatId: string, action: string, title: string | null, options?: InvokeOptions) => __TAURI_INVOKE<ChatActionReply>("plugin:server|server_chat_action", { hostId, chatId, action, title }, options),
 	serverChatCardView: (hostId: string, chatId: string, cardId: string, options?: InvokeOptions) => __TAURI_INVOKE<ChatCardReply>("plugin:server|server_chat_card_view", { hostId, chatId, cardId }, options),
 	serverChatCardAnswer: (hostId: string, chatId: string, cardId: string, reply: CardReply, options?: InvokeOptions) => __TAURI_INVOKE<CardAnswered>("plugin:server|server_chat_card_answer", { hostId, chatId, cardId, reply }, options),
+	/**
+	 * Sends the message to its chat on the server; the answer ends the wait, the progress events only
+	 * say how far its files are.
+	 */
+	serverChatSend: (hostId: string, message: ChatMessage, options?: InvokeOptions) => __TAURI_INVOKE<ChatSent>("plugin:server|server_chat_send", { hostId, message }, options),
+	/** Takes a message back. True: it will not be sent. False: the server has been asked to send it. */
+	serverChatSendCancel: (messageId: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_chat_send_cancel", { messageId }, options),
+	/**
+	 * A picture that the chat's note names, as the server has it: a `data:` URL, never written here.
+	 * `None`: this vault has the same one at that path. Another picture can be there under the same name.
+	 */
+	serverChatPicture: (hostId: string, chatId: string, path: string, options?: InvokeOptions) => __TAURI_INVOKE<string | null>("plugin:server|server_chat_picture", { hostId, chatId, path }, options),
+	/** Each of these files of the vault as it is now, to tell whether one changed; `None`: it is not there. */
+	serverChatFileStamps: (paths: string[], options?: InvokeOptions) => __TAURI_INVOKE<(string | null)[]>("plugin:server|server_chat_file_stamps", { paths }, options),
 	serverOwnershipTake: (hostId: string, chatId: string, requestId: string, options?: InvokeOptions) => __TAURI_INVOKE<OwnershipTakeReply>("plugin:server|server_ownership_take", { hostId, chatId, requestId }, options),
 	/**
 	 * Cancel an in-flight `server_ownership_take` by the same request id: the host cancels before
@@ -132,6 +153,42 @@ export const commands = {
 	serverGatewayStatus: (hostId: string, options?: InvokeOptions) => __TAURI_INVOKE<GatewayStatusData>("plugin:server|server_gateway_status", { hostId }, options),
 	serverGatewayVerificationAccept: (hostId: string, flowId: string, options?: InvokeOptions) => __TAURI_INVOKE<GatewayOkReply>("plugin:server|server_gateway_verification_accept", { hostId, flowId }, options),
 	serverGatewayVerificationReject: (hostId: string, flowId: string, options?: InvokeOptions) => __TAURI_INVOKE<GatewayOkReply>("plugin:server|server_gateway_verification_reject", { hostId, flowId }, options),
+	/** The repository of the vault in this window, or `url` as it was typed. */
+	serverGitDefaults: (url: string | null, options?: InvokeOptions) => __TAURI_INVOKE<GitDefaults>("plugin:server|server_git_defaults", { url }, options),
+	/** What a server's Git is and does now. */
+	serverGitView: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<GitView>("plugin:server|server_git_view", { id }, options),
+	/**
+	 * The key and the host's keys for the repository at `url`: the server begins, and the view says
+	 * how far it is. `chosen`: the user confirmed this address in the form, so a key may be added there;
+	 * an address the page only has from the server is none they chose.
+	 */
+	serverGitPrepare: (id: string, url: string, key: GitKeySource, newKey: boolean, chosen: boolean, options?: InvokeOptions) => __TAURI_INVOKE<GitView>("plugin:server|server_git_prepare", { id, url, key, newKey, chosen }, options),
+	/** Checks the access and syncs. `None`: the user did not trust the host's key, or is being asked. */
+	serverGitSetup: (id: string, setup: GitSetup, options?: InvokeOptions) => __TAURI_INVOKE<GitView | null>("plugin:server|server_git_setup", { id, setup }, options),
+	serverGitSync: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<GitView>("plugin:server|server_git_sync", { id }, options),
+	/**
+	 * Whether "Add it for me" has something to add with: a login on this computer that administers the
+	 * repository.
+	 */
+	serverGitCanAdd: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<boolean>("plugin:server|server_git_can_add", { id }, options),
+	/**
+	 * Adds the server's key `public_key` to the repository at `url` on the forge, with the user's own login
+	 * there. Both are what the page showed. A repository the user did not choose here is asked about.
+	 * `None`: they said no, or are being asked.
+	 */
+	serverGitKeyAdd: (id: string, url: string, publicKey: string, options?: InvokeOptions) => __TAURI_INVOKE<KeyAdded | null>("plugin:server|server_git_key_add", { id, url, publicKey }, options),
+	/**
+	 * Once the server works with a new key, or without one: those it had are taken off the forge.
+	 * `dismissed`: the public halves of those they were told of and need to hear no more about.
+	 */
+	serverGitTidy: (id: string, dismissed: string[], options?: InvokeOptions) => __TAURI_INVOKE<KeyLeft[]>("plugin:server|server_git_tidy", { id, dismissed }, options),
+	/**
+	 * The keys that servers which are not here any more left on a forge: each is tried again, and those
+	 * the user has to delete are said. `dismissed`: as for [`server_git_tidy`].
+	 */
+	serverGitKeysLeft: (dismissed: string[], options?: InvokeOptions) => __TAURI_INVOKE<KeyLeft[]>("plugin:server|server_git_keys_left", { dismissed }, options),
+	/** Unlinks the server's vault, on the user's yes. `None`: they said no, or are being asked. */
+	serverGitRemove: (id: string, options?: InvokeOptions) => __TAURI_INVOKE<RemoteRemoved | null>("plugin:server|server_git_remove", { id }, options),
 };
 
 /** Built-in Tauri events */
@@ -536,10 +593,40 @@ export type ChatCardReply = {
 	view?: CardView | null,
 };
 
+/**  The message as the pane gives it. */
+export type ChatMessage = {
+	chatId: string,
+	/**  A UUID. The same one again never sends twice. */
+	messageId: string,
+	text: string,
+	prompt?: string | null,
+	/**  What it names in the vault, its pictures and PDFs aside. */
+	context: ContextRef[],
+	/**  The vault paths of its pictures and PDFs. */
+	files: string[],
+	/**  The answer to this same message was lost before: the server is asked what it came to first. */
+	again: boolean,
+};
+
 export type ChatReadReply = {
 	markdown: string,
 	summary: ChatSummary,
 };
+
+export type ChatSendProgress = {
+	messageId: string,
+	sent: number,
+	total: number,
+};
+
+/**  What became of a message. */
+export type ChatSent = { state: "taken" } | 
+/**  The user took it back before it was sent. */
+{ state: "cancelled" } | 
+/**  The server did not take it. Another try is another message, with an id of its own. */
+{ state: "refused"; message: string } | 
+/**  No answer came: the server may have taken it. The same id asks again. */
+{ state: "unknown"; message: string };
 
 export type ChatSummary = {
 	chatId: string,
@@ -571,6 +658,17 @@ export type ChatSummary = {
 	 */
 	owner?: string | null,
 	ownerEpoch?: number | null,
+};
+
+/**
+ *  What cannot be sent to the chat, each as the sentence the user gets: nothing at all now, or what its
+ *  model says it does not read. Absent: it can, or nobody knows (it is then offered, and a refusal
+ *  shown).
+ */
+export type ChatTakes = {
+	noImages?: string | null,
+	noPdfs?: string | null,
+	noMessages?: string | null,
 };
 
 /**  The one typed `gateway.config.set` argument shape (camelCase fields; unknown fields refused). */
@@ -619,6 +717,29 @@ export type ConnectionStatusPayload = {
 	 */
 	reason?: string | null,
 };
+
+/**
+ *  Data types (`ContextRef`, `ProjectSource`) use `kind` as their discriminant; events and
+ *  commands use `type`.
+ */
+export type ContextRef = { kind: "active-note"; path: string; inline: boolean } | { kind: "selection"; path: string; text: string; fromLine: number; toLine: number } | { kind: "note"; path: string } | { kind: "folder"; path: string } | { kind: "tag"; tag: string } | { kind: "property"; name: string; value?: string | null } | { kind: "project-instructions"; path: string } | { kind: "project-source"; source: ProjectSource } | 
+/**
+ *  An image attached to the message (vault-relative path): sent to the model as a native
+ *  image block and listed in the references footer. Pasted images live in the chat's hidden
+ *  `assets/` folder (`files.rs`), an image from the sidebar is referenced where it is.
+ */
+{ kind: "image"; path: string } | 
+/**
+ *  A PDF attached to the message (vault-relative path): sent to the model as a native
+ *  `document` block and listed in the references footer, stored like an image.
+ */
+{ kind: "document"; path: string } | 
+/**
+ *  The summary a branched chat starts from (ADR 2026-12-01): the parent's agent's summary,
+ *  or the capped replay of its note (`replay`) when the agent could not write one. Sent in
+ *  the references footer as quoted text; `chat_id` and `title` name the parent.
+ */
+{ kind: "branch-summary"; chatId: string; title: string; text: string; replay: boolean };
 
 /**
  *  The `credentials.delete` reply: the stored login is gone. `note` is what is left for the user
@@ -765,6 +886,8 @@ export type FollowSnapshot = {
 	 *  field, and when it does not fit in a frame.
 	 */
 	openCards?: AgentEvent[] | null,
+	/**  What a desktop can send to this chat. Absent from a host older than `chat.send` only. */
+	takes?: ChatTakes | null,
 };
 
 /**  The `server_follow_subscribe` reply: the local subscription id and the host snapshot. */
@@ -804,6 +927,64 @@ export type GatewayStatusData = {
 	lastError?: string | null,
 };
 
+/**  How a server reaches its vault's remote. */
+export type GitAuth = 
+/**  `https` with the stored token. */
+"token" | 
+/**  SSH with a key the server made. */
+"deploy-key" | 
+/**  SSH with a key file the user mounted. */
+"mounted-key";
+
+/**  The repository to offer, in both ways to write it. */
+export type GitDefaults = {
+	ssh?: string | null,
+	https?: string | null,
+	/**  A deploy key is what to begin with. */
+	deployKey: boolean,
+	tokenHint: string,
+	/**  Who the vault here signs its versions as. */
+	name?: string | null,
+	email?: string | null,
+};
+
+/**  Where a key comes from. */
+export type GitKeySource = "made" | "mounted";
+
+/**
+ *  What the page sends to link a server to a repository. The token is not here: the user typed it in
+ *  the window for secrets, which sent it.
+ */
+export type GitSetup = {
+	/**  Absent: the one it has. */
+	url?: string | null,
+	auth?: GitAuth | null,
+	name?: string | null,
+	email?: string | null,
+	/**  The fingerprints the user was shown and accepted. */
+	hostKeys?: string[],
+	/**  Nobody clicked: nothing may be asked about. */
+	byItself?: boolean,
+};
+
+/**  A server's Git with what this desktop knows about its forge. */
+export type GitView = {
+	status: HostGitStatus,
+	/**  The forge's name, or its host. */
+	site?: string | null,
+	/**  `owner/repo`. */
+	repo?: string | null,
+	keysPage?: string | null,
+	addHint: string,
+	hostKey?: HostKeyTrust | null,
+	/**  Which of the scanned keys the forge does not publish, for `Mismatch`. */
+	unpublished: string[],
+	/**  The same repository where port 22 is closed. */
+	otherPort?: string | null,
+	/**  There are deploy keys on the forge that this server does not use any more. */
+	oldKeys: boolean,
+};
+
 /**
  *  The `host.info` agent status rows (installed, version, minimum, ok?, supported/version issue).
  *  The one reply shape shared by the host strip and the desktop `server` feature's deserializer
@@ -835,6 +1016,89 @@ export type HostCheck = {
 	safeMode: boolean,
 	crashDisabled: string[],
 };
+
+/**  A key that the remote's host showed. */
+export type HostGitHostKey = {
+	/**  `ED25519`. */
+	algorithm: string,
+	/**  `SHA256:...`. */
+	fingerprint: string,
+};
+
+/**  The public half of a key. There is no type here for the private one. */
+export type HostGitKey = {
+	source: GitKeySource,
+	public: string,
+	fingerprint: string,
+	/**  The forge greeted it as an account's key (a mounted key on GitHub). */
+	opensAccount?: boolean,
+};
+
+/**  What a server's vault is to its version history (ADR 2026-12-30, decision 6). */
+export type HostGitKind = 
+/**  `git.setup` never ran: nothing is versioned. */
+"not-set-up" | 
+/**  The host keeps the history, in a repository of its own outside the vault. */
+"private" | 
+/**  The folder came as a Git clone: its state is shown, and nothing is committed or synced. */
+"clone";
+
+/**  The SSH setup of a server's vault, from the first `git.ssh.prepare` on. */
+export type HostGitSsh = {
+	/**  The address it is for: `git@host:owner/repo.git`, never with a password. */
+	url: string,
+	host: string,
+	port: number,
+	/**  The key in use, or the one that is to be. */
+	key?: HostGitKey | null,
+	/**  One that takes its place once it was seen to read and write. */
+	nextKey?: HostGitKey | null,
+	/**  What the last scan of the host showed, ED25519 first. */
+	scanned: HostGitHostKey[],
+	/**  The user accepted all of it. */
+	hostKeyAccepted: boolean,
+	/**  The key in use was seen to read and to write. */
+	verified: boolean,
+};
+
+/**  The `git.status` facts. No file path, no title and no URL with a login. */
+export type HostGitStatus = {
+	kind?: HostGitKind,
+	/**  The remote as `host/owner/repo`, `None` without one. */
+	remote?: string | null,
+	branch?: string | null,
+	ahead?: number,
+	behind?: number,
+	/**  Seconds since the epoch of the last successful sync since the host started. */
+	lastSync?: number | null,
+	/**  The remote's history is on its way into the vault. */
+	cloning?: boolean,
+	syncing?: boolean,
+	/**  The last failure (a clone, a version or a sync), one line. */
+	error?: string | null,
+	/**  How many files the user has to settle. */
+	conflicts?: number,
+	/**  There is no name and email for the versions, so none is made. */
+	identityError?: boolean,
+	/**
+	 *  One line about the vault that needs the user's eye: a clone that is only shown, a folder that
+	 *  came up empty, ignore rules that keep notes out of versions.
+	 */
+	attention?: string | null,
+	auth?: GitAuth | null,
+	ssh?: HostGitSsh | null,
+	/**  The server has an SSH client. `None`: it is too old to know SSH. */
+	sshReady?: boolean | null,
+	/**  The user mounted a key file. */
+	keyFile?: boolean,
+	/**  What it does right now, while it says so. */
+	step?: HostGitStep | null,
+	/**  What `error` is, as `transport::Kind::name`. */
+	errorKind?: string | null,
+};
+
+/**  What a server's Git does right now. */
+export type HostGitStep = "key" | "host-key" | "read" | "write" | "sync";
 
 /**
  *  The one `host.info` reply shape: the host serializes it and the desktop `server` feature
@@ -875,6 +1139,9 @@ export type HostInfo = {
 	 */
 	turnRunning?: boolean | null,
 };
+
+/**  What the host's keys are to this desktop. */
+export type HostKeyTrust = "published" | "unknown" | "mismatch";
 
 /**  An operation on a server as its row shows it. */
 export type HostOperation = "starting" | "updating" | "stopping" | "removing";
@@ -920,6 +1187,23 @@ export type HostSummary = {
 	/**  What is being done to the server now, whichever window asked for it. */
 	operation?: HostOperation | null,
 } & HostRecord;
+
+/**  How adding the key ended: nothing said is done. */
+export type KeyAdded = {
+	/**  Why it was not added. */
+	line?: string | null,
+	next?: KeyNext | null,
+};
+
+/**  A deploy key the user has to delete on the forge. */
+export type KeyLeft = {
+	line: string,
+	page?: string | null,
+	public: string,
+};
+
+/**  What to do instead. */
+export type KeyNext = "token" | "new-key";
 
 /**  One entry of `secrets.list`: a name and its state, never a value. */
 export type ListedSecret = {
@@ -1003,6 +1287,8 @@ export type OwnershipTakeReply = {
 
 export type PermissionResolution = "allowed" | "denied" | "cancelled";
 
+export type ProjectSource = { kind: "folder"; path: string; raw: string } | { kind: "note"; path: string; raw: string } | { kind: "tag"; tag: string; raw: string } | { kind: "property"; name: string; value?: string | null; raw: string } | { kind: "url"; url: string; raw: string };
+
 /**
  *  A question the agent asks the user (backend-neutral: the Claude `AskUserQuestion` tool is one
  *  source of it, see `claude_stream.rs`).
@@ -1077,13 +1363,21 @@ export type RemoteProgress = {
 	created?: string | null,
 };
 
+/**  How removing the remote ended. */
+export type RemoteRemoved = {
+	view: GitView,
+	keysLeft: KeyLeft[],
+};
+
 export type RemoteStep = "docker" | "ssh" | "remote-docker" | "context" | "verify";
 
 /**
  *  How a removal the user was asked about ended. A refusal is an error of the command instead: the
  *  removal did not begin, and nothing was removed.
  */
-export type RemovalEnd = { end: "removed" } | 
+export type RemovalEnd = { end: "removed"; 
+/**  The server's deploy keys that are still on their forge. */
+keysLeft?: KeyLeft[] } | 
 /**  The user said no. */
 { end: "kept" } | 
 /**  It began and failed: the entry is still there, and what it names may be half gone. */

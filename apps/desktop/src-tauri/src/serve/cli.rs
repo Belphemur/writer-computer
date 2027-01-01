@@ -42,6 +42,7 @@ pub const DEFAULT_LISTEN: &str = "127.0.0.1:8443";
 pub const USAGE: &str = "\
 Usage: writer serve --vault <path> --data-dir <dir> [--listen <addr:port>]
                     [--secret-store file|keyring] [--agents-dir <dir> [--protect <path>]...]
+                    [--git-key-fd <n>]
        writer serve health --data-dir <dir>
        writer serve pair --data-dir <dir>
 
@@ -68,6 +69,8 @@ Options:
   --agents-dir <dir>  Give the agents their own home, configuration and programs in <dir>, and
                       keep them from the data directory (bubblewrap, else Landlock).
   --protect <path>    A folder or file the agents must not see either; may be repeated.
+  --git-key-fd <n>    An open descriptor (3 or more) of an SSH deploy key for the vault's Git
+                      remote. Read into memory at the start and closed; never written anywhere.
   -h, --help          Print this help and exit.
 ";
 
@@ -76,6 +79,8 @@ pub struct ServeOptions {
     pub vault: PathBuf,
     pub data_dir: PathBuf,
     pub listen: SocketAddr,
+    /// The descriptor a mounted SSH key was opened on, by who may read its file.
+    pub git_key_fd: Option<i32>,
     pub store: StoreKind,
     pub agents: Option<PathBuf>,
     pub protect: Vec<PathBuf>,
@@ -196,6 +201,7 @@ fn parse_serve(args: &[OsString], cwd: &Path) -> Result<Mode, String> {
     let mut vault: Option<PathBuf> = None;
     let mut data_dir: Option<PathBuf> = None;
     let mut listen: Option<String> = None;
+    let mut git_key_fd: Option<i32> = None;
     let mut store = StoreKind::default();
     let mut agents: Option<PathBuf> = None;
     let mut protect: Vec<PathBuf> = Vec::new();
@@ -204,6 +210,11 @@ fn parse_serve(args: &[OsString], cwd: &Path) -> Result<Mode, String> {
             "vault" => vault = Some(to_absolute(cwd, &value)),
             "data-dir" => data_dir = Some(to_absolute(cwd, &value)),
             "listen" => listen = Some(value),
+            "git-key-fd" => {
+                // 0 to 2 are the terminal's
+                let fd = value.parse().ok().filter(|n| *n > 2);
+                git_key_fd = Some(fd.ok_or("--git-key-fd needs a descriptor of 3 or more")?);
+            }
             "agents-dir" => agents = Some(to_absolute(cwd, &value)),
             "protect" => protect.push(to_absolute(cwd, &value)),
             "secret-store" => {
@@ -229,10 +240,75 @@ fn parse_serve(args: &[OsString], cwd: &Path) -> Result<Mode, String> {
         vault,
         data_dir,
         listen,
+        git_key_fd,
         store,
         agents,
         protect,
     }))
+}
+
+/// The key on the inherited descriptor `fd`, which is closed then: no child of this process gets it.
+#[cfg(unix)]
+fn take_git_key(fd: i32) -> crate::git::ssh::Mounted {
+    let Some(file) = own_descriptor(fd) else {
+        return crate::git::ssh::Mounted::Unreadable;
+    };
+    let until = std::time::Instant::now() + GIT_KEY_LIMIT;
+    crate::git::ssh::read_mounted(Until { file, until })
+}
+
+/// The inherited descriptor `fd` as a file of this process alone: the image's start script leaves it
+/// open for every child, so that is taken back at once and not only when the file is closed.
+#[cfg(unix)]
+fn own_descriptor(fd: i32) -> Option<std::fs::File> {
+    use std::os::fd::FromRawFd;
+    // SAFETY: `fcntl(2)` on a number: it fails for one that is no open descriptor.
+    if unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) } < 0 {
+        return None;
+    }
+    // SAFETY: open (asked above), handed over by name on the command line, and taken once, before
+    // this process opened a file of its own.
+    Some(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+/// How long the key on a descriptor may take: a pipe that nobody closes does not hold the start up.
+#[cfg(unix)]
+const GIT_KEY_LIMIT: std::time::Duration =
+    std::time::Duration::from_secs(if cfg!(test) { 1 } else { 5 });
+
+/// A file or a pipe that is read until a moment.
+#[cfg(unix)]
+struct Until {
+    file: std::fs::File,
+    until: std::time::Instant,
+}
+
+#[cfg(unix)]
+impl std::io::Read for Until {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        let left = self
+            .until
+            .saturating_duration_since(std::time::Instant::now());
+        let mut asked = libc::pollfd {
+            fd: self.file.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one `pollfd` that lives through the call, of a descriptor this struct owns.
+        match unsafe { libc::poll(&mut asked, 1, left.as_millis() as libc::c_int) } {
+            // (`read_to_end` asks again after an `EINTR`)
+            n if n < 0 => Err(std::io::Error::last_os_error()),
+            0 => Err(std::io::ErrorKind::TimedOut.into()),
+            // there is something, or the end: this read does not wait
+            _ => self.file.read(buf),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn take_git_key(_fd: i32) -> crate::git::ssh::Mounted {
+    crate::git::ssh::Mounted::Unreadable
 }
 
 /// Entry point for `writer serve ...` (`argv` includes the program name and `serve`).
@@ -413,6 +489,8 @@ pub(crate) fn lock_data_dir(data_dir: &Path) -> Result<std::fs::File, String> {
 }
 
 fn serve(mut options: ServeOptions) -> ExitCode {
+    // first: nothing of this process has the number yet, and nothing it starts inherits the key
+    let git_key = options.git_key_fd.take().map(take_git_key);
     let vault = match options.vault.canonicalize() {
         Ok(root) if root.is_dir() => root,
         _ => {
@@ -427,6 +505,9 @@ fn serve(mut options: ServeOptions) -> ExitCode {
             return ExitCode::from(EXIT_FAIL);
         }
     };
+    if let Some(key) = git_key {
+        crate::git::ssh::mount(&vault, key);
+    }
     options.vault = vault;
     options.data_dir = data_dir;
     if options.agents.is_some() {
@@ -863,6 +944,7 @@ mod tests {
                 vault: vault.canonicalize().unwrap(),
                 data_dir: data.canonicalize().unwrap(),
                 listen: "127.0.0.1:0".parse().unwrap(),
+                git_key_fd: None,
                 store: StoreKind::File,
                 agents: None,
                 protect: Vec::new(),
@@ -969,6 +1051,7 @@ mod tests {
                 vault: root.join("vault"),
                 data_dir: root.join("data"),
                 listen: DEFAULT_LISTEN.parse().unwrap(),
+                git_key_fd: None,
                 store: StoreKind::File,
                 agents: Some(root.join(agents)),
                 protect: vec![root.join(protect)],
@@ -1012,7 +1095,8 @@ mod tests {
                 options.insert(name, value);
             }
         }
-        assert!(options.contains_key("agents-dir") && options.contains_key("protect"));
+        assert!(options.contains_key("agents-dir") && options.contains_key("git-key-fd"));
+        assert!(options.contains_key("protect"));
         let base = ["--vault", "/v", "--data-dir", "/d", "--agents-dir", "/a"];
         let refused: Vec<_> = options
             .iter()
@@ -1026,12 +1110,88 @@ mod tests {
             })
             .map(|(name, _)| *name)
             .collect();
-        // lane 4 of phase 15 (#136) has the parser of this one: with it nothing is refused, and the
-        // exception goes
-        assert!(
-            refused.is_empty() || refused == ["git-key-fd"],
-            "{refused:?}"
-        );
+        assert!(refused.is_empty(), "{refused:?}");
+    }
+
+    #[test]
+    fn a_mounted_key_comes_on_a_descriptor_of_its_own() {
+        let options = |fd: &str| {
+            let args = ["--vault", "/v", "--data-dir", "/d", "--git-key-fd", fd];
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            parse(&args, Path::new("/"))
+        };
+        let Ok(Mode::Serve(o)) = options("3") else {
+            panic!("not read");
+        };
+        assert_eq!(o.git_key_fd, Some(3));
+        for bad in ["0", "2", "-1", "/run/key", "3x"] {
+            let e = options(bad).unwrap_err();
+            assert_eq!(e, "--git-key-fd needs a descriptor of 3 or more", "{bad}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_mounted_key_is_read_once_and_its_descriptor_closed() {
+        use crate::git::ssh::Mounted;
+        use std::os::fd::IntoRawFd;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("key");
+        std::fs::write(&file, "a key\n").unwrap();
+        // high enough that no other test's file takes the number after it
+        let low = std::fs::File::open(&file).unwrap().into_raw_fd();
+        // SAFETY: duplicates a descriptor this test owns to a free number, then closes the first.
+        let fd = unsafe { libc::fcntl(low, libc::F_DUPFD_CLOEXEC, 200) };
+        // SAFETY: as above, `low` is this test's own.
+        unsafe { libc::close(low) };
+        assert!(fd >= 200);
+        assert!(matches!(take_git_key(fd), Mounted::Key(k) if k == "a key\n"));
+        assert!(matches!(take_git_key(fd), Mounted::Unreadable));
+    }
+
+    /// The image's start script leaves the descriptor open for every child.
+    #[cfg(unix)]
+    #[test]
+    fn no_child_gets_the_descriptor_of_a_mounted_key() {
+        use std::os::fd::AsRawFd;
+        let file = tempfile::tempfile().unwrap();
+        // SAFETY: duplicates a descriptor this test owns to a free high number, open for children.
+        let fd = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_DUPFD, 300) };
+        assert!(fd >= 300);
+        let child_has_it = || {
+            let path = format!("/dev/fd/{fd}");
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", "[ -e \"$1\" ]", "sh", &path]);
+            cmd.status().unwrap().success()
+        };
+        assert!(child_has_it(), "as it is handed over");
+        let taken = own_descriptor(fd).unwrap();
+        assert!(!child_has_it(), "while the key is read");
+        drop(taken);
+        // SAFETY: only asks whether the number is an open descriptor.
+        assert!(unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0, "and after");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_that_nobody_closes_does_not_hold_the_start_up() {
+        use crate::git::ssh::Mounted;
+        use std::io::Write;
+        use std::os::fd::IntoRawFd;
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"half a key").unwrap();
+        let began = std::time::Instant::now();
+        assert!(matches!(
+            take_git_key(reader.into_raw_fd()),
+            Mounted::Unreadable
+        ));
+        assert!(began.elapsed() < crate::test_script::PATIENCE);
+        // one that is closed is read whole
+        let (reader, mut writer) = std::io::pipe().unwrap();
+        writer.write_all(b"a key\n").unwrap();
+        drop(writer);
+        let key = take_git_key(reader.into_raw_fd());
+        assert!(matches!(key, Mounted::Key(k) if k == "a key\n"));
     }
 
     #[test]

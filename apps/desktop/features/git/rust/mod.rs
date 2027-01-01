@@ -39,6 +39,7 @@ mod bindings;
 mod cli;
 mod commands;
 mod host;
+mod host_ssh;
 mod ipc;
 pub(crate) mod runtime;
 pub(crate) mod sync;

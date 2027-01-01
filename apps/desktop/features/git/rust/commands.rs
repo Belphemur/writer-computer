@@ -12,7 +12,7 @@ use crate::git::merge::{Part, Side};
 use crate::git::repo::{Version, VersionKind};
 use crate::git::resolve::{self, Choice, Take};
 use crate::git::transport::{self, Source, Transport};
-use crate::git::{self, device, message::Change, plugin_scan, Repo, SetupMode};
+use crate::git::{self, device, message::Change, plugin_scan, remote_url, Repo, SetupMode};
 use crate::vault_ops;
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -257,8 +257,8 @@ fn status_of(host: &dyn Host, label: &str, refresh: bool) -> Result<GitStatus, A
                         .as_ref()
                         .is_some_and(|f| f.kind == transport::Kind::SignatureRequired.name())),
         },
-        remote: s.remote.url.as_deref().map(transport::display_url),
-        remote_host: s.remote.url.as_deref().and_then(transport::https_host),
+        remote: s.remote.url.as_deref().map(remote_url::display),
+        remote_host: s.remote.url.as_deref().and_then(remote_url::https_host),
         branch: s.remote.branch.clone(),
         ahead: s.remote.ahead as u32,
         behind: s.remote.behind as u32,
@@ -1028,7 +1028,7 @@ pub async fn git_set_credentials<R: Runtime>(
             .ok()
             .flatten()
             .and_then(|r| r.config_string(&format!("remote.{}.url", transport::REMOTE)))
-            .and_then(|u| transport::https_host(&u));
+            .and_then(|u| remote_url::https_host(&u));
         git::state::set_token_host(&root, host)?;
         if let Some(v) = runtime::vaults(&app) {
             v.start_clean(&label);
