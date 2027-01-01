@@ -215,6 +215,10 @@ fn fixture(name: &str) -> PathBuf {
         .join(format!("{name}.jsonl"))
 }
 
+/// The cards of a chat, answered from a room and from a desktop that follows it.
+#[path = "runner_card_tests.rs"]
+mod card_tests;
+
 struct Harness {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -5881,6 +5885,10 @@ impl super::ports::ApprovalsPort for FakeApprovals {
         Ok(())
     }
 
+    fn grant_secret(&self, project: &Path, name: &str) -> Result<(), String> {
+        self.approve(project, &[format!("grant:{name}")])
+    }
+
     fn shell_rules(&self, project: &Path) -> Vec<String> {
         self.shell
             .lock()
@@ -7464,45 +7472,6 @@ fn an_approval_a_waiting_call_took_is_held_for_it_and_a_retry_opens_no_second_ca
     no_note(&h);
 }
 
-/// A run card whose continuation gave up closes with the expiry: the card is resolved, a later
-/// answer is refused as unknown and no fallback note is queued.
-#[test]
-fn an_expired_run_card_is_closed_and_a_later_answer_is_refused() {
-    let mut h = Harness::new(&FOUR_TURNS, "normal");
-    let session = idle_session(&mut h);
-    let w = waiting(approve_call(&session, &["JIRA_TOKEN"], "d"));
-    let (id, _) = run_request_id(&mut h);
-    session.expire_run_card(&id);
-    h.next(
-        CHAT,
-        "card resolved",
-        |e| matches!(e, AgentEvent::SecretResolved { request_id, .. } if *request_id == id),
-    );
-    assert!(
-        answer(&h, &id, SecretRunAnswer::Once).is_err(),
-        "unknown request"
-    );
-    assert_eq!(session.secret_note_count(), 0);
-    no_note(&h);
-    drop(w);
-}
-
-/// Card A's continuation expiring does not close a newer card B of another call.
-#[test]
-fn an_expired_run_card_never_closes_a_newer_one() {
-    let mut h = Harness::new(&FOUR_TURNS, "normal");
-    let session = idle_session(&mut h);
-    let a = waiting(approve_call(&session, &["JIRA_TOKEN"], "a"));
-    let (id_a, _) = run_request_id(&mut h);
-    assert_eq!(a.card(), Some(id_a.as_str()), "the waiter knows its card");
-    // another call's card replaces A's (A is settled), then A's continuation expires
-    let _b = waiting(approve_call(&session, &["JIRA_TOKEN"], "b"));
-    let (id_b, _) = run_request_id(&mut h);
-    session.expire_run_card(&id_a);
-    // B is still open: answering it works
-    assert!(answer(&h, &id_b, SecretRunAnswer::Deny).is_ok());
-}
-
 /// A caller that went away (its wait dropped: the socket closed) takes no answer: the approval
 /// that follows is the note, once, and the card no longer says a call waits.
 #[test]
@@ -7737,8 +7706,7 @@ fn the_same_request_asked_twice_while_open_keeps_one_card_and_counts_once() {
     assert!(refused.contains("already asked"), "{refused}");
 }
 
-/// Stop answers every waiting call (the cards stay as they are today); the chat's end answers them
-/// and resolves the cards.
+/// Stop answers every waiting call and closes its card; so does the chat's end.
 #[test]
 fn stop_and_the_chats_end_release_the_waiting_calls() {
     let mut h = Harness::new(&FOUR_TURNS, "normal");
@@ -7754,10 +7722,8 @@ fn stop_and_the_chats_end_release_the_waiting_calls() {
             other => panic!("{other:?}"),
         }
     }
-    assert!(
-        session.open_secret_id_any().is_some(),
-        "Stop leaves the card"
-    );
+    assert!(session.open_secret_id_any().is_none());
+    assert!(h.sessions.open_cards("w", CHAT).is_empty());
     // the chat ends
     let w = waiting(approve_call(&session, &["OTHER_TOKEN"], "d3"));
     h.sessions.close("w", CHAT).unwrap();
@@ -7767,7 +7733,7 @@ fn stop_and_the_chats_end_release_the_waiting_calls() {
         }
         other => panic!("{other:?}"),
     }
-    for _ in 0..2 {
+    for _ in 0..3 {
         h.next(CHAT, "secret-resolved", |e| {
             matches!(e, AgentEvent::SecretResolved { .. })
         });
@@ -8621,7 +8587,7 @@ impl super::shell_gate::GateSource for TestGate {
                 folders: Vec::new(),
             }],
             network_on: true,
-            protected_data_dir: false,
+            protected: Vec::new(),
             launcher_dir: None,
             gateway_command_approvals: false,
             policy: super::shell_gate::ShellPolicy::Normal,
@@ -9047,7 +9013,6 @@ fn a_version_probe_that_reads_nothing_uses_the_last_version_of_the_same_file() {
         if remembered {
             // what an earlier run of the app read from this same file
             super::route_memory::known_version(
-                None,
                 &h.app_data(),
                 "claude",
                 Some(&h.fake),
@@ -9085,7 +9050,7 @@ fn the_version_init_reports_is_remembered_for_the_program_file() {
     h.send(CHAT, "x");
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     let remembered =
-        || super::route_memory::known_version(None, &h.app_data(), "claude", Some(&h.fake), None);
+        || super::route_memory::known_version(&h.app_data(), "claude", Some(&h.fake), None);
     h.wait_until("init's version is remembered", || {
         remembered().as_deref() == Some("2.1.325")
     });
@@ -10564,7 +10529,7 @@ impl super::shell_gate::GateSource for GatewayTestGate {
         super::shell_gate::GateData {
             data_dir: Some(PathBuf::from("/data/writer")),
             home: Some(PathBuf::from("/data/agents/home")),
-            protected_data_dir: true,
+            protected: vec![PathBuf::from("/data/writer")],
             gateway_command_approvals: self.approvals,
             policy: super::shell_gate::ShellPolicy::Gateway {
                 command_approvals: self.approvals,

@@ -149,6 +149,8 @@ pub trait Host: Send + Sync + 'static {
     ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
         None
     }
+    /// The desktop keeps this server: its update is over and will not go back (`host.accept`).
+    fn accepted(&self) {}
     /// The workspace state of window `label`, for the host control channel's own-write marks.
     fn host_workspace_state(
         &self,
@@ -315,10 +317,6 @@ pub trait ChatHandle: Send + Sync {
     fn note_vault_writes(&self, _rels: &[String]) -> Vec<String> {
         Vec::new()
     }
-    /// A run card whose call gave up for good (`finish_later` ran out of waiting) is closed: the
-    /// card disappears, a later answer is refused as unknown and no note is queued. The default
-    /// does nothing.
-    fn expire_run_card(&self, _request_id: &str) {}
     /// A place for one run of this chat (a Python run, a skill's script), asked at its start and
     /// held to its end ([`RunLease`]): the token the chat's Stop, end, window and vault stop it by
     /// (a run whose chat already ended is refused), and one of the chat's few places at once

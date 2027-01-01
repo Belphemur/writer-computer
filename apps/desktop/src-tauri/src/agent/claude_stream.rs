@@ -28,7 +28,7 @@ use super::sub_tracker::subagent_step;
 use super::tool_table::Role;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Tool output carried by `tool-call-finished` is cut here (on a char boundary). The full output
 /// stays in the CLI's own transcript.
@@ -1099,7 +1099,7 @@ fn user_value(text: &str, files: &[FilePart]) -> Value {
                 FileKind::Image => "image",
                 FileKind::Document => "document",
             };
-            json!({"type":block,"source":{"type":"base64","media_type":f.media_type,"data":f.data}})
+            json!({"type":block,"source":{"type":"base64","media_type":f.media_type,"data":&*f.data}})
         })
         .collect();
     content.push(json!({"type":"text","text":text}));
@@ -1352,6 +1352,9 @@ pub struct ClaudeSpawn<'a> {
     /// Skills to refuse by name (`SkillsAdapter::refusals`): `--disallowedTools Skill(<name>)`,
     /// with the other deny rules.
     pub denied_skills: &'a [String],
+    /// A server's own folders, which its agents' file tools may not open (`ShellGate::protected`,
+    /// `ClaudeAdapter::deny_files`). Empty on the desktop.
+    pub protected: &'a [PathBuf],
     /// The `PreToolUse` hook gates the shell (`initialize` is sent at start): the deny patterns of
     /// the commands the gate itself handles (Python and its installers, which it rewrites or
     /// refuses with their own reasons) are left out; without the hook they stay as the backstop.
@@ -1507,6 +1510,9 @@ fn model_row(row: &Value) -> Option<AgentModel> {
         description: text("description"),
         supports_effort: row["supportsEffort"].as_bool().unwrap_or(false),
         effort_levels,
+        // the list does not say
+        images: None,
+        pdfs: None,
         id,
     })
 }
@@ -1626,6 +1632,7 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
                 .iter()
                 .map(|n| ClaudeAdapter::deny_skill(n)),
         )
+        .chain(ClaudeAdapter::deny_files(spawn.protected))
         .collect();
     for (flag, rules) in [("--allowedTools", allowed), ("--disallowedTools", &denied)] {
         if rules.is_empty() {
@@ -1656,7 +1663,6 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
     use crate::agent::permission_update::updated_permissions;
-    use std::path::{Path, PathBuf};
 
     #[test]
     fn the_turn_model_follows_the_main_agents_messages_never_the_usage_totals() {
@@ -3528,6 +3534,7 @@ mod tests {
                 mcp: None,
                 skills,
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
         };
@@ -3582,6 +3589,7 @@ mod tests {
             mcp: None,
             skills: &[],
             denied_skills: &[],
+            protected: &[],
             gated: false,
         })
         .unwrap();
@@ -3617,6 +3625,7 @@ mod tests {
             mcp: None,
             skills: &[],
             denied_skills: &[],
+            protected: &[],
             gated: false,
         })
         .unwrap();
@@ -3647,6 +3656,7 @@ mod tests {
                 mcp: None,
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
             .unwrap();
@@ -3674,6 +3684,7 @@ mod tests {
             mcp: None,
             skills: &[],
             denied_skills: &[],
+            protected: &[],
             gated: false,
         })
         .unwrap();
@@ -3702,6 +3713,7 @@ mod tests {
                 mcp: None,
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
         };
@@ -3789,6 +3801,7 @@ mod tests {
                 mcp: None,
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
             .unwrap()
@@ -3833,6 +3846,7 @@ mod tests {
             mcp: Some(&wiring),
             skills: &[],
             denied_skills: &[],
+            protected: &[],
             gated: false,
         })
         .unwrap();
@@ -3875,6 +3889,7 @@ mod tests {
                 mcp,
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
             .unwrap()
@@ -3936,6 +3951,7 @@ mod tests {
                 mcp: Some(&wiring),
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             });
             assert_eq!(
@@ -4236,6 +4252,7 @@ mod tests {
                 mcp: Some(&wired),
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated,
             })
             .unwrap();
@@ -4289,6 +4306,7 @@ mod tests {
                 mcp: wired.as_ref(),
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
             .unwrap()
@@ -4351,6 +4369,47 @@ mod tests {
         }
     }
 
+    /// A server's own folders are denied to every file tool by the CLI's own rules, in every mode.
+    #[test]
+    fn a_servers_own_folders_are_denied_to_the_file_tools() {
+        let mut s = settings();
+        let kept = [PathBuf::from("/data/writer"), PathBuf::from("/data/pass/")];
+        for mode in [
+            AgentPermissionMode::Manual,
+            AgentPermissionMode::AcceptEdits,
+            AgentPermissionMode::Plan,
+            AgentPermissionMode::Auto,
+            AgentPermissionMode::DontAsk,
+        ] {
+            s.permission_mode = mode;
+            let argv = build_args(&ClaudeSpawn {
+                session: SessionRef::New(UUID.into()),
+                settings: &s,
+                append_system_prompt: None,
+                add_dirs: &[],
+                agents: None,
+                memory_dir: None,
+                mcp: None,
+                skills: &[],
+                denied_skills: &[],
+                protected: &kept,
+                gated: true,
+            })
+            .unwrap();
+            let at = argv.iter().position(|a| a == "--disallowedTools").unwrap();
+            for rule in [
+                "Read(//data/writer)",
+                "Read(//data/writer/**)",
+                "Edit(//data/writer)",
+                "Edit(//data/writer/**)",
+                "Read(//data/pass/**)",
+                "Edit(//data/pass/**)",
+            ] {
+                assert!(argv[at..].iter().any(|a| a == rule), "{mode:?}: {rule}");
+            }
+        }
+    }
+
     /// The memory flag: `--settings` carries `autoMemoryDirectory` only when a memory folder is
     /// given (`agent.memory` = `vault`); without one the argv is exactly what it was before, and
     /// the title call never has it.
@@ -4368,6 +4427,7 @@ mod tests {
                 mcp: None,
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
             .unwrap()

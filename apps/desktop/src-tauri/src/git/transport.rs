@@ -209,11 +209,11 @@ impl Exec {
     }
 
     /// Where a headless host looks for `git`, `git-lfs` and OpenSSH's programs: the system's folders,
-    /// then those of its own `PATH`, each one root's and written by nobody else. The agents of a host
-    /// started by hand run as its own user (on the image they are another), so a folder of that user
-    /// (its home's `bin`, the vault at `root`) is one they can put a `git` in, and is not searched. Only a runner that is not a
-    /// host's takes such a folder, after all the others: there the user is alone, and Homebrew's
-    /// folders are theirs.
+    /// then those of its own `PATH`, each one root's and written by nobody else. Its agents run as its
+    /// own user, so a folder of that user (theirs for programs, the vault at `root`) is one they can put
+    /// a `git` in, and is not searched; the image also keeps theirs out of the server's `PATH`
+    /// (`packaging/docker/rootfs`). Only a runner that is not a host's takes such a folder, after all the
+    /// others: there the user is alone, and Homebrew's folders are theirs.
     fn host_dirs(&self, root: Option<&Path>) -> Vec<PathBuf> {
         let path = self.var("PATH").unwrap_or_default();
         let mut all: Vec<PathBuf> = SYSTEM_DIRS

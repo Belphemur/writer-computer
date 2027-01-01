@@ -18,7 +18,7 @@ use crate::features::lifecycle;
 use crate::serve::feature_tests::{wait_for, Served};
 use crate::serve::SERVE_LABEL;
 use crate::settings_snapshot::SNAPSHOT_ENV;
-use crate::spawn_identity::tests_support::identity_for_current_user;
+use crate::spawn_identity::tests_support::host_identity;
 use crate::test_script::{write_program, Gate, HANG};
 use serde_json::{json, Value};
 use std::os::unix::fs::PermissionsExt;
@@ -248,15 +248,10 @@ fn a_model_list_starts_it_as_an_agent_of_the_host_and_the_vaults_close_ends_it()
                     identity.shared_dir.join("bin").to_str().unwrap()
                 );
                 assert!(!s.data.join("opencode").join("writer-shell").exists());
-                assert_eq!((mode(&folder), mode(&config)), (0o750, 0o640));
-                assert_eq!(mode(&wrapper), 0o750);
             }
-            None => {
-                assert_eq!(folder, s.data.join("opencode"));
-                assert_eq!(mode(&config), 0o600);
-                assert_eq!(mode(&wrapper), 0o700);
-            }
+            None => assert_eq!(folder, s.data.join("opencode")),
         }
+        assert_eq!((mode(&config), mode(&wrapper)), (0o600, 0o700));
         close(&s);
         wait_for("the program ends", || !program.runs());
     }
@@ -310,8 +305,7 @@ fn a_chat_of_the_gateway_runs_on_it_and_the_hosts_exit_ends_it() {
     is_an_agent_of(&s, &env);
     let config = PathBuf::from(var(&env, "OPENCODE_CONFIG").unwrap());
     let plugin = config.with_extension("tools");
-    assert_eq!(mode(&plugin), 0o750);
-    assert_eq!(mode(&plugin.join("server.js")), 0o640);
+    assert_eq!(mode(&plugin.join("server.js")), 0o600);
     assert!(!plugin.join("tool-key").exists(), "no route, no key to it");
     let config = std::fs::read_to_string(config).unwrap();
     let config: Value = serde_json::from_str(&config).unwrap();
@@ -326,19 +320,7 @@ fn a_chat_of_the_gateway_runs_on_it_and_the_hosts_exit_ends_it() {
     let ours: Vec<_> = skills.iter().filter(|p| p.starts_with(&bundle)).collect();
     assert!(!ours.is_empty(), "{skills:?} below {}", bundle.display());
     let skill = ours.iter().map(|p| p.join("writer-bases/SKILL.md"));
-    let skill = skill.into_iter().find(|p| p.is_file()).expect("a skill");
-    // the agent is another user: every folder down to it lets them in, by the way it is named and
-    // by the way it really is
-    for path in [skill.clone(), skill.canonicalize().unwrap()] {
-        let home = [bundle.clone(), bundle.canonicalize().unwrap()];
-        let below = path
-            .ancestors()
-            .take_while(|p| !home.contains(&p.to_path_buf()));
-        for (i, p) in below.enumerate() {
-            let needs = if i == 0 { 0o004 } else { 0o005 };
-            assert_eq!(mode(p) & needs, needs, "{}", p.display());
-        }
-    }
+    assert!(skill.into_iter().any(|p| p.is_file()), "a skill");
     // it is told of Writer's tools as a chat of the desktop is, and only of ones it is served
     let told = server.find("PUT", "/instructions/entries/writer")[0].body["value"].to_string();
     assert!(
@@ -479,7 +461,7 @@ fn switching_opencode_off_ends_its_program() {
 fn a_program_with_no_launcher_still_knows_whose_it_is() {
     let mut bin = PathBuf::new();
     let (s, program) = served_over(true, |data| {
-        bin = cli_launcher::folder(Some(&identity_for_current_user(data)), data);
+        bin = cli_launcher::folder(Some(&host_identity(data)), data);
         std::fs::create_dir_all(&bin).unwrap();
         std::fs::write(bin.join(LAUNCHER_NAME), "someone's").unwrap();
     });
@@ -633,4 +615,150 @@ fn the_gate_of_its_shell_answers_as_the_host_does() {
             assert_eq!(answer["kind"], "deny", "{command}: {answer}");
         }
     }
+}
+
+/// A picture goes to OpenCode as a `data:` file of the prompt; a model whose list names no images
+/// refuses it before anything is written or asked.
+#[test]
+fn a_picture_reaches_opencode_unless_its_model_reads_none() {
+    use crate::agent::files::{FileKind, FileRefused, NewFile};
+    use crate::agent::host_chats::{HostMessage, SendRefused};
+    use crate::serve::agent_host_tests::send_to;
+
+    let (s, program) = served(false);
+    let serving = program.serve();
+    let gateway = gateway(&s);
+    let listed = gateway.fetch_models("opencode").unwrap();
+    let (_env, server) = serving.join().unwrap();
+    let that = |reads| listed.iter().find(|m| m.images == Some(reads)).unwrap();
+    let chats = gateway.running().unwrap();
+    let send = |model: &str| {
+        let chat = host_chat(&s, Some(model));
+        let message = HostMessage {
+            files: vec![NewFile {
+                name: "a.png".into(),
+                bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+            }],
+            ..HostMessage::text("look at this")
+        };
+        send_to(&chats, &chat, None, message)
+    };
+    let blind = that(false);
+    let why = FileRefused::CannotRead {
+        model: blind.label.clone(),
+        kind: FileKind::Image,
+    };
+    assert_eq!(send(&blind.id), Err(SendRefused::File(why)));
+    assert!(server.prompts().is_empty());
+    assert!(!s.root.join(".writer/chats/assets").exists());
+
+    send(&that(true).id).unwrap();
+    wait_for("the prompt arrives", || !server.prompts().is_empty());
+    let prompt = server.prompts().remove(0);
+    assert!(
+        prompt.contains("data:image/png;base64,iVBORw0KGgo="),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("assets/a.png (image, also attached"),
+        "{prompt}"
+    );
+    gateway.shutdown();
+}
+
+/// A server with no list of models yet: the question before a file is fetched starts nothing.
+#[test]
+fn asking_whether_a_chat_takes_a_picture_starts_nothing() {
+    use crate::agent::files::FileKind;
+    let (s, program) = served(true);
+    let gateway = gateway(&s);
+    let chats = gateway.running().unwrap();
+    for model in [None, Some("fake/some-model")] {
+        let chat = host_chat(&s, model);
+        assert_eq!(chats.takes_files(&chat, &[FileKind::Image]), Ok(()));
+    }
+    assert!(!program.was_started());
+    gateway.shutdown();
+}
+
+fn host_chat(s: &Served, model: Option<&str>) -> crate::agent::host_chats::HostChat {
+    crate::agent::host_chats::HostChat {
+        backend: Some("opencode".into()),
+        model: model.map(str::to_string),
+        ..crate::serve::agent_host_tests::chat_of(s)
+    }
+}
+
+/// OpenCode swaps a picture its model does not read for a note to the model. When the kept list does
+/// not say what models read (an earlier version's, or none), the program is asked once it runs, and
+/// the first picture is refused, not lost.
+#[test]
+fn a_first_picture_is_refused_when_only_the_running_program_knows_its_model_reads_none() {
+    use crate::agent::host_chats::{HostMessage, SendRefused};
+    use crate::agent::{files::NewFile, model_cache};
+    use crate::serve::agent_host_tests::send_to;
+
+    let (s, program) = served(false);
+    let serving = program.serve();
+    let gateway = gateway(&s);
+    let listed = gateway.fetch_models("opencode").unwrap();
+    let (_env, server) = serving.join().unwrap();
+    let chats = gateway.running().unwrap();
+    let blind = listed.iter().find(|m| m.images == Some(false)).unwrap();
+    // with no model chosen the chat runs on the first that is on: this one
+    let others = listed.iter().filter(|m| m.id != blind.id);
+    s.set(
+        "agent.opencode.disabled-models",
+        ConfigValue::List(others.map(|m| m.id.clone()).collect()),
+    );
+    let old = || {
+        let mut rows = listed.clone();
+        for row in &mut rows {
+            (row.images, row.pdfs) = (None, None);
+        }
+        model_cache::write(&s.data, "opencode", &rows).unwrap();
+        model_cache::tests_support::make_old(&s.data, "opencode");
+        assert!(!model_cache::is_current(&s.data, "opencode"));
+    };
+    let none = || model_cache::tests_support::forget(&s.data, "opencode");
+    let picture = || HostMessage {
+        files: vec![NewFile {
+            name: "a.png".into(),
+            bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+        }],
+        ..HostMessage::text("look at this")
+    };
+    let nothing_left = |chat_id: &str| {
+        chats.flush(chat_id).unwrap();
+        let (_, note) = crate::agent::chat_store::load(&s.root, chat_id).unwrap();
+        assert!(!note.contains("look at this"), "{note}");
+        let assets = std::fs::read_dir(s.root.join(".writer/chats/assets"));
+        assert_eq!(assets.map(|d| d.count()).unwrap_or(0), 0);
+    };
+    for (forget, model) in [
+        (&old as &dyn Fn(), Some(blind.id.as_str())),
+        (&none, Some(blind.id.as_str())),
+        (&none, None),
+    ] {
+        forget();
+        let chat = host_chat(&s, model);
+        let sent = send_to(&chats, &chat, None, picture());
+        assert!(
+            matches!(sent, Err(SendRefused::File(_))),
+            "{model:?} {sent:?}"
+        );
+        nothing_left(&chat.chat_id);
+        assert!(model_cache::is_current(&s.data, "opencode"));
+        // the chat goes on, and its running program is asked before the note has the next one
+        send_to(&chats, &chat, None, HostMessage::text("only words")).unwrap();
+        forget();
+        let sent = send_to(&chats, &chat, None, picture());
+        assert!(
+            matches!(sent, Err(SendRefused::File(_))),
+            "{model:?} {sent:?}"
+        );
+        nothing_left(&chat.chat_id);
+    }
+    assert!(server.prompts().iter().all(|p| !p.contains("data:")));
+    gateway.shutdown();
 }

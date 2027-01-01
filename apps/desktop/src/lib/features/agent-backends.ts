@@ -74,6 +74,7 @@ export interface BackendModel {
   context?: number | null;
   inputCost?: number | null;
   outputCost?: number | null;
+  /** Reads images, reads PDFs. Absent: the backend does not say (such a file is sent). */
   image?: boolean;
   pdf?: boolean;
   tools?: boolean;

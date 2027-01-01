@@ -1101,8 +1101,8 @@ fn the_host_plan_never_starts_a_feature_that_cannot_be_live_there() {
     );
 }
 
-/// §5.3/§5.4: the host spawn identity is attached only to features whose children are agent CLIs
-/// or sandboxes (`agent`, `opencode`, `skills`, `python`), never to host-owned `git`.
+/// §5.3/§5.4: the host spawn identity is attached only to features whose children are agent CLIs,
+/// never to host-owned `git` nor to a sandbox's (`python`, `skills`), which has its own.
 #[test]
 fn host_spawn_identity_is_attached_only_to_agent_child_features() {
     struct IdProbe {
@@ -1120,7 +1120,7 @@ fn host_spawn_identity_is_attached_only_to_agent_child_features() {
     }
     let mut probes = Vec::new();
     for id in ["git", "agent", "opencode", "skills", "python"] {
-        let spawns = matches!(id, "agent" | "opencode" | "skills" | "python");
+        let spawns = matches!(id, "agent" | "opencode");
         let manifest: &'static str = Box::leak(
             format!(
                 r#"{{"id":"{id}","name":"{id}","host":true,"enabledByDefault":true,"spawnsAgentChildren":{spawns}}}"#
@@ -1137,11 +1137,11 @@ fn host_spawn_identity_is_attached_only_to_agent_child_features() {
     let list: Vec<&'static dyn Feature> = probes.iter().map(|(_, f, _)| *f).collect();
     let features = Arc::new(Features::new(Boot::none(), list, HostKind::Host));
     let host = TestHost::new(Arc::clone(&features)).with_spawn_identity(
-        crate::spawn_identity::tests_support::identity_for_current_user(Path::new("/data/writer")),
+        crate::spawn_identity::tests_support::host_identity(Path::new("/data/writer")),
     );
     for (id, feature, seen) in &probes {
         lifecycle::start_feature(&features, &host, *feature).unwrap();
-        let expected = matches!(*id, "agent" | "opencode" | "skills" | "python");
+        let expected = matches!(*id, "agent" | "opencode");
         assert_eq!((*seen.lock()).expect("started"), expected, "{id}");
     }
     let mut declared: Vec<String> = crate::features::registry()
@@ -1150,10 +1150,7 @@ fn host_spawn_identity_is_attached_only_to_agent_child_features() {
         .map(|f| f.manifest().unwrap().id)
         .collect();
     declared.sort();
-    assert_eq!(
-        declared,
-        ["agent", "gateway", "opencode", "python", "skills"]
-    );
+    assert_eq!(declared, ["agent", "gateway", "opencode"]);
 }
 
 /// Points driven on a Tauri-free `TestHost`: a feature extends a point and another provides an

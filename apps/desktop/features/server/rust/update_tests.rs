@@ -60,6 +60,8 @@ fn made_here(id: &str, image: &str) -> HostRecord {
     host.setup = Some(MADE_BY.into());
     host.run_shape = Some(RunShape {
         vault_source: "/srv/notes".into(),
+        secrets_source: Some("/srv/secrets".into()),
+        git_key: Some("/srv/keys/vault".into()),
         bind: "0.0.0.0".into(),
         port: 9443,
         image: image.into(),
@@ -271,8 +273,16 @@ exit 0
         shown.unwrap().as_str().unwrap().to_string()
     }
 
-    /// The old server runs, its record says so, and its volumes were never named to `rm`.
+    /// How often a server was told that it stays, after which it removes what the old one needs.
+    fn accepted(&self) -> usize {
+        let calls = self.stub.calls.lock().unwrap();
+        calls.iter().filter(|cmd| *cmd == "host.accept").count()
+    }
+
+    /// The old server runs, its record says so, and its volumes were never named to `rm`. The new one
+    /// was not told that it stays: the old one still finds its files.
     fn assert_rolled_back(&self, before: &HostRecord) {
+        assert_eq!(self.accepted(), 0);
         assert_eq!(self.container(), (image(OLD), true), "{}", self.log());
         assert_eq!(&self.host(), before);
         assert!(!self.log().contains("volume"), "{}", self.log());
@@ -346,6 +356,7 @@ fn an_update_keeps_the_volumes_the_name_and_the_pairing() {
     );
     let info = call(&s.app, "server_update_info", json!({"id": "host-1"})).unwrap();
     assert_eq!(info, json!({"managed": true, "available": null}));
+    assert_eq!(s.accepted(), 1);
 }
 
 /// `image inspect` succeeds while Docker already has a cached copy of the image.

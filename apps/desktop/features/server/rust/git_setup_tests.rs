@@ -55,7 +55,8 @@ impl Rig {
     }
 
     fn on_server(&self, cmd: &'static str, status: Value) {
-        self.m.stub.replies.lock().unwrap().insert(cmd, status);
+        let mut replies = self.m.stub.replies.lock().unwrap();
+        replies.insert(cmd, Some(Ok(status)));
     }
 
     fn sent(&self, cmd: &str) -> Vec<Value> {
@@ -99,7 +100,8 @@ impl Rig {
 
     fn server_says(&self) -> Value {
         let replies = self.m.stub.replies.lock().unwrap();
-        replies.get("git.status").cloned().unwrap()
+        let status = replies.get("git.status").cloned().flatten();
+        status.unwrap().unwrap()
     }
 
     /// "Add it for me", of what the page shows.
@@ -430,7 +432,8 @@ fn a_key_is_added_only_to_the_repository_the_user_chose() {
     let replies = r.m.stub.replies.clone();
     ask_in(&r.m.app, true, move || {
         let swapped = status(other, "forge.test", 2222, false);
-        replies.lock().unwrap().insert("git.status", swapped);
+        let mut replies = replies.lock().unwrap();
+        replies.insert("git.status", Some(Ok(swapped)));
     });
     r.add(SSH, PUBLIC).unwrap_err();
     assert_eq!(r.posts(), 0);
@@ -569,7 +572,8 @@ fn a_remote_and_a_server_take_their_key_with_them_on_a_yes() {
     ask_in(&r.m.app, true, move || {
         let mut other = status(SSH, "forge.test", 2222, true);
         other["remote"] = json!("forge.test/ada/other");
-        replies.lock().unwrap().insert("git.status", other);
+        let mut replies = replies.lock().unwrap();
+        replies.insert("git.status", Some(Ok(other)));
     });
     let e = r.call("server_git_remove", id.clone()).unwrap_err();
     assert!(e.contains("another remote"), "{e}");

@@ -14,8 +14,8 @@ use std::path::{Path, PathBuf};
 
 /// A chat's `writer` launcher: the folder put first on the child's PATH, and the app data folder of
 /// the Writer it belongs to (what an in-process tool reads its settings from, and where the route
-/// memory and the chat's temp folder live). Two facts, not one: a host with its own agent user keeps
-/// the launcher where that user reaches it, outside the app data folder it must not read.
+/// memory and the chat's temp folder live). Two facts, not one: a server keeps the
+/// launcher where its agents reach it, outside the app data folder that is closed to them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Launcher {
     pub dir: PathBuf,
@@ -63,9 +63,9 @@ pub fn given(identity: Option<&SpawnIdentity>, app_data: &Path) -> Option<Launch
 }
 
 /// Where the launcher of the agent children is, made or not: `bin` in the folder a child reads
-/// (`spawn_identity::ChildFiles`), which is the app data folder, or the agents' shared folder when
-/// they run as another user (`identity`): that user enters it and cannot put another program in the
-/// launcher's place. The one place the folder is decided, for every backend, every host and the
+/// (`spawn_identity::ChildFiles`), which is the app data folder, or the agents' shared folder on a
+/// server that has one (`identity`): they enter it and cannot put another program in the launcher's
+/// place. The one place the folder is decided, for every backend, every host and the
 /// shell gate that recognises it.
 pub fn folder(identity: Option<&SpawnIdentity>, app_data: &Path) -> PathBuf {
     child_readable_root(identity, app_data).join("bin")
@@ -92,7 +92,7 @@ pub fn dir_for(identity: Option<&SpawnIdentity>, app_data: &Path) -> Option<Path
         .clone()
 }
 
-/// [`dir_for`] where agent children run as the user.
+/// [`dir_for`] on the desktop.
 pub fn shared_dir(app_data: &Path) -> Option<PathBuf> {
     dir_for(None, app_data)
 }
@@ -131,22 +131,17 @@ mod tests {
         assert_eq!(std::fs::read_link(dir.join("writer")).unwrap(), new);
     }
 
-    /// A child that runs as another user finds the command where it reads and does not write; any
-    /// other in Writer's folder. Each data folder has its own.
+    /// A server's agent finds the command where it reads and does not write; any other in Writer's
+    /// folder. Each data folder has its own.
     #[test]
     fn the_folder_is_one_the_child_can_enter() {
-        use crate::spawn_identity::tests_support::identity_for_current_user;
-        use std::os::unix::fs::PermissionsExt;
+        use crate::spawn_identity::tests_support::host_identity;
         let d = tempfile::tempdir().unwrap();
         let data = d.path().join("writer");
-        let id = identity_for_current_user(&data);
+        let id = host_identity(&data);
         let shared = id.shared_dir.join("bin");
         assert_eq!(dir_for(Some(&id), &data), Some(shared.clone()));
         assert!(shared.join(LAUNCHER_NAME).is_symlink());
-        assert_eq!(
-            std::fs::metadata(&shared).unwrap().permissions().mode() & 0o777,
-            0o750
-        );
         assert!(!data.exists(), "nothing in the private folder");
         for data in [data, d.path().join("other")] {
             assert_eq!(dir_for(None, &data), Some(data.join("bin")));

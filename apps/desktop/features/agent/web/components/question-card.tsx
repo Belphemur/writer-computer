@@ -32,14 +32,43 @@ const CARD = "rounded-xl border bg-[var(--surface-card)] p-3 text-[13px] text-te
 export function QuestionCard({ block }: { block: ToolBlock }) {
   const q = block.question!;
   return q.status === "pending" && q.requestId ? (
-    <OpenQuestion state={q} requestId={q.requestId} />
+    <OwnQuestion state={q} requestId={q.requestId} />
   ) : (
     <QuestionSummary state={q} />
   );
 }
 
-function OpenQuestion({ state, requestId }: { state: QuestionState; requestId: string }) {
-  const { questions } = state;
+function OwnQuestion({ state, requestId }: { state: QuestionState; requestId: string }) {
+  const { questions, by } = state;
+  return (
+    <OpenQuestion
+      questions={questions}
+      by={by}
+      requestId={requestId}
+      onAnswer={(drafts) =>
+        void answerAgentQuestion(requestId, drafts && toAnswers(questions, drafts))
+      }
+    />
+  );
+}
+
+export function OpenQuestion({
+  questions,
+  by,
+  requestId,
+  onAnswer,
+  ownText = true,
+  disabled = false,
+}: {
+  questions: readonly Question[];
+  by?: string | null;
+  requestId: string;
+  /** The drafts of every question, or null to skip them. */
+  onAnswer: (drafts: QuestionDraft[] | null) => void;
+  /** Whether the user can type an answer of their own ("Other"). */
+  ownText?: boolean;
+  disabled?: boolean;
+}) {
   const [drafts, setDrafts] = useState<QuestionDraft[]>(() => questions.map(emptyDraft));
   const [active, setActive] = useState(0);
   /** The last option picked, toggled or focused that has a preview (`previewIndex`). */
@@ -61,8 +90,8 @@ function OpenQuestion({ state, requestId }: { state: QuestionState; requestId: s
     setActive(i);
     setLast(null);
   };
-  const submit = () => void answerAgentQuestion(requestId, toAnswers(questions, drafts));
-  const skip = () => void answerAgentQuestion(requestId, null);
+  const submit = () => onAnswer(drafts);
+  const skip = () => onAnswer(null);
   const advance = () => {
     if (!isAnswered(q, draft)) return;
     const next = nextOpen(questions, drafts, active);
@@ -71,6 +100,7 @@ function OpenQuestion({ state, requestId }: { state: QuestionState; requestId: s
   };
 
   function onKeyDown(e: React.KeyboardEvent<HTMLDivElement>) {
+    if (disabled) return;
     if (e.key === "Escape") {
       e.preventDefault();
       e.stopPropagation();
@@ -117,9 +147,9 @@ function OpenQuestion({ state, requestId }: { state: QuestionState; requestId: s
       <div className="flex items-center gap-2 font-medium">
         <Ico icon={HelpCircleIcon} size={15} className="text-text-icon-muted" />
         <span>Question</span>
-        {state.by && (
+        {by && (
           <span className="rounded-full bg-[var(--surface-subtle)] px-1.5 py-0.5 text-[11px] font-normal text-text-muted">
-            asked by {state.by}
+            asked by {by}
           </span>
         )}
         {questions.length > 1 && (
@@ -190,24 +220,26 @@ function OpenQuestion({ state, requestId }: { state: QuestionState; requestId: s
             </span>
           </label>
         ))}
-        <label className="flex items-center gap-2 rounded-md px-1.5 py-1 hover:bg-[var(--item-hover-bg)]">
-          <input
-            type={kind}
-            name={`q-${requestId}-${active}`}
-            aria-label="Other"
-            checked={draft.otherOn}
-            onChange={() => patch((d) => toggleOther(q, d))}
-            className="accent-[var(--accent)]"
-          />
-          <input
-            type="text"
-            aria-label="Other answer"
-            placeholder="Other"
-            value={draft.other}
-            onChange={(e) => patch((d) => setOther(q, d, e.target.value))}
-            className="min-w-0 flex-1 rounded-md border border-[var(--line-subtle)] bg-[var(--surface-input)] px-2 py-0.5 text-[12.5px] outline-none focus:border-[var(--focus-border)]"
-          />
-        </label>
+        {ownText && (
+          <label className="flex items-center gap-2 rounded-md px-1.5 py-1 hover:bg-[var(--item-hover-bg)]">
+            <input
+              type={kind}
+              name={`q-${requestId}-${active}`}
+              aria-label="Other"
+              checked={draft.otherOn}
+              onChange={() => patch((d) => toggleOther(q, d))}
+              className="accent-[var(--accent)]"
+            />
+            <input
+              type="text"
+              aria-label="Other answer"
+              placeholder="Other"
+              value={draft.other}
+              onChange={(e) => patch((d) => setOther(q, d, e.target.value))}
+              className="min-w-0 flex-1 rounded-md border border-[var(--line-subtle)] bg-[var(--surface-input)] px-2 py-0.5 text-[12.5px] outline-none focus:border-[var(--focus-border)]"
+            />
+          </label>
+        )}
       </div>
       {shown !== null && (
         // Every preview sits in the same grid cell, the hidden ones `invisible`: the box is as
@@ -241,7 +273,7 @@ function OpenQuestion({ state, requestId }: { state: QuestionState; requestId: s
       <div className="mt-2.5 flex items-center gap-1.5">
         <button
           type="button"
-          disabled={!complete}
+          disabled={!complete || disabled}
           onClick={submit}
           className="rounded-md bg-[var(--accent)] px-2.5 py-1 text-[12.5px] font-medium text-white enabled:hover:opacity-90 disabled:opacity-40"
         >
@@ -249,8 +281,9 @@ function OpenQuestion({ state, requestId }: { state: QuestionState; requestId: s
         </button>
         <button
           type="button"
+          disabled={disabled}
           onClick={skip}
-          className="rounded-md border border-[var(--line-subtle)] px-2.5 py-1 text-[12.5px] hover:bg-[var(--item-hover-bg)]"
+          className="rounded-md border border-[var(--line-subtle)] px-2.5 py-1 text-[12.5px] hover:bg-[var(--item-hover-bg)] disabled:opacity-40"
         >
           Skip
         </button>

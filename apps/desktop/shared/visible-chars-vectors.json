@@ -1,0 +1,18 @@
+[
+  { "text": "plain text\n\twith a tab", "marked": "plain text\n\twith a tab" },
+  { "text": "a\u202eb", "marked": "a⟨U+202E⟩b" },
+  { "text": "\u2066x\u2069", "marked": "⟨U+2066⟩x⟨U+2069⟩" },
+  { "text": "zero\u200bwidth", "marked": "zero⟨U+200B⟩width" },
+  { "text": "\ufeffbom", "marked": "⟨U+FEFF⟩bom" },
+  { "text": "line\r\n", "marked": "line⟨CR⟩\n" },
+  { "text": "a\u2028b\u2029c", "marked": "a⟨U+2028⟩b⟨U+2029⟩c" },
+  { "text": "null\u0000 esc\u001b", "marked": "null⟨U+0000⟩ esc⟨U+001B⟩" },
+  { "text": "soft\u00adhyphen", "marked": "soft⟨U+00AD⟩hyphen" },
+  { "text": "tag\udb40\udc41", "marked": "tag⟨U+E0041⟩" },
+  { "text": "👨\u200d👩\u200d👧", "marked": "👨\u200d👩\u200d👧" },
+  { "text": "🏳\ufe0f\u200d🌈", "marked": "🏳\ufe0f\u200d🌈" },
+  { "text": "👩🏽\u200d🚀", "marked": "👩🏽\u200d🚀" },
+  { "text": "a\u200db", "marked": "a⟨U+200D⟩b" },
+  { "text": "👨\u200dx", "marked": "👨⟨U+200D⟩x" },
+  { "text": "é ñ 中 ✅", "marked": "é ñ 中 ✅" }
+]

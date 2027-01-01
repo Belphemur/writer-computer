@@ -739,7 +739,7 @@ describe("PermissionCard", () => {
     await act(async () => button("Deny").click());
     expect(decided).toEqual([
       ["allow", undefined, "r1"],
-      ["allow", "project", "r1"],
+      ["allow", "project", "r1", ["Bash(python3 -c 'print(1)')"]],
       ["deny", undefined, "r1"],
     ]);
   });
@@ -753,7 +753,7 @@ describe("PermissionCard", () => {
       "For this chatBash(python3 -c 'print(1)')",
     ]);
     await act(async () => items[1]!.click());
-    expect(decided).toEqual([["allow", "session", "r1"]]);
+    expect(decided).toEqual([["allow", "session", "r1", ["Bash(python3 -c 'print(1)')"]]]);
   });
 
   describe("Writer's Bash proposal", () => {

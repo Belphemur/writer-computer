@@ -13,6 +13,9 @@ const ipc = vi.hoisted(() => ({
   listenFollowResync: vi.fn(),
   chatRead: vi.fn(),
   chatAction: vi.fn(),
+  chatCardView: vi.fn(),
+  chatCardAnswer: vi.fn(),
+  secretEnter: vi.fn(),
   ownershipTake: vi.fn(),
   ownershipTakeCancel: vi.fn(),
   moveChatToHost: vi.fn(),
@@ -268,6 +271,34 @@ describe("server agentRemoteChats contribution", () => {
     expect(ipc.ownershipTakeCancel).toHaveBeenCalledWith("h1", "c1", "req-1");
     expect(ipc.moveChatToHost).toHaveBeenCalledWith("h1", "c1");
     expect(await serverRemoteChats.moveTarget()).toMatchObject({ ownerDeviceId: OWNER });
+  });
+
+  it("shows and answers the cards of a chat, and opens the window for a secret", async () => {
+    const target = await ownerTarget();
+    const view = { title: "Permission: Edit", blocks: [], offers: [], wants: ["KEY"] };
+    ipc.chatCardView.mockResolvedValueOnce({ view }).mockResolvedValueOnce({});
+    expect(await target.viewCard("c1", "k1")).toEqual(view);
+    expect(await target.viewCard("c1", "k1")).toBeNull();
+    ipc.chatCardAnswer.mockResolvedValue({ state: "taken" });
+    expect(await target.answerCard("c1", "k1", { chose: "always" })).toEqual({ state: "taken" });
+    expect(ipc.chatCardAnswer).toHaveBeenCalledWith("h1", "c1", "k1", { chose: "always" });
+    await target.enterSecret("KEY");
+    expect(ipc.secretEnter).toHaveBeenCalledWith("h1", "KEY");
+    // the open cards come with the snapshot; a host that does not list them says so
+    const lists: unknown[] = [];
+    const handlers = {
+      onSnapshot: (s: RemoteFollowSnapshot) => lists.push(s.openCards),
+      onEvent: () => {},
+      onResync: () => {},
+    };
+    await target.follow({ chatId: "c1" }, handlers);
+    const openCards = [{ type: "permission-request", requestId: "k1" }];
+    ipc.followSubscribe.mockResolvedValue({
+      subscriptionId: 9,
+      snapshot: { ...RAW_SNAPSHOT, openCards },
+    });
+    await target.follow({ chatId: "c1" }, handlers);
+    expect(lists).toEqual([null, openCards]);
   });
 
   it("canMoveChat delegates chat ownership eligibility to the local device identity", async () => {

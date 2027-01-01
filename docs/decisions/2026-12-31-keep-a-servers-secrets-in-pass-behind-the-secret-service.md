@@ -182,7 +182,17 @@ Then:
 
 ## More Information
 
+- **2026-12-31, as built (lane 1).**
+  - **Section 5 is superseded where the kernel allows it.** The agents are [confined](2026-12-31-confine-a-servers-agents-so-they-cannot-reach-the-secret-store-or-the-protected-folders.md) away from the bus and from `/data/pass`, for reading and for writing. The gate is the only guard on a kernel older than 6.12 with Docker's default settings, and on a server that says "not confined".
+  - **`/data/pass` is not declared as a volume.** Section 2 says both "declared as a volume" and "without a mount it is in the data volume": Docker gives a declared volume without a mount a new, empty one each time the container is made again, so the second update would lose the secrets.
+  - **The plain files are removed later than section 6 says.** "At the next start when none has [answered]" would remove them when Docker restarts a new server that fails, before the desktop goes back. They go when a paired desktop has connected, or at the first start 24 hours after the move.
+  - What the old image wrote after such a return is taken again: a record of digests (`secrets-moved.json`) tells a file that changed from one that was moved.
+  - The bridge runs at log level `warn`: at `info` it logs the name of each secret that is read.
+  - An interrupted first start is started over: `/data/pass/.unfinished` is there until the first store is whole, and only then are its files removed.
+  - Only the variables that `packaging/docker/rootfs/usr/local/lib/writer-server/environment` names reach the server.
 - The probe's image and scripts were thrown away; the steps that matter are in "Patterns to follow".
 - An open pull request of the bridge (36) locks session keys in memory. It changes nothing here.
-- For the maintainer to answer before the release: section 5, the agent can allow itself. Either that is accepted, or the sealed document is built first.
+- For the maintainer to answer before the release: whether an agent that can allow itself is accepted on a kernel where the bus stays reachable, or the sealed document is built for it.
 - Revisit when the bridge has no release for a year, or when Writer needs option 2.
+
+**Note, 2026-12-31 (lane 1 review, section 6).** The plain files are removed only while the vault is open, and then when the desktop has said that the server stays (`host.accept`, sent once its record names the new version) or 24 hours after the move. A desktop that only connects removes nothing, because its update can still fail and go back. The control key and the Matrix session are entries of their own beside the document, each up to 64 KiB. The store's entries are named after the server's data dir.

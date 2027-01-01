@@ -6,6 +6,7 @@ pub mod agents;
 pub mod cli;
 pub mod health;
 pub mod host;
+pub mod secret_move;
 pub mod secrets;
 
 pub use host::{ServeHost, ServeIpcHost};
@@ -14,6 +15,8 @@ pub use host::{ServeHost, ServeIpcHost};
 /// `StartParams.label`, `AgentSessions`, the git runtime's vault map and the watcher).
 pub const SERVE_LABEL: &str = "serve";
 
+#[cfg(all(test, unix))]
+mod agent_files_tests;
 #[cfg(all(test, unix))]
 pub(crate) mod agent_host_tests;
 #[cfg(test)]

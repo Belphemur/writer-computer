@@ -106,10 +106,6 @@ impl crate::ipc::ChatHandle for SessionChat {
         self.0.note_lost_run();
     }
 
-    fn expire_run_card(&self, request_id: &str) {
-        self.0.expire_run_card(request_id);
-    }
-
     fn note_vault_writes(&self, rels: &[String]) -> Vec<String> {
         self.0.note_vault_writes(rels)
     }

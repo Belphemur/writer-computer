@@ -162,7 +162,6 @@ beforeEach(() => {
     defaultModel: "",
     defaultModelBackend: "",
     commandApprovals: false,
-    approvalTimeout: 300,
   });
   ipc.gatewayStatus.mockResolvedValue({
     state: "off",
@@ -182,7 +181,6 @@ beforeEach(() => {
     defaultModel: "",
     defaultModelBackend: "",
     commandApprovals: false,
-    approvalTimeout: 300,
   });
   ipc.gatewayVerificationAccept.mockResolvedValue({ ok: true });
   ipc.gatewayVerificationReject.mockResolvedValue({ ok: true });
@@ -1225,7 +1223,6 @@ describe("server feature", () => {
       defaultModel: "",
       defaultModelBackend: "",
       commandApprovals: false,
-      approvalTimeout: 300,
     });
     render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
     await flush();
@@ -1287,7 +1284,6 @@ describe("server feature", () => {
       defaultModel: "",
       defaultModelBackend: "",
       commandApprovals: false,
-      approvalTimeout: 300,
     });
     setLoginsMocks();
     render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
@@ -1346,7 +1342,6 @@ describe("server feature", () => {
       defaultModel: "",
       defaultModelBackend: "",
       commandApprovals: false,
-      approvalTimeout: 300,
     });
     ipc.gatewayStatus
       .mockResolvedValueOnce({ state: "connected", allowlist: [], rooms: 0, lastError: null })
@@ -1422,7 +1417,6 @@ describe("server feature", () => {
       defaultModel: "",
       defaultModelBackend: "",
       commandApprovals: false,
-      approvalTimeout: 300,
     });
     ipc.gatewayLogin.mockRejectedValue(new Error("the homeserver refused the login"));
     render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
@@ -1483,7 +1477,6 @@ describe("server feature", () => {
     defaultModel: "",
     defaultModelBackend: "",
     commandApprovals: false,
-    approvalTimeout: 300,
   };
   const IDLE = { state: "connected", allowlist: [] as string[], rooms: 0, lastError: null };
 
@@ -1636,12 +1629,6 @@ describe("server feature", () => {
     expect(ipc.gatewayConfigSet).toHaveBeenLastCalledWith("h1", { allowlist: ["@b:x"] });
     await click("[data-test=server-gateway-command-approvals] [role=switch]");
     expect(ipc.gatewayConfigSet).toHaveBeenLastCalledWith("h1", { commandApprovals: true });
-    const seconds = at("[data-test=server-gateway-approval-timeout] input") as HTMLInputElement;
-    setInput(seconds, "9999");
-    act(() => seconds.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
-    await flush();
-    // the bound of the gateway's own settings schema
-    expect(ipc.gatewayConfigSet).toHaveBeenLastCalledWith("h1", { approvalTimeout: 3600 });
     await click("[data-test=server-gateway-enabled] [role=switch]");
     expect(ipc.gatewayConfigSet).toHaveBeenLastCalledWith("h1", { enabled: false });
     // off, the status names nobody; the accounts still show
@@ -2148,6 +2135,20 @@ describe("server feature", () => {
     expect(at("[data-server-status=h1]")!.textContent).toBe("Connected");
   });
 
+  it("the row says how the server keeps its agents from its secrets", async () => {
+    const reachable = "confined (Landlock, secret store reachable: kernel older than 6.12)";
+    for (const [confinement, text] of [
+      ["confined (bubblewrap)", "Agents: confined (bubblewrap)"],
+      [reachable, `Agents: ${reachable}`],
+      ["not confined", "Agents: not confined"],
+      [undefined, undefined], // a server of before
+    ]) {
+      await showHost({ confinement });
+      expect(at("[data-server-confinement=h1]")?.textContent).toBe(text);
+      act(() => root.render(<></>));
+    }
+  });
+
   it("the row and Done say what keeps a server from working, the gravest first", async () => {
     const failed = { state: "failed", lastError: "the store is locked" };
     const cases: [Record<string, unknown>, string | undefined, string][] = [
@@ -2630,40 +2631,27 @@ describe("server feature", () => {
       };
     };
     const sent = () => ipc.gatewayConfigSet.mock.calls.map((c) => c[1]);
-    const typeTimeout = async (value: string) => {
-      const field = at("[data-test=server-gateway-approval-timeout] input") as HTMLInputElement;
-      setInput(field, value);
-      act(() => field.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
-      await flush();
-    };
     const APPROVALS = "[data-test=server-gateway-command-approvals] [role=switch]";
+    const DEFAULTS = "[data-test=server-gateway-save-defaults]";
+    const NO_DEFAULTS = { defaultProject: "", defaultAgent: "" };
 
-    it("a timeout typed while a switch saves is saved after it", async () => {
+    it("a setting changed while a switch saves is saved after it", async () => {
       await openGateway();
       const answer = holdSave();
       await click(APPROVALS);
       await click(APPROVALS);
-      await typeTimeout("600");
+      await click(DEFAULTS);
       expect(sent()).toEqual([{ commandApprovals: true }]);
       await answer();
-      expect(sent()).toEqual([{ commandApprovals: true }, { approvalTimeout: 600 }]);
+      expect(sent()).toEqual([{ commandApprovals: true }, NO_DEFAULTS]);
       expect(at(APPROVALS)!.getAttribute("aria-checked")).toBe("true");
-    });
-
-    it("the click that ends an edit of the timeout is not lost", async () => {
-      await openGateway();
-      const answer = holdSave();
-      await typeTimeout("600");
-      await click("[data-test=server-gateway-save-defaults]");
-      await answer();
-      expect(sent()).toEqual([{ approvalTimeout: 600 }, { defaultProject: "", defaultAgent: "" }]);
     });
 
     it("a save that failed still says so after the next one worked", async () => {
       await openGateway();
       const answer = holdSave();
       await click(APPROVALS);
-      await typeTimeout("600");
+      await click(DEFAULTS);
       await answer(new Error("the server is busy"));
       expect(sent()).toHaveLength(2);
       expect(at("[data-test=server-gateway-error]")!.textContent).toContain("the server is busy");
@@ -2673,7 +2661,7 @@ describe("server feature", () => {
       await openGateway({ allowlist: ["@a:x"] }, { ...IDLE, allowlist: ["@a:x"] });
       const answer = holdSave();
       const reads = () => ipc.gatewayConfigGet.mock.calls.length;
-      await typeTimeout("600");
+      await click(APPROVALS);
       await click('[aria-label="Remove @a:x"]');
       act(() => root.render(<></>));
       const before = reads();
@@ -2683,9 +2671,8 @@ describe("server feature", () => {
       expect(reads()).toBe(before);
       await answer();
       await flush();
-      expect(sent()).toEqual([{ approvalTimeout: 600 }, { allowlist: [] }]);
-      const field = at("[data-test=server-gateway-approval-timeout] input") as HTMLInputElement;
-      expect(field.value).toBe("600");
+      expect(sent()).toEqual([{ commandApprovals: true }, { allowlist: [] }]);
+      expect(at(APPROVALS)!.getAttribute("aria-checked")).toBe("true");
       // the account is gone from the settings this step works on
       await click(APPROVALS);
       expect((await ipc.gatewayConfigGet("h1")).allowlist).toEqual([]);

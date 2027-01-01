@@ -227,6 +227,10 @@ impl HealthHandle {
         }
     }
 
+    pub fn vault_open(&self) -> bool {
+        self.record.lock().vault_open
+    }
+
     /// Is the vault closed because its folder went away?
     pub fn vault_missing(&self) -> bool {
         self.record.lock().vault_error.as_deref() == Some(VAULT_MISSING)
@@ -398,8 +402,8 @@ mod tests {
         assert!(check_record(&record(now + FRESH_MS + 1), now, |_| true)
             .unwrap_err()
             .contains("stale"));
-        // pid 0 (a process group on Unix) is never the host; pid 1 is the host in a container
-        // (`entrypoint.sh` execs `writer serve` as PID 1).
+        // pid 0 (a process group on Unix) is never the host; pid 1 may be: a container
+        // of somebody's own may start `writer serve` with nothing around it.
         let mut impossible = record(now);
         impossible.pid = 0;
         assert!(check_record(&impossible, now, |_| true)

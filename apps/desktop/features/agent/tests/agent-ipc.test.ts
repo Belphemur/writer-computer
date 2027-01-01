@@ -36,9 +36,9 @@ const FULL: { [K in keyof AgentCommands]: AgentArgs<K> } = {
     settings,
     appendSystemPrompt: null,
   },
-  agent_send: { chatId: "c", messageId: "m", text: "t", context: [] },
-  agent_steer: { chatId: "c", messageId: "m", text: "t", context: [] },
-  agent_queue: { chatId: "c", messageId: "m", text: "t", context: [] },
+  agent_send: { chatId: "c", messageId: "m", text: "t", context: [], accepted: true },
+  agent_steer: { chatId: "c", messageId: "m", text: "t", context: [], accepted: true },
+  agent_queue: { chatId: "c", messageId: "m", text: "t", context: [], accepted: true },
   agent_unqueue: { chatId: "c", messageId: "m" },
   agent_cancel: { chatId: "c" },
   agent_permission: {

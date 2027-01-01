@@ -150,7 +150,7 @@ fn a_hosts_git_gets_an_environment_of_its_own() {
 }
 
 /// A program in a folder that somebody but root may write, in the vault or by a relative name, is not
-/// the one that runs on a server: the agents of one started by hand are the host's own user.
+/// the one that runs on a server: its agents run as its own user.
 #[test]
 fn a_planted_program_is_never_the_one_that_runs() {
     if super::this_user() == super::ROOT {

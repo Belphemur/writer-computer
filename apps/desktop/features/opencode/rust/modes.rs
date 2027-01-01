@@ -42,6 +42,7 @@ use super::transport::{Ask, Asker, Policy, ShellCall};
 use crate::agent::events::AgentPermissionMode;
 use crate::agent::mcp_wiring::ToolsAdapter;
 use crate::agent::roles::{backend_name, registry};
+use crate::agent::shell_gate::ShellGate;
 use crate::agent::shell_readonly;
 use crate::agent::tool_table::{is_plan_tool, Kind, Role, ToolTable};
 use crate::agent::transport::LaunchConfig;
@@ -483,6 +484,10 @@ impl Policy for ModePolicy {
         self.shell_action.as_deref() == Some(action)
     }
 
+    fn opens_files(&self, action: &str) -> bool {
+        action == config::EXTERNAL_FOLDER || self.table.opens_files(action)
+    }
+
     fn config(&self, launch: &LaunchConfig) -> Result<Option<String>, String> {
         // without the config the server runs OpenCode's own agents: no chat may start on that
         let root = self
@@ -495,6 +500,11 @@ impl Policy for ModePolicy {
             mcp: launch.mcp.as_ref(),
             skills: &launch.skills,
             skills_denied: &launch.denied_skills,
+            protected: &launch
+                .shell_gate
+                .as_ref()
+                .map(ShellGate::protected)
+                .unwrap_or_default(),
             found: &config::discover(root),
         })))
     }
@@ -1716,7 +1726,7 @@ mod tests {
             (API_ACTION, "POST /api/worktree", false),
             (API_ACTION, "GET /api/session", true),
             (API_ACTION, "POST /api/session", false),
-            ("external_directory", "/elsewhere/*", true),
+            (config::EXTERNAL_FOLDER, "/elsewhere/*", true),
             ("webfetch", "https://example.com/a", true),
             ("opencode_session_move", "/vault/notes", true),
             ("opencode_session_rename", "*", true),

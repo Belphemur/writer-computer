@@ -54,7 +54,7 @@ impl Served {
         before: impl FnOnce(&Path),
         identity: impl FnOnce(SpawnIdentity) -> Option<SpawnIdentity>,
     ) -> Self {
-        let dir = crate::spawn_identity::tests_support::host_test_tempdir();
+        let dir = tempfile::tempdir().unwrap();
         let vault = dir.path().join("vault");
         std::fs::create_dir_all(vault.join("Projects")).unwrap();
         for (rel, text) in [
@@ -85,7 +85,7 @@ impl Served {
             std::fs::create_dir_all(folder).unwrap();
         }
         let root = vault.canonicalize().unwrap();
-        let own = crate::spawn_identity::tests_support::identity_for_current_user(&data);
+        let own = crate::spawn_identity::tests_support::host_identity(&data);
         crate::spawn_identity::tests_support::host_identity_dirs(&own).unwrap();
         let identity = identity(own);
         crate::control::identity::load_or_create(&data).unwrap();
@@ -95,11 +95,11 @@ impl Served {
         let secrets = crate::plugin_secrets::PluginSecrets::new(Box::new(
             crate::serve::secrets::FileBackend::new(data.join(crate::serve::secrets::SECRETS_FILE)),
         ));
-        let host = ServeHost::with_spawn_identity_for_tests(
+        let host = ServeHost::with_agents(
             data.clone(),
             root.clone(),
             settings,
-            Some(secrets),
+            Some(secrets.into()),
             identity,
         )
         .unwrap();
@@ -553,7 +553,7 @@ fn the_copy_of_the_settings_holds_settings_only() {
             .unwrap()
             .permissions()
             .mode();
-        assert_eq!(mode & 0o7777, 0o640);
+        assert_eq!(mode & 0o7777, 0o600);
     }
 }
 

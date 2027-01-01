@@ -11,11 +11,11 @@
 //! `ssh-keygen` writes it with mode 0600 into a closed folder of `/dev/shm`, which is in memory and on no
 //! disk, and a Linux host without one makes no key ([`key_folder`]).
 //!
-//! **Who can still reach it.** Other users of the machine cannot: on the server image the agents are one
-//! (`spawn_identity.rs`). A process of the *same* user can, while a call runs: it may read that file, the
-//! pipe to `ssh-add`, or ask the agent at its socket to sign. The agents of a host started by hand run as
-//! its own user, so there none of this keeps the key from them; what limits the harm is that the key
-//! opens one repository.
+//! **Who can still reach it.** Other users of the machine cannot. A process of the *same* user can, while
+//! a call runs: it may read that file, or ask the agent at its socket to sign. The agents of a server run
+//! as its own user, on the image too, and what their confinement protects (`agent_confinement.rs`) is
+//! neither the temp folder, where the socket is, nor `/dev/shm`: nothing keeps them from it yet. What
+//! limits the harm is that the key opens one repository.
 //!
 //! **What is kept beside the repository is public** ([`Known`], `ssh.json`): the public halves, the last
 //! scan of the host's keys, the ones the user accepted, and whether the key was seen to read and write.

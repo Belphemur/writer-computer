@@ -1,0 +1,193 @@
+#!/bin/sh
+# The one root step of a start, before any service: the server's user, the folders it owns, the
+# variables it gets, and the passphrase of its secrets. It is safe to run again at any point: it
+# changes only what is not right yet.
+. /usr/local/lib/writer-server/common.sh
+
+# No failure ends without a line: what `refuse` does not explain is named by `step`.
+step="the server could not be prepared"
+trap '[ "$?" = 0 ] || refuse "$step"' EXIT
+
+mkdir -p "$STATE/env"
+
+# ----- the variables of `docker run -e` (s6 keeps them as files that every user can read) -----
+given() {
+  cat "/run/s6/container_environment/$1" 2>/dev/null || true
+}
+chmod 0700 /run/s6/container_environment
+while read -r name; do
+  case "$name" in '' | '#'*) continue ;; esac
+  value=$(given "$name")
+  if [ -n "$value" ]; then printf '%s' "$value" > "$STATE/env/$name"; fi
+done < /usr/local/lib/writer-server/environment
+passphrase=$(given WRITER_PASS_PASSPHRASE)
+passphrase_file=$(given WRITER_PASS_PASSPHRASE_FILE)
+rm -f /run/s6/container_environment/WRITER_PASS_PASSPHRASE
+
+# ----- the user: PUID and PGID, else the owner of the vault, else 1000 -----
+step="the vault folder could not be prepared"
+mkdir -p /data/vault
+id_of() {
+  number=$(given "$1")
+  owner=$(stat -c "$2" /data/vault) || refuse "the owner of the vault folder could not be read"
+  if [ -z "$number" ] && [ "$owner" != 0 ]; then number=$owner; fi
+  case "${number:=1000}" in
+    *[!0-9]* | 0*) refuse "$1 must be the number of an ordinary user or group, not '$number'" ;;
+  esac
+  echo "$number"
+}
+# a refusal inside `$(…)` has said its line, and must end this script without another
+uid=$(id_of PUID %u) || { trap - EXIT; exit 1; }
+gid=$(id_of PGID %g) || { trap - EXIT; exit 1; }
+
+# Two names for the one user, whatever its number. Every desktop released so far runs its `docker exec`
+# as writer-host:writer-agent, and that name's home is the server's. A program that asks who it is gets
+# the first line, writer-agent, whose home is the agents' (ssh reads ~/.ssh there). Before the image's
+# own accounts, for one of them may have the same number.
+step="the server's user could not be made"
+accounts() {
+  grep '^root:' "$1"
+  cat
+  grep -v -e '^root:' -e '^writer-' "$1"
+}
+{
+  echo "writer-agent:x:$uid:$gid::/data/agents/home:/usr/sbin/nologin"
+  echo "writer-host:x:$uid:$gid::/data/writer:/usr/sbin/nologin"
+} | accounts /etc/passwd > "$STATE/passwd"
+echo "writer-agent:x:$gid:" | accounts /etc/group > "$STATE/group"
+cat "$STATE/passwd" > /etc/passwd
+cat "$STATE/group" > /etc/group
+
+# ----- the folders -----
+# Secrets that are also somewhere in the vault or the data folder are open to the agents there, under
+# another name than the one that is kept from them. What each mount shows is compared, so a link or
+# another spelling hides nothing. (`/data/pass` itself, mounted from the data folder, is what it is
+# without a mount.)
+step="what is mounted on the secrets folder could not be read"
+double=$(awk '
+  function holds(outer, inner) { return outer == "/" || index(inner "/", outer "/") == 1 }
+  { device[$5] = $3; from[$5] = $4 }
+  END {
+    if (!("/data/pass" in from)) exit
+    secrets = from["/data/pass"]
+    split("/data /data/vault", others, " ")
+    for (n in others) {
+      other = others[n]
+      if (!(other in from) || device[other] != device["/data/pass"]) continue
+      if (other == "/data" && secrets == (from[other] == "/" ? "" : from[other]) "/pass") continue
+      if (holds(secrets, from[other]) || holds(from[other], secrets)) { print "yes"; exit }
+    }
+  }' /proc/self/mountinfo)
+[ -z "$double" ] || refuse "the secrets folder is also in the vault or the data folder. Give the secrets a folder or a volume of their own"
+
+# Gives the user what is in `$1` and belongs to somebody else; what is right already is not touched
+# (the files of a large vault, or those of a server of two users after its first start here). A link
+# is changed itself, never what it leads to: an agent can leave one to anywhere.
+take() {
+  folder=$1
+  shift
+  find "$folder" "$@" ! -uid "$uid" -exec chown -h "$uid:$gid" {} +
+}
+
+step="its data folder (/data) could not be prepared"
+chown root:root /data
+chmod 0755 /data
+mkdir -p /data/writer /data/agents "$SECRETS"
+take /data/writer
+take /data/agents
+
+# The vault is the user's own folder. A network or read-only mount may refuse the change: that matters
+# only when the server then cannot write there.
+step="the vault folder could not be prepared"
+taken=1
+take /data/vault 2>/dev/null || taken=0
+if ! $AS_USER sh -c '[ -r /data/vault ] && [ -w /data/vault ] && [ -x /data/vault ]'; then
+  refuse "the vault folder is not writable by the server. Mount it read-write, and set PUID and PGID to its owner on the machine Docker runs on"
+fi
+if [ "$taken" = 0 ]; then
+  echo "writer-server: the owner of some vault files could not be changed; the server may not be able to edit them" >&2
+fi
+
+# The rest is done as the user: a folder of its own that is a link by now leads root nowhere.
+step="the agents' folder (/data/agents) could not be prepared"
+$AS_USER sh -c '
+  set -eu
+  chmod 0700 /data/writer
+  cd /data/agents
+  chmod 0755 .
+  mkdir -p claude opencode tmp home bin skills shared
+  chmod 0700 claude opencode tmp home shared
+  chmod 0755 bin skills
+  # `writer` for a shell that Writer did not start; its agents get their own launcher
+  rm -rf bin/writer
+  ln -s /usr/local/bin/writer bin/writer
+'
+
+# ----- what the services need in /run -----
+step="the folders of the services (/run) could not be prepared"
+rm -rf "$PRIVATE" "/run/user/$uid"
+mkdir -p /run/user
+chmod 0755 /run/user
+install -d -o "$uid" -g "$gid" -m 0700 "$PRIVATE" "/run/user/$uid"
+rm -f "$STATE/refused" "$STATE/bus"
+# whatever the mode of the file is on the user's machine
+if [ -d "${GIT_KEY%/*}" ]; then chmod 0700 "${GIT_KEY%/*}"; fi
+
+# ----- the secrets -----
+step="the secrets folder ($SECRETS) could not be prepared"
+made_here="$SECRETS/passphrase"
+take "$SECRETS" ! -path "$made_here"
+$AS_USER chmod 0700 "$SECRETS"
+
+# A folder that cannot be read is not an empty one.
+holds() {
+  if [ ! -d "$1" ]; then echo no; return; fi
+  file=$(find "$1" ! -type d -print -quit) || return 1
+  if [ -n "$file" ]; then echo yes; else echo no; fi
+}
+# a start that ended before the first store was whole: nothing was kept in it yet
+if [ -e "$UNFINISHED" ]; then rm -rf "$SECRETS/gnupg" "$SECRETS/store"; fi
+has_key=$(holds "$SECRETS/gnupg/private-keys-v1.d")
+has_store=$(holds "$SECRETS/store")
+case "$has_key $has_store" in
+  "yes yes") new=0 ;;
+  "no no")
+    new=1
+    $AS_USER sh -c ': > "$1" && mkdir -p "$2/gnupg" "$2/store"' sh "$UNFINISHED" "$SECRETS"
+    ;;
+  "yes no") refuse "the secrets folder has a key (gnupg) and no store. Put its store folder back, or empty the secrets folder to start without secrets" ;;
+  *) refuse "the secrets folder has a store and not its key. Put its gnupg folder back, or empty the secrets folder to start without secrets" ;;
+esac
+
+# The first of: a file the user mounts, a variable, the one that was made here.
+if [ -n "$passphrase_file" ]; then
+  passphrase=$(head -n 1 -- "$passphrase_file" 2>/dev/null) || refuse "the file WRITER_PASS_PASSPHRASE_FILE names cannot be read"
+  [ -n "$passphrase" ] || refuse "the file WRITER_PASS_PASSPHRASE_FILE names is empty"
+  printf '%s' "$passphrase_file" > "$STATE/passphrase-file"
+elif [ -z "$passphrase" ]; then
+  # the folder is the user's: root reads and changes a plain file there, never through a link
+  if [ -L "$made_here" ]; then refuse "the passphrase of the secrets is a link. Mount it with WRITER_PASS_PASSPHRASE_FILE instead"; fi
+  if [ ! -s "$made_here" ]; then
+    [ "$new" = 1 ] || refuse "the passphrase of the secrets is missing. Give it with WRITER_PASS_PASSPHRASE_FILE, or put the file passphrase back in the secrets folder"
+    draft=$(mktemp "$SECRETS/.passphrase.XXXXXX")
+    head -c 32 /dev/urandom | base64 -w 0 > "$draft"
+    mv -f "$draft" "$made_here"
+  fi
+  chown root:root "$made_here"
+  chmod 0600 "$made_here"
+  passphrase=$(head -n 1 "$made_here")
+fi
+printf '%s' "$passphrase" > "$STATE/passphrase"
+
+# Only this image starts the agent of GnuPG: one that `gpg` starts by itself has no passphrase and
+# would let writes pass and reads fail. The passphrase it is given stays until it ends.
+$AS_USER sh -c '
+  cd "$1"
+  chmod 0700 gnupg store
+  keep() { [ "$(cat "$1" 2>/dev/null)" = "$2" ] || echo "$2" > "$1"; }
+  keep gnupg/common.conf no-autostart
+  keep gnupg/gpg-agent.conf "allow-preset-passphrase
+default-cache-ttl 2147483647
+max-cache-ttl 2147483647"
+' sh "$SECRETS"
+trap - EXIT

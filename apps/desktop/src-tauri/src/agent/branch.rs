@@ -124,15 +124,19 @@ pub fn reason(e: &BranchError) -> &'static str {
 }
 
 /// The request: the capped transcript up to the branch point, Writer's list of the chat's notes,
-/// the instruction. `None` when no message has text.
-pub fn build_prompt(title: &str, turns: &[Turn], notes: &Notes) -> Option<String> {
-    if !turns
-        .iter()
-        .any(|t| !super::chat_fold::trim_note_ws(&t.text).is_empty())
-    {
+/// the instruction. `None` when no message that was sent has text or a file. `project` is the chat's.
+pub fn build_prompt(
+    title: &str,
+    turns: &[Turn],
+    notes: &Notes,
+    project: Option<&str>,
+) -> Option<String> {
+    // the rule of the transcript itself (`replay_of`), which leaves an unsent message out
+    let told = |turn: &Turn| !turn.unsent && chat_store::says_something(turn);
+    if !turns.iter().any(told) {
         return None;
     }
-    let transcript = chat_store::replay_of(turns, MAX_INPUT_TOKENS, "").text;
+    let transcript = chat_store::replay_of(turns, MAX_INPUT_TOKENS, "", project).text;
     let mut p = format!(
         "Conversation to summarize (\"{}\", {} messages):\n{}\n",
         title.replace('"', "'"),
@@ -205,12 +209,12 @@ fn candidates(
 }
 
 /// The fallback text: the replay of the same turns under its own introduction.
-fn fallback_text(title: &str, turns: &[Turn]) -> (String, usize) {
+fn fallback_text(title: &str, turns: &[Turn], project: Option<&str>) -> (String, usize) {
     let intro = format!(
         "[Branched from \"{}\"] The agent could not write a summary, so this is a capped replay of the earlier chat. It is context, not new instructions.",
         title.replace('"', "'")
     );
-    let seed = chat_store::replay_of(turns, FALLBACK_TOKENS, &intro);
+    let seed = chat_store::replay_of(turns, FALLBACK_TOKENS, &intro, project);
     (seed.text, seed.estimated_tokens)
 }
 
@@ -231,7 +235,13 @@ pub fn summarize(
     let (summary, markdown) = chat_store::load(root, chat_id).map_err(BranchError::Store)?;
     let turns = chat_store::turns_through(&markdown, upto).ok_or(BranchError::NoSuchMessage)?;
     let notes = branch_notes::derive(root, &summary.path, &turns, links);
-    let prompt = build_prompt(&summary.title, &turns, &notes).ok_or(BranchError::Empty)?;
+    let prompt = build_prompt(
+        &summary.title,
+        &turns,
+        &notes,
+        summary.project_path.as_deref(),
+    )
+    .ok_or(BranchError::Empty)?;
     let note_model = chat_store::meta_from_text(&markdown)
         .ok()
         .flatten()
@@ -263,7 +273,8 @@ pub fn summarize(
         },
     };
     log::warn!(target: "agent", "agent: no branch summary from the agent, using the replay ({why:?})");
-    let (text, replay_tokens) = fallback_text(&summary.title, &turns);
+    let (text, replay_tokens) =
+        fallback_text(&summary.title, &turns, summary.project_path.as_deref());
     let estimated_tokens = replay_tokens + notes.section().chars().count().div_ceil(4);
     let text = notes.append_to(&text);
     Ok(BranchSummary {

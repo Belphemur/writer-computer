@@ -317,11 +317,11 @@ where
     .map_err(ControlError::unavailable)?
 }
 
-/// Decode one control reply: named maps through the IPC decoder, arrays (`logs.tail`,
-/// `devices.list`) through the dynamic decoder. Both reject a wrong shape.
+/// Decode one control reply: named maps through the IPC decoder that knows enums (a card's
+/// answers), arrays (`logs.tail`, `devices.list`) through the dynamic decoder. Both reject a wrong
+/// shape.
 pub(crate) fn decode_reply<T: DeserializeOwned>(value: rmpv::Value) -> Result<T, String> {
     match value {
-        // not `from_value`: a reply may name a variant (`git.status`), which that one does not read
         rmpv::Value::Map(_) => from_wire(value),
         other => rmpv::ext::from_value(other).map_err(|e| e.to_string()),
     }

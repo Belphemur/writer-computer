@@ -10,6 +10,7 @@ mod commands;
 pub(crate) mod connection;
 pub(crate) mod connections;
 pub(crate) mod control;
+mod followed_cards;
 mod git_setup;
 mod login;
 mod questions;

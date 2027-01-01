@@ -155,7 +155,6 @@ pub struct ConfigView {
     pub default_model: String,
     pub default_model_backend: String,
     pub command_approvals: bool,
-    pub approval_timeout: u64,
     /// The host's `agent.permission-mode` in force. `None` only from a host older than the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
@@ -183,7 +182,9 @@ pub struct ConfigSet {
     pub default_model_backend: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_approvals: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// No card ends by time any more: taken from a desktop older than that, and ignored.
+    #[serde(default, skip_serializing)]
+    #[specta(skip)]
     pub approval_timeout: Option<u64>,
     /// One of the `agent.permission-mode` options of the agent settings schema. A host older
     /// than the field refuses the whole call, so it is sent only when it changes.
@@ -359,30 +360,12 @@ pub struct HostGitStatus {
     pub error_kind: Option<String>,
 }
 
-/// A variant by its name. `rmpv::ext`, which reads a command's arguments, takes an enum only as an
-/// array.
-fn by_name<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<T, D::Error> {
-    use serde::de::IntoDeserializer;
-    T::deserialize(String::deserialize(d)?.into_deserializer())
-}
-
-/// [`by_name`] for a field that may be absent.
-fn by_name_opt<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
-    d: D,
-) -> Result<Option<T>, D::Error> {
-    use serde::de::IntoDeserializer;
-    let name = Option::<String>::deserialize(d)?;
-    name.map(|s| T::deserialize(s.into_deserializer()))
-        .transpose()
-}
-
 /// The arguments of `git.ssh.prepare`.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GitSshPrepareArgs {
     /// `git@host:owner/repo.git` or `ssh://`.
     pub url: String,
-    #[serde(deserialize_with = "by_name")]
     pub key: GitKeySource,
     /// Make another key also when there is one for this repository.
     #[serde(default)]
@@ -417,11 +400,7 @@ pub struct GitSetupArgs {
     pub token_for_url: bool,
     /// How the remote is reached; absent, as it is now, or as its address says. (A server from before
     /// SSH refuses this and the next: they are sent when they say something.)
-    #[serde(
-        default,
-        deserialize_with = "by_name_opt",
-        skip_serializing_if = "Option::is_none"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub auth: Option<GitAuth>,
     /// The fingerprints the user accepted: all of the last scan's.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -473,6 +452,11 @@ pub struct FollowSnapshot {
     /// the next). Absent when the chat has no session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<String>,
+    /// The cards that wait for the user now, each as the event that opened it. It is read after
+    /// `events`: a card a follower shows that is not in it is over. Absent from a host older than the
+    /// field, and when it does not fit in a frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_cards: Option<Vec<crate::agent::events::AgentEvent>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -519,6 +503,37 @@ pub struct ChatActionArgs {
 pub struct ChatActionReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<crate::agent::events::ChatSummary>,
+}
+
+/// `chat.card.view`: what an open card shows.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatCardArgs {
+    pub chat_id: String,
+    pub card_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatCardReply {
+    /// `None`: the card waits for nobody any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<crate::agent::cards::CardView>,
+}
+
+/// `chat.card.answer`: the user's answer to an open card, from the paired desktop that sends it.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatCardAnswerArgs {
+    pub chat_id: String,
+    pub card_id: String,
+    pub reply: crate::agent::cards::CardReply,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatCardAnswerReply {
+    pub end: crate::agent::cards::CardEnd,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -1574,17 +1589,16 @@ mod tests {
         assert_eq!(error.code, ControlErrorCode::Unavailable);
     }
 
-    /// The commands read their arguments with `rmpv::ext`, which takes no enum by its name.
     #[test]
     fn the_git_arguments_survive_the_wire() {
-        use crate::ipc::protocol::{from_value, to_wire};
+        use crate::ipc::protocol::{from_wire, to_wire};
         for auth in [GitAuth::Token, GitAuth::DeployKey, GitAuth::MountedKey] {
             let setup = GitSetupArgs {
                 auth: Some(auth),
                 host_keys: vec!["SHA256:x".into()],
                 ..Default::default()
             };
-            assert!(from_value::<GitSetupArgs>(to_wire(&setup).unwrap()) == Ok(setup));
+            assert!(from_wire::<GitSetupArgs>(to_wire(&setup).unwrap()) == Ok(setup));
         }
         for key in [GitKeySource::Made, GitKeySource::Mounted] {
             let prepare = GitSshPrepareArgs {
@@ -1592,7 +1606,7 @@ mod tests {
                 key,
                 new_key: true,
             };
-            assert!(from_value::<GitSshPrepareArgs>(to_wire(&prepare).unwrap()) == Ok(prepare));
+            assert!(from_wire::<GitSshPrepareArgs>(to_wire(&prepare).unwrap()) == Ok(prepare));
         }
         // a server from before SSH refuses a field it does not know: a token's setup has none
         let plain = GitSetupArgs {

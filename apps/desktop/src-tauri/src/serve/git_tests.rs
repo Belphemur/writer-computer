@@ -59,7 +59,7 @@ fn signed(mut args: Value) -> Value {
 
 /// A host's folder with `notes` in its vault.
 fn folder(notes: &[(&str, &str)]) -> Arc<tempfile::TempDir> {
-    let dir = crate::spawn_identity::tests_support::host_test_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(dir.path().join("vault")).unwrap();
     for (rel, text) in notes {
         write(&dir.path().join("vault"), rel, text);
@@ -375,7 +375,7 @@ fn a_turn_on_a_server_is_one_version_in_the_hosts_own_repository() {
 #[test]
 fn a_turn_of_a_chat_of_the_host_is_one_version() {
     use crate::agent::events::{AgentEvent, PermissionDecision};
-    use crate::agent::host_chats::{ChatNews, ChatSink};
+    use crate::agent::host_chats::{ChatNews, ChatSink, HostMessage};
     use crate::agent::session::SessionOrigin;
     let Some(h) = super::agent_host_tests::agent_host() else {
         return;
@@ -396,7 +396,12 @@ fn a_turn_of_a_chat_of_the_host_is_one_version() {
     });
     let text = "[fake:permission-allow] write it";
     chats
-        .send(&chat, SessionOrigin::HostControl, Some(sink), text)
+        .send(
+            &chat,
+            SessionOrigin::HostControl,
+            Some(sink),
+            HostMessage::text(text),
+        )
         .unwrap();
     let trailer = format!("--grep=Writer-Chat: {}", chat.chat_id);
     let versions = || r.git(&["log", "--format=%H", &trailer]);
@@ -418,7 +423,8 @@ fn a_turn_of_a_chat_of_the_host_is_one_version() {
     assert!(message.starts_with("agent("), "{message}");
 }
 
-/// The two routes of an agent: Writer's tools run in the host, and its shell is another user.
+/// The two routes of an agent: Writer's tools run in the host, and its shell is kept from the
+/// server's folder.
 #[test]
 fn an_agent_reads_the_history_with_writers_tools_and_not_from_its_shell() {
     let r = Rig::new(&[("Plan.md", "one\n")]);

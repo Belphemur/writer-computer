@@ -100,6 +100,14 @@ fn child_env_on(
     child_env_on_with(os, vars, login_path, launcher_dir, None, &[])
 }
 
+/// Does a variable lead to a server's secret store: its bus, `pass`, GnuPG?
+fn leads_to_the_store(name: &str) -> bool {
+    ["DBUS_", "GPG_", "PASSWORD_STORE_", "WRITER_PASS_"]
+        .iter()
+        .any(|p| name.starts_with(p))
+        || ["GNUPGHOME", "XDG_RUNTIME_DIR"].contains(&name)
+}
+
 /// The one builder of a child's environment with the host spawn identity (HOME/XDG/config dirs
 /// and extra PATH dirs) and the credentials injected through the host `CredentialsPort`. Injected
 /// vars are an explicit parameter: never read from the process environment and never written to
@@ -131,6 +139,7 @@ fn child_env_on_with(
     let mut app_path = String::new();
     let mut home: Option<String> = None;
     let mut out: Vec<(String, String)> = Vec::new();
+    let on_server = identity.is_some() || HostKind::running() == HostKind::Host;
     for (k, v) in vars {
         if v.contains('\0') {
             continue;
@@ -146,7 +155,9 @@ fn child_env_on_with(
             // store supplies them only through `injected` (SPECs/server-mode-spec.md §5.4)
             let host_drops_cli_secret =
                 identity.is_some() && (cli_needs(&k) || k.starts_with("ANTHROPIC_"));
-            if allowed(&k) && !host_drops_cli_secret {
+            // nor where a server's secret store listens or lies (ADR 2026-12-31)
+            let host_drops_store = on_server && leads_to_the_store(&k);
+            if allowed(&k) && !host_drops_cli_secret && !host_drops_store {
                 out.push((k, v));
             }
         }

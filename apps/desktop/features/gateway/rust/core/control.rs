@@ -3,7 +3,7 @@
 //! shapes. The feature glue wires a host settings store and the running engine; the control
 //! command table reaches it only through the registry.
 
-use super::config::{approval_timeout_spec, keys, permission_mode_option, GatewayConfig};
+use super::config::{keys, permission_mode_option, GatewayConfig};
 use super::store::IssuedPairingCode;
 use super::transport::LoginRequest;
 use crate::agent::host_settings::permission_mode;
@@ -44,7 +44,6 @@ impl ConfigView {
             default_model: config.default_model,
             default_model_backend: config.default_model_backend,
             command_approvals: config.command_approvals,
-            approval_timeout: config.approval_timeout_secs,
             permission_mode: Some(permission_mode(|key| io.get(key)).as_cli_arg().to_string()),
         }
     }
@@ -70,8 +69,11 @@ impl std::fmt::Display for ConfigSetError {
 }
 
 pub fn config_get(io: &dyn SettingsIo) -> Result<Value, String> {
-    let view = ConfigView::read(io);
-    serde_json::to_value(view).map_err(|_| "the gateway config could not be encoded".to_string())
+    let mut view = serde_json::to_value(ConfigView::read(io))
+        .map_err(|_| "the gateway config could not be encoded".to_string())?;
+    // no card ends by time any more; a desktop older than that reads no view without the field
+    view["approvalTimeout"] = json!(300);
+    Ok(view)
 }
 
 /// Apply a partial `gateway.config.set` object (camelCase fields; unknown fields refused).
@@ -180,16 +182,6 @@ pub fn config_set_typed(
     }
     if let Some(on) = set.command_approvals {
         writes.push((keys::COMMAND_APPROVALS.into(), ConfigValue::Bool(on)));
-    }
-    if let Some(n) = set.approval_timeout {
-        let spec = approval_timeout_spec();
-        if !(spec.min_secs..=spec.max_secs).contains(&n) {
-            return Err(ConfigSetError::Invalid(format!(
-                "approvalTimeout must be {}..{} seconds",
-                spec.min_secs, spec.max_secs
-            )));
-        }
-        writes.push((keys::APPROVAL_TIMEOUT.into(), ConfigValue::Number(n as f64)));
     }
     if let Some(name) = &set.permission_mode {
         let Some(mode) = permission_mode_option(name) else {
@@ -342,7 +334,7 @@ mod tests {
             default_model: Some("m1".into()),
             default_model_backend: Some("claude".into()),
             command_approvals: Some(true),
-            approval_timeout: Some(90),
+            approval_timeout: None,
             permission_mode: Some("acceptEdits".into()),
         };
         let _ = config_set_typed(&io, set, "opencode").unwrap();
@@ -362,7 +354,6 @@ mod tests {
         assert_eq!(cfg.default_model, "m1");
         assert_eq!(cfg.default_model_backend, "claude");
         assert!(cfg.command_approvals);
-        assert_eq!(cfg.approval_timeout_secs, 90);
         // every engine SettingString key maps to a config field
         let mut engine_cfg = GatewayConfig::default();
         for key in keys::STRING_KEYS {
@@ -400,7 +391,8 @@ mod tests {
         assert_eq!(v["homeserver"], "https://m.example");
         assert_eq!(v["allowlist"], json!(["@a:m.example", "@b:m.example"]));
         assert_eq!(v["commandApprovals"], true);
-        assert_eq!(v["approvalTimeout"], 90);
+        // from a desktop older than its removal: taken, and it does nothing
+        assert_eq!(v["approvalTimeout"], 300);
         assert_eq!(v["enabled"], false);
         // a second partial patch keeps the rest and enables
         let v = config_set(&io, &json!({ "enabled": true })).unwrap();
@@ -409,7 +401,6 @@ mod tests {
         // unknown key and bad types are refused before any write
         assert!(config_set(&io, &json!({ "nope": 1 })).is_err());
         assert!(config_set(&io, &json!({ "allowlist": "x" })).is_err());
-        assert!(config_set(&io, &json!({ "approvalTimeout": 0 })).is_err());
         assert_eq!(io.get(keys::ENABLED), Some(ConfigValue::Bool(true)));
     }
 
@@ -496,8 +487,6 @@ mod tests {
             ConfigValue::String(" https://m.example ".into()),
         )
         .unwrap();
-        io.set(keys::APPROVAL_TIMEOUT, ConfigValue::Number(90.0))
-            .unwrap();
         io.set(
             keys::DEFAULT_MODEL_BACKEND,
             ConfigValue::String("claude".into()),
@@ -508,7 +497,6 @@ mod tests {
         assert_eq!(view.homeserver, parsed.homeserver);
         assert_eq!(view.allowlist, parsed.allowlist);
         assert_eq!(view.allowlist, vec!["@a:m.example", "@b:m.example"]);
-        assert_eq!(view.approval_timeout, parsed.approval_timeout_secs);
         assert_eq!(view.command_approvals, parsed.command_approvals);
         assert_eq!(view.default_model_backend, parsed.default_model_backend);
         assert_eq!(view.default_model_backend, "claude");
@@ -517,16 +505,9 @@ mod tests {
     #[test]
     fn config_view_and_set_carry_every_gateway_config_field() {
         // The wire shapes are twins of GatewayConfig: every field serializes under the same
-        // name (the timeout loses the `_secs` suffix on the wire), so adding a config field
-        // without the wire shape fails here.
+        // name, so adding a config field without the wire shape fails here.
         let mut value = serde_json::to_value(GatewayConfig::default()).unwrap();
-        let timeout = value
-            .as_object_mut()
-            .unwrap()
-            .remove("approvalTimeoutSecs")
-            .expect("GatewayConfig carries approvalTimeoutSecs");
         value["enabled"] = json!(false);
-        value["approvalTimeout"] = timeout;
         let view: ConfigView = serde_json::from_value(value.clone()).unwrap();
         assert_eq!(view.default_model_backend, "");
         let set: ConfigSet = serde_json::from_value(value).unwrap();
@@ -652,24 +633,6 @@ mod tests {
             io.get(keys::DEFAULT_MODEL_BACKEND),
             Some(ConfigValue::String(String::new()))
         );
-    }
-
-    #[test]
-    fn approval_timeout_bounds_match_the_schema_and_config_view_round_trips() {
-        let io = MemSettings::default();
-        for bad in [5u64, 86400] {
-            let err = config_set(&io, &json!({ "approvalTimeout": bad })).unwrap_err();
-            assert!(err.contains("10..3600"), "{err}");
-            assert!(io.get(keys::APPROVAL_TIMEOUT).is_none());
-        }
-        for ok in [10u64, 3600] {
-            let v = config_set(&io, &json!({ "approvalTimeout": ok })).unwrap();
-            assert_eq!(v["approvalTimeout"], ok);
-        }
-        let view = ConfigView::read(&io);
-        let json = serde_json::to_value(&view).unwrap();
-        let back: ConfigView = serde_json::from_value(json).unwrap();
-        assert_eq!(back, view);
     }
 
     #[test]

@@ -1436,6 +1436,16 @@ const LOST_AND_FOUND: &str = "lost+found";
 /// [`all_chat_dirs`], noting in `problem` every folder it could not list. A subfolder that
 /// vanished during the walk is no problem; the vault's own folder is.
 fn walk_chat_dirs(root: &Path, problem: &mut Problem) -> Vec<PathBuf> {
+    walk_vault(root, problem, None)
+}
+
+/// [`walk_chat_dirs`], with every file it passes on the way (never a link) added to `files`: those of
+/// the visible folders, not what the chats folders hold.
+fn walk_vault(
+    root: &Path,
+    problem: &mut Problem,
+    mut files: Option<&mut Vec<PathBuf>>,
+) -> Vec<PathBuf> {
     let limit = MAX_WALK_DIRS;
     #[cfg(test)]
     let limit = {
@@ -1489,6 +1499,9 @@ fn walk_chat_dirs(root: &Path, problem: &mut Problem) -> Vec<PathBuf> {
                 }
             };
             if ft.is_symlink() || !ft.is_dir() {
+                if let Some(files) = files.as_deref_mut().filter(|_| ft.is_file()) {
+                    files.push(entry.path());
+                }
                 continue;
             }
             let name = entry.file_name();
@@ -3477,13 +3490,30 @@ pub fn action_with(
     on_write: OnWrite,
 ) -> Result<Option<ChatSummary>> {
     check_id(chat_id)?;
-    let _guard = write_lock().lock();
-    apply_action(
-        root, chat_id, action, title, permanent, expected, device, on_write,
-    )
+    let mut attached = Vec::new();
+    let done = {
+        let _guard = write_lock().lock();
+        apply_action(
+            root,
+            chat_id,
+            action,
+            title,
+            permanent,
+            expected,
+            device,
+            on_write,
+            &mut attached,
+        )?
+    };
+    // the notes of the whole vault are looked through for them: no other chat waits for that
+    if !attached.is_empty() {
+        let files = own_files(root, chat_id, &attached);
+        delete_files(root, &files, permanent, on_write);
+    }
+    Ok(done)
 }
 
-/// `action` under the write lock.
+/// `action` under the write lock. A delete leaves the files the chat's messages listed in `attached`.
 #[allow(clippy::too_many_arguments)]
 fn apply_action(
     root: &Path,
@@ -3494,6 +3524,7 @@ fn apply_action(
     expected: &ExpectedWriter,
     device: Option<&str>,
     on_write: OnWrite,
+    attached: &mut Vec<String>,
 ) -> Result<Option<ChatSummary>> {
     let abs = require(root, chat_id)?;
     let abs = confine_chat_abs(root, &abs)?;
@@ -3517,13 +3548,21 @@ fn apply_action(
     let done = |s: ChatSummary| Some(s);
     match action {
         ChatAction::Delete => {
+            // read while the note is there; one that cannot be read takes no file with it
+            let listed = read_whole(&abs).map(|text| turns_of(&text));
             on_write.wrote(&abs);
             crate::commands::fs::delete_resolved(root, &abs, permanent)
                 .map_err(|e| ChatStoreError::Io(e.to_string()))?;
             forget(root, chat_id);
-            deleted_here()
-                .lock()
-                .insert((root.to_path_buf(), chat_id.to_string()));
+            let key = (root.to_path_buf(), chat_id.to_string());
+            attached_here().lock().remove(&key);
+            deleted_here().lock().insert(key);
+            attached.extend(
+                listed
+                    .into_iter()
+                    .flatten()
+                    .flat_map(|turn| turn.images.unwrap_or_default()),
+            );
             Ok(None)
         }
         ChatAction::Rename => set_title(
@@ -3581,6 +3620,151 @@ fn apply_action(
             })?;
             finish(root, &abs).map(done)
         }
+    }
+}
+
+/// Vault-relative paths by vault and chat id.
+type AttachedByChat = HashMap<(PathBuf, String), HashSet<String>>;
+
+/// The files each chat of this process sent a message with, whether or not its note says so yet: the
+/// pane saves a note a while after the message went.
+fn attached_here() -> &'static Mutex<AttachedByChat> {
+    static ATTACHED: OnceLock<Mutex<AttachedByChat>> = OnceLock::new();
+    ATTACHED.get_or_init(Default::default)
+}
+
+/// A message of the chat carries the files at `paths` (vault-relative). Called before it is sent, so
+/// no delete of another chat takes one of them.
+pub fn attached<'a>(root: &Path, chat_id: &str, paths: impl Iterator<Item = &'a str>) {
+    let mut paths = paths.map(str::to_string).peekable();
+    if paths.peek().is_some() {
+        attached_here()
+            .lock()
+            .entry((root.to_path_buf(), chat_id.to_string()))
+            .or_default()
+            .extend(paths);
+    }
+}
+
+/// `text` as a file's name is looked for in it: without the ways a link, an HTML attribute or a JSON
+/// string writes a character differently, and without case.
+fn loose(text: &str) -> String {
+    let decoded = crate::index::markdown::percent_decode(text);
+    crate::index::resolve::lower(&decoded.replace("&amp;", "&").replace('\\', ""))
+}
+
+/// Does `text` (its [`loose`] form) name `file`? By its bare name, anywhere: a mention in prose keeps
+/// a file too, rather one too many kept than one lost.
+fn names_file(text: &str, file: &Path) -> bool {
+    let Some(name) = file.file_name().and_then(|n| n.to_str()) else {
+        return true;
+    };
+    // a `%` of the name itself is decoded in a link that wrote it as it is, not in one that encoded it
+    text.contains(&loose(name)) || text.contains(&crate::index::resolve::lower(name))
+}
+
+/// Can the file at vault-relative `rel` name another one: what a rename rewrites links in, and
+/// Obsidian's canvases, which Writer does not rewrite.
+fn can_name_files(rel: &str) -> bool {
+    crate::index::kinds::link_kind_of(rel).is_some() || rel.to_lowercase().ends_with(".canvas")
+}
+
+/// What is read of the vault, in all, to learn whether a deleted chat's files are named elsewhere.
+const MAX_NAMED_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// Those of `attached` (what a deleted chat's messages listed) that go with it: the files of the
+/// chats' `assets` folders that nothing else in the vault names, no note, no other chat (a branch
+/// names its parent's), no message on its way. None of them when that cannot be told: a folder or a
+/// note that could not be read may name them. A file of the vault that was attached where it is
+/// belongs to no chat. Blocking: it reads the vault's notes until each file was found named.
+fn own_files(root: &Path, chat_id: &str, attached: &[String]) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = Vec::new();
+    for rel in attached {
+        let Ok(file) = confine_chat(root, rel) else {
+            continue;
+        };
+        let assets = file.parent().filter(|dir| {
+            dir.file_name()
+                .is_some_and(|name| name == super::files::ASSETS_DIR)
+        });
+        let in_chats = assets.and_then(Path::parent).is_some_and(|dir| {
+            dir.file_name()
+                .is_some_and(|name| name == PROJECT_CHATS_DIR)
+                || dir == root.join(VAULT_CHATS_DIR)
+        });
+        let is_file = std::fs::symlink_metadata(&file).is_ok_and(|m| m.is_file());
+        if in_chats && is_file && !files.contains(&file) {
+            files.push(file);
+        }
+    }
+    for ((of, chat), sent) in attached_here().lock().iter() {
+        if of == root && chat != chat_id {
+            files.retain(|file| !sent.iter().any(|path| names_file(&loose(path), file)));
+        }
+    }
+    if files.is_empty() {
+        return files;
+    }
+    let mut problem = Problem::default();
+    let mut notes = Vec::new();
+    for dir in walk_vault(root, &mut problem, Some(&mut notes)) {
+        match std::fs::read_dir(&dir) {
+            Ok(entries) => {
+                for entry in entries {
+                    match entry {
+                        Ok(entry) => notes.push(entry.path()),
+                        Err(e) => problem.note_in_chats(e),
+                    }
+                }
+            }
+            Err(e) => problem.note_in_chats(e),
+        }
+    }
+    let gone = |e: &std::io::Error| e.kind() == std::io::ErrorKind::NotFound;
+    let mut left = MAX_NAMED_BYTES;
+    for note in notes {
+        if files.is_empty() || problem.first.is_some() {
+            break;
+        }
+        if !rel_string(root, &note).is_none_or(|rel| can_name_files(&rel)) {
+            continue;
+        }
+        match read_whole(&note) {
+            Ok(text) => {
+                left = left.saturating_sub(text.len() as u64);
+                if left == 0 {
+                    problem.note("too much to read");
+                }
+                let text = loose(&text);
+                files.retain(|file| !names_file(&text, file));
+            }
+            // gone since the folder was listed: it names nothing
+            Err(_) if std::fs::symlink_metadata(&note).is_err_and(|e| gone(&e)) => {}
+            Err(e) => problem.note(e),
+        }
+    }
+    if problem.first.is_some() && !files.is_empty() {
+        log::warn!(
+            "agent chats: {} file(s) of a deleted chat stay: not every note could be read",
+            files.len()
+        );
+        files.clear();
+    }
+    files
+}
+
+/// Deletes a chat's own files the way its note went (the trash, unless `permanent`). The chat is gone
+/// already, so one that cannot go is only logged, by count.
+fn delete_files(root: &Path, files: &[PathBuf], permanent: bool, on_write: OnWrite) {
+    let failed = files
+        .iter()
+        .filter(|file| {
+            on_write.wrote(file);
+            crate::commands::fs::delete_resolved(root, file, permanent).is_err()
+        })
+        .count();
+    if failed > 0 {
+        log::warn!("agent chats: {failed} file(s) of a deleted chat could not be deleted");
     }
 }
 
@@ -3802,15 +3986,35 @@ pub fn turns_of(markdown: &str) -> Vec<Turn> {
 
 /// A capped replay of the note's user and assistant text: the most recent messages that fit
 /// `max_tokens` (estimated at 4 characters per token), oldest first, each message cut to half the
-/// budget. The newest message is always included. Tool trails and context lines are left out, and
-/// so is a message the backend never took (`Turn::unsent`).
+/// budget. The newest message is always included. The files of a message are named under it
+/// (`files::replayed_line`). Tool trails and context lines are left out, and so is a message the
+/// backend never took (`Turn::unsent`).
 pub fn replay_seed(markdown: &str, max_tokens: usize) -> ReplaySeed {
-    replay_of(&turns_of(markdown), max_tokens, replay_intro())
+    let meta = meta_from_text(markdown).ok().flatten();
+    let project = meta.and_then(|meta| meta.project_path);
+    replay_of(
+        &turns_of(markdown),
+        max_tokens,
+        replay_intro(),
+        project.as_deref(),
+    )
+}
+
+/// A message with words or files: a picture can be sent alone.
+pub fn says_something(t: &Turn) -> bool {
+    !super::chat_fold::trim_note_ws(&t.text).is_empty()
+        || t.images.as_ref().is_some_and(|files| !files.is_empty())
 }
 
 /// [`replay_seed`] over any turns and under any `intro` (the branch summary's fallback is the
-/// replay of the turns up to the branch point under its own introduction): the one cap.
-pub fn replay_of(turns: &[Turn], max_tokens: usize, intro: &str) -> ReplaySeed {
+/// replay of the turns up to the branch point under its own introduction): the one cap. `project` is
+/// the folder of the agent that reads it: the files are named as it opens them.
+pub fn replay_of(
+    turns: &[Turn],
+    max_tokens: usize,
+    intro: &str,
+    project: Option<&str>,
+) -> ReplaySeed {
     let total = turns.iter().filter(|t| !t.unsent).count();
     let per_message_chars = (max_tokens * 4 / 2).max(200);
     let origin = summary_preamble(turns, max_tokens * 4 * 2 / 5);
@@ -3818,12 +4022,21 @@ pub fn replay_of(turns: &[Turn], max_tokens: usize, intro: &str) -> ReplaySeed {
     let mut picked: Vec<String> = Vec::new();
     let mut used = 0usize;
     for t in turns.iter().rev() {
-        if t.unsent || super::chat_fold::trim_note_ws(&t.text).is_empty() {
+        if t.unsent || !says_something(t) {
             continue;
         }
-        let mut text: String = t.text.chars().take(per_message_chars).collect();
-        if t.text.chars().count() > per_message_chars {
-            text.push_str(" [cut]");
+        let mut text = String::new();
+        if !super::chat_fold::trim_note_ws(&t.text).is_empty() {
+            text.extend(t.text.chars().take(per_message_chars));
+            if t.text.chars().count() > per_message_chars {
+                text.push_str(" [cut]");
+            }
+        }
+        for path in t.images.iter().flatten() {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&super::files::replayed_line(path, project));
         }
         let entry = format!(
             "{}: {}",
