@@ -124,8 +124,10 @@ pub(crate) fn snapshot(dir: &Path) -> Vec<(PathBuf, Vec<u8>, std::time::SystemTi
         } else if meta.is_symlink() {
             let to = std::fs::read_link(&path).unwrap();
             to.to_string_lossy().into_owned().into_bytes()
-        } else {
+        } else if meta.is_file() {
             std::fs::read(&path).unwrap()
+        } else {
+            Vec::new() // the socket of the agents' tools
         };
         out.push((path, bytes, meta.modified().unwrap()));
     }

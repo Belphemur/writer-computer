@@ -60,16 +60,16 @@ services:
       # WRITER_PASS_PASSPHRASE_FILE: /run/secrets/writer-passphrase
     # secrets:
     #   - writer-passphrase
-    # Optional. Let the server put each agent in a sandbox of its own (bubblewrap). The first line
-    # allows the seven system calls that needs, the second shows the container all of /proc, which the
-    # sandbox then hides. Without them agents are still kept from the server's own folders where the
-    # kernel has Landlock.
-    # Needs seccomp.json, from the same folder as this file. On Debian and Ubuntu, whose Docker also uses
-    # AppArmor, the third line is needed too: Docker's profile refuses every mount.
-    # security_opt:
-    #   - seccomp=./seccomp.json
-    #   - systempaths=unconfined
-    #   - apparmor=unconfined
+    # What lets the server put each agent, and each Python script of one, in a sandbox of its own
+    # (bubblewrap). The first line allows the seven system calls that needs: get seccomp.json from the
+    # same place as this file and put it beside it. The second shows the container all of /proc, which
+    # the sandbox then hides. The third is for Debian and Ubuntu, whose Docker also uses AppArmor:
+    # Docker's profile refuses every mount. Without them scripts run offline only, and agents are still
+    # kept from the server's own folders, where the kernel has Landlock.
+    security_opt:
+      - seccomp=./seccomp.json
+      - systempaths=unconfined
+      - apparmor=unconfined
 
 volumes:
   writer-data:

@@ -1030,6 +1030,7 @@ export type HostCheck = {
 	gateway?: GatewayStatusData,
 	/**  As [`HostInfo`] has them. */
 	confinement?: string | null,
+	python?: string | null,
 	safeMode: boolean,
 	crashDisabled: string[],
 };
@@ -1143,6 +1144,11 @@ export type HostInfo = {
 	 *  (`agent_confinement::Confinement::label`). `None`: a host of before there was such a thing.
 	 */
 	confinement?: string | null,
+	/**
+	 *  What the agents' Python scripts can do here, and why not more, in words to show
+	 *  (`pysandbox::Mode::label`). `None`: a host of before there was such a thing.
+	 */
+	python?: string | null,
 	/**  Something the user should know about this host, in words to show. */
 	warning?: string | null,
 	/**

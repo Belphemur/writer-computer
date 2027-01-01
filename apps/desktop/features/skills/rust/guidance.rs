@@ -1,8 +1,7 @@
 //! What the skills feature tells every agent (ADR 2026-12-02 point 10, `crate::features::guidance`):
 //! a complex or repeated task belongs in a skill. One paragraph for the Writer system block, the
 //! MCP `initialize` answer and every backend, present only while the feature is live (the core
-//! asks while its tools are served). No shell command is replaced, so nothing is denied. Where no
-//! script runs (`pysandbox::on_host`) nothing says how to run one.
+//! asks while its tools are served). No shell command is replaced, so nothing is denied.
 //!
 //! The wording follows `agent.skills.auto-create`: `suggest` (the default) has the agent offer the
 //! skill in one line, `automatic` has it create or update the skill and tell the user.
@@ -46,32 +45,28 @@ fn command(name: &str) -> String {
     format!("`{}`", crate::agent::tool_route::command_name(name))
 }
 
-/// The paragraph for a setting value, the tools named by `name`; `scripts`: do scripts run here?
-fn paragraph(setting: Option<&str>, name: Name<'_>, scripts: bool) -> Vec<String> {
+/// The paragraph for a setting value, the tools named by `name`.
+fn paragraph(setting: Option<&str>, name: Name<'_>) -> Vec<String> {
     let ending = if setting.map(str::trim) == Some(AUTOMATIC) {
         AUTO
     } else {
         SUGGEST
     };
-    [WHEN, CHECK, ending]
-        .into_iter()
-        .chain(scripts.then_some(RULE))
-        .chain([ALWAYS])
+    [WHEN, CHECK, ending, RULE, ALWAYS]
         .map(|t| fill(t, name))
-        .collect()
+        .into()
 }
 
 /// The guidance for the settings in `data_dir`.
 pub(super) fn of(data_dir: &Path) -> Option<Guidance> {
     let setting = crate::config::read_global_string(data_dir, "agent.skills.auto-create");
-    let scripts = crate::pysandbox::on_host::refusal(Some(data_dir)).is_none();
     Some(Guidance {
-        instructions: paragraph(setting.as_deref(), &tool, scripts),
-        shell_instructions: paragraph(setting.as_deref(), &command, scripts),
+        instructions: paragraph(setting.as_deref(), &tool),
+        shell_instructions: paragraph(setting.as_deref(), &command),
         shell_denied: Vec::new(),
         // for a chat that learned the route late: `skill_run` is its `writer skill_run` form,
         // which the note lists
-        shell_route: scripts.then(|| fill(RULE, &tool)).into_iter().collect(),
+        shell_route: vec![fill(RULE, &tool)],
     })
 }
 
@@ -80,7 +75,7 @@ mod tests {
     use super::*;
 
     fn text(setting: Option<&str>) -> Vec<String> {
-        paragraph(setting, &tool, true)
+        paragraph(setting, &tool)
     }
 
     #[test]
@@ -116,7 +111,7 @@ mod tests {
     fn the_shell_route_text_fits_its_shares_and_names_no_bare_tool() {
         let g = of(Path::new("/nonexistent")).unwrap();
         for setting in [None, Some("automatic")] {
-            let shell = paragraph(setting, &command, true).join(" ");
+            let shell = paragraph(setting, &command).join(" ");
             let n = shell.chars().count();
             assert!(
                 n <= crate::agent::writer_prompt::SKILLS_SHELL_GUIDANCE_CHARS,

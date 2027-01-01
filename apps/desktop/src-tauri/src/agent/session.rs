@@ -1087,17 +1087,11 @@ impl AgentSessions {
         };
         // What the features on tell every agent about their tools and the shell commands those
         // tools replace (ADR 2026-12-01), read once per session start.
-        // Nothing is told of tools this backend is not offered here.
-        let cut_off = crate::cli::mcp::cut_off(
-            crate::features::HostKind::running(),
-            backend.mcp().native_chat_bound(),
-        );
         let guidance = if mcp.is_some() {
             self.shared.ports.guidance().guidance()
         } else {
             Guidance::default()
-        }
-        .for_agent(cut_off);
+        };
         let mcp = mcp.map(|w| {
             // the shell is the route when Claude's `init` says Writer's server is not connected:
             // the forms its note names are the tools in force now, read off any lock
@@ -1119,7 +1113,6 @@ impl AgentSessions {
             p.root.clone(),
             cwd.to_path_buf(),
             &guidance,
-            cut_off,
         )
         // the user's saved "Always allow" rules for this chat's project (Writer's own store, both
         // backends); they are asked after the decision, never before

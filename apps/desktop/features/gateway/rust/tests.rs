@@ -2700,7 +2700,6 @@ fn a_tap_during_another_places_answer_finds_the_card_open_again() {
     let vault = tempfile::tempdir().unwrap();
     let root = vault.path().canonicalize().unwrap();
     let host = bare_host(data.path(), &root);
-    host.start_features(crate::features::Boot::none()).unwrap();
     let agent = super::host_agent::HostAgent::new(host.clone_host(), host.points().unwrap());
     let sessions = std::sync::Arc::clone(agent.running().expect("the agent is on").sessions());
     let session = crate::agent::transport_tests::open_test_session(

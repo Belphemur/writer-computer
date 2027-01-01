@@ -1244,7 +1244,8 @@ impl OpencodeServer {
             codemode: table.name_of(Role::Codemode).unwrap_or("execute"),
             edit: table.name_of(Role::Replace).unwrap_or("edit"),
         };
-        let text = plugin_tools::render(prefix, &tools, &key_file, &names);
+        let asks_shell = settings.host == HostKind::Host;
+        let text = plugin_tools::render(prefix, &tools, &key_file, &names, asks_shell);
         let entry = json!({
             "package": plugin_tools::dir_of(&settings.config_file),
             "options": {"reloadKey": plugin_tools::reload_key(&text)},
@@ -1527,6 +1528,17 @@ impl Inner {
         false
     }
 
+    /// A permission request nobody would ever answer, as its session and its id: on a server, one of a
+    /// session no chat owns (an agent can make one through OpenCode's own API). Its call would wait for
+    /// good. On the desktop a chat that was closed shows it when it is opened again.
+    fn unanswerable(&self, ev: &WireEvent) -> Option<(String, String)> {
+        if self.settings.host != HostKind::Host || ev.kind != "permission.asked" {
+            return None;
+        }
+        let session = ev.session_id().filter(|s| self.sink_of(s).is_none())?;
+        Some((session.to_string(), ev.data["id"].as_str()?.to_string()))
+    }
+
     /// One frame of the stream.
     fn dispatch(&self, ev: WireEvent) {
         if ev.kind == "session.created" {
@@ -1687,6 +1699,23 @@ async fn reload(inner: &Arc<Inner>, stop_on_failure: bool) -> Result<(), super::
     Ok(())
 }
 
+/// Said to the agent of a request [`Inner::unanswerable`] names.
+const NO_CHAT: &str = "Writer runs this only in a chat it opened";
+
+async fn refuse(client: Client, session: String, id: String) {
+    let body = api::PermissionReplyBody {
+        decision: "reject".into(),
+        message: Some(NO_CHAT.into()),
+    };
+    let args = [("sessionID", session.as_str()), ("requestID", id.as_str())];
+    let sent = client
+        .send(&api::PERMISSION_REPLY, &args, &body, SHORT)
+        .await;
+    if sent.is_err() {
+        log::warn!(target: "opencode", "opencode: a request of a session no chat owns was not refused");
+    }
+}
+
 /// The one `GET /api/event` subscription of one server process, until the process is gone.
 async fn stream_task(
     inner: Weak<Inner>,
@@ -1732,6 +1761,9 @@ async fn stream_task(
                         }
                         inner_arc.plugin_calls.observe(&ev.kind, &ev.data);
                         let due = inner_arc.track(&ev);
+                        if let Some((session, id)) = inner_arc.unanswerable(&ev) {
+                            inner_arc.io.spawn(refuse(client.clone(), session, id));
+                        }
                         inner_arc.dispatch(ev);
                         if due {
                             // the last turn ended: the reload that waited for it goes now, off

@@ -401,10 +401,3 @@ pub(super) fn resolve_for_agent(
             .map(|e| e.to_string()),
     }
 }
-
-/// `writer git:*` in the agent's shell on a server: that process is kept from the
-/// host's own folder, where the history is. The tools run in the host.
-pub(super) fn shell_gate(env: &crate::cli::Env) -> Option<String> {
-    let away = env.host == crate::features::HostKind::Host && !env.in_app();
-    away.then(|| "the version history is the server's own; use Writer's tools for this".into())
-}

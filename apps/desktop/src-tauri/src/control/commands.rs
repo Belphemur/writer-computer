@@ -171,6 +171,10 @@ impl IpcHost for ControlHost {
         self.inner.feature_recovery()
     }
 
+    fn warnings(&self) -> Vec<String> {
+        self.inner.warnings()
+    }
+
     fn command_panicked(&self, feature: Option<&'static str>) {
         self.inner.command_panicked(feature);
     }
@@ -432,6 +436,10 @@ pub struct HostInfo {
     /// (`agent_confinement::Confinement::label`). `None`: a host of before there was such a thing.
     #[serde(default)]
     pub confinement: Option<String>,
+    /// What the agents' Python scripts can do here, and why not more, in words to show
+    /// (`pysandbox::Mode::label`). `None`: a host of before there was such a thing.
+    #[serde(default)]
+    pub python: Option<String>,
     /// Something the user should know about this host, in words to show.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warning: Option<String>,
@@ -502,6 +510,8 @@ impl Rpc for HostInfoCmd {
                     state: "off".to_string(),
                     ..GatewayStatus::default()
                 });
+                let mut warnings = host.warnings();
+                warnings.extend(crate::local_time::zone_warning());
                 Ok(HostInfo {
                     version,
                     host_id: identity.host_id,
@@ -516,9 +526,10 @@ impl Rpc for HostInfoCmd {
                         || crate::agent_confinement::Confinement::None.label(None),
                         |identity| identity.rule.label(),
                     )),
+                    python: Some(crate::pysandbox::mode_of_host(&data_dir).label()),
                     gateway,
                     paired_devices: paired.len(),
-                    warning: crate::local_time::zone_warning(),
+                    warning: Some(warnings.join(" ")).filter(|w| !w.is_empty()),
                     turn_running: Some(
                         host.existing_chat_sessions()
                             .is_some_and(|sessions| sessions.working_total() > 0),

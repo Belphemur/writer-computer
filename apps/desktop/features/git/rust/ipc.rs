@@ -5,14 +5,23 @@
 //! CLI syncs headless with the same engine. `git:resolve` goes the same way: the window settles the
 //! conflict with the merge view's own command (its editors are told, its lock held), headless when
 //! the vault is not open. A headless host has no window: it settles both itself (`host.rs`).
+//! `git:tool` is a host's alone: the history is in its own folder, so the `writer mcp` of a backend
+//! there has the host run the `git_*` tools (`CommandSpec::in_host`).
 
+use crate::agent::ports::InAppCall;
+use crate::cli::mcp::{self, InHost, InHostReply};
+use crate::cli::Env;
+use crate::features::scope::Spawner;
 use crate::features::{Host, HostKind};
-use crate::ipc::protocol::IpcError;
+use crate::ipc::protocol::{ErrorCode, IpcError};
 use crate::ipc::registry::{boxed, Adapted, Call, CommandDescriptor, IpcCommand, Rpc, VaultRule};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// The socket command that runs a `git_*` tool in the host.
+pub const TOOL: &str = "git:tool";
 
 /// A sync with a slow remote.
 const SYNC_TIMEOUT: Duration = Duration::from_secs(150);
@@ -123,6 +132,48 @@ impl Rpc for GitResolve {
     }
 }
 
+pub struct GitTool;
+
+impl Rpc for GitTool {
+    type Args = InHost;
+    type Reply = InHostReply;
+
+    fn name(&self) -> &'static str {
+        TOOL
+    }
+
+    fn call(
+        &self,
+        call: Call,
+        args: InHost,
+    ) -> crate::ipc::BoxFuture<'static, Result<InHostReply, IpcError>> {
+        boxed(async move {
+            let no_server = || IpcError::new(ErrorCode::Unavailable, "this is for a Writer server");
+            let host = server_of(&call).ok_or_else(no_server)?;
+            let link = host.app_link_port().ok_or_else(no_server)?;
+            let data = call.host.data_dir().ok_or_else(no_server)?;
+            let root = call.vault()?.root.clone();
+            let wanted = call.wanted.clone();
+            on_server(move || {
+                // it waited for a thread: whoever asked may be gone, and the tool may write
+                if !wanted.still() {
+                    let why = "the caller closed the connection";
+                    return Err(IpcError::new(ErrorCode::Unavailable, why));
+                }
+                // the server of a backend is of no chat, and none of these tools needs one
+                let link = link.link(InAppCall {
+                    chat: String::new(),
+                    tool_call: None,
+                    alive: Arc::new(move || wanted.still()),
+                });
+                let env = Env::in_the_app(data, Spawner::detached(), link);
+                Ok(mcp::run_in_host(TOOL, args, &root, &env))
+            })
+            .await?
+        })
+    }
+}
+
 /// The headless host that answers `call`: it has no window to ask, so it does the work itself.
 fn server_of(call: &Call) -> Option<Arc<dyn Host>> {
     let host = call.host.feature_host()?;
@@ -196,7 +247,19 @@ static RESOLVE: Adapted<GitResolve> = Adapted::new(
     },
 );
 
+static RUN: Adapted<GitTool> = Adapted::new(
+    GitTool,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        // the longest of them is a sync
+        timeout: SYNC_TIMEOUT.saturating_add(RESOLVE_TIMEOUT),
+        feature: Some(super::runtime::ID),
+        tools: &[],
+    },
+);
+
 pub static COMMANDS: &[IpcCommand] = &[
+    IpcCommand { endpoint: &RUN },
     IpcCommand { endpoint: &SYNC },
     IpcCommand { endpoint: &RESOLVE },
 ];

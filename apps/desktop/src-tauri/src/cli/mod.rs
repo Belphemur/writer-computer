@@ -394,16 +394,19 @@ impl Env {
         }
     }
 
-    /// Is this for a backend whose chat-bound tools are out of reach here ([`mcp::cut_off`])?
-    pub fn cut_off(&self) -> bool {
-        self.mcp
-            .get()
-            .is_some_and(|call| mcp::cut_off(self.host, call.native_chat_bound))
-    }
-
     /// Do the handlers run inside the app ([`Runs::App`])?
     pub fn in_app(&self) -> bool {
         matches!(self.runs, Runs::App { .. })
+    }
+
+    /// Is this an agent's process on a server, which does not see the host's own folder?
+    fn outside_the_host(&self) -> bool {
+        self.host == HostKind::Host && !self.in_app()
+    }
+
+    /// Is this the `writer mcp` Writer gave a backend, rather than a shell?
+    fn is_backends_server(&self) -> bool {
+        self.mcp.get().is_some_and(|m| m.native_chat_bound)
     }
 
     /// What a handler starts its threads and processes on: the chat's scope inside the app, none in
@@ -426,7 +429,21 @@ impl Env {
         spawner: crate::features::scope::Spawner,
         app: std::sync::Arc<dyn AppLink>,
     ) -> Env {
-        let env = Env {
+        let env = Env::in_the_app(app_data, spawner, app);
+        let _ = env.mcp.set(AgentCall {
+            chat: Some(chat.to_string()),
+            ..AgentCall::default()
+        });
+        env
+    }
+
+    /// [`Env::for_chat`] for a call that is of no chat.
+    pub fn in_the_app(
+        app_data: PathBuf,
+        spawner: crate::features::scope::Spawner,
+        app: std::sync::Arc<dyn AppLink>,
+    ) -> Env {
+        Env {
             app_data_dir: Some(app_data),
             runs: Runs::App { spawner },
             launcher: Box::new(InsideTheApp),
@@ -437,12 +454,7 @@ impl Env {
             },
             app,
             ..Env::system()
-        };
-        let _ = env.mcp.set(AgentCall {
-            chat: Some(chat.to_string()),
-            ..AgentCall::default()
-        });
-        env
+        }
     }
 
     pub fn data_dir(&self) -> Result<PathBuf, CliError> {
@@ -693,9 +705,6 @@ pub(crate) fn feature_off(spec: &registry::CommandSpec, env: &Env) -> Option<Str
     if let Some(why) = crate::settings_snapshot::unreadable() {
         return Some(format!("{}: {why}", spec.name));
     }
-    if spec.chat_bound() && env.cut_off() {
-        return Some(format!("{}: {}", spec.name, mcp::CUT_OFF));
-    }
     if let Some(id) = spec.feature {
         match crate::features::cli_off(env.data_dir().ok().as_deref(), id, env.host) {
             Some(crate::features::Off::NotHere(host)) => {
@@ -726,13 +735,24 @@ pub(crate) fn feature_off(spec: &registry::CommandSpec, env: &Env) -> Option<Str
             None => {}
         }
     }
+    // the `writer mcp` of a backend offers them: it has the server run them (`mcp::call_result`)
+    if !env.is_backends_server() {
+        if let Some(why) = only_in_the_host(spec, env) {
+            return Some(why);
+        }
+    }
     spec.gate.and_then(|gate| gate(env))
 }
 
-/// The `CommandSpec::gate` of a tool that runs a script: a server that
-/// refuses scripts (`pysandbox::on_host`) offers none.
-pub(crate) fn scripts_refused(env: &Env) -> Option<String> {
-    crate::pysandbox::on_host::refusal(env.data_dir().ok().as_deref()).map(Into::into)
+/// Why this process cannot run `spec` itself, whatever it says it is: what the command works on is
+/// in the server's own folder (`CommandSpec::in_host`).
+fn only_in_the_host(spec: &registry::CommandSpec, env: &Env) -> Option<String> {
+    (spec.in_host.is_some() && env.outside_the_host()).then(|| {
+        format!(
+            "{}: only the server can run it; use Writer's tools for this",
+            spec.name
+        )
+    })
 }
 
 /// Run one invocation. `argv` excludes the program name.
@@ -792,7 +812,7 @@ pub fn execute_invocation(inv: &args::Invocation, cwd: &Path, env: &Env) -> Outc
         Ok(a) => a,
         Err(e) => return usage_outcome(e.text(), Some(spec.name)),
     };
-    if let Some(message) = feature_off(spec, env) {
+    if let Some(message) = feature_off(spec, env).or_else(|| only_in_the_host(spec, env)) {
         return Outcome {
             code: EXIT_FAIL,
             stdout: String::new(),

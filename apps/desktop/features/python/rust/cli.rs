@@ -70,7 +70,6 @@ pub static COMMANDS: &[CommandSpec] = &[
         asks_when: &[ONLINE, "secrets"],
         approves_in_app: true,
         note: Some(network_note),
-        gate: Some(crate::cli::scripts_refused),
         row: row(Kind::Execute, "Ran Python", "Running Python").titled(&[]).counted("script", "scripts").reports(),
         ..cmd!(
             "run_python",
@@ -228,11 +227,10 @@ fn ask_user_for_secret(ctx: &Ctx, args: &Args, _: &CommandSpec) -> Result<String
 pub(super) use crate::pysandbox::app_run::online_refusal;
 
 /// Why a call that asks for the network is refused here, `None` when it may have it: the setting
-/// `agent.python.network`. (On Linux under Landlock alone the run itself is refused, naming
-/// bubblewrap; see `policy.rs`.)
+/// `agent.python.network`, and what the sandbox can do (`pysandbox::mode`).
 fn network_refusal(env: &Env) -> Option<String> {
     let on = env.data_dir().is_ok_and(|dir| settings(&dir).network);
-    online_refusal(on)
+    online_refusal(on, pysandbox::mode)
 }
 
 /// The sentence the tool's description ends with: whether `online` works now.
@@ -286,6 +284,11 @@ fn run_python(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
     // runs it in the feature's scope, with its own lookup and layer, a skill's script included;
     // nothing starts here
     if ctx.env.in_app() {
+        return run_in_app(ctx, args, &names, online);
+    }
+    // nor in an agent's shell on a server: this process is in the agents' confinement, where the
+    // sandbox of a script may not start, and the server is there to run it
+    if crate::settings_snapshot::host().is_some() {
         return run_in_app(ctx, args, &names, online);
     }
     // where a script has a copy-on-write vault, a vault ` rw` line is a no-op (ADR 2026-12-11)
