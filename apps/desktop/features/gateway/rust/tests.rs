@@ -1,7 +1,7 @@
 //! Gateway feature tests: the fake-transport end-to-end scenario (§6.3–§6.9) and the host
 //! control/lifecycle integration (ServeHost + Features, no network).
 
-use super::core::agent::AgentNotification;
+use super::core::agent::{AgentNotification, HostMessage};
 use super::core::render::ChangeEntry;
 use super::core::test_support::{ask, asks, bare_host, sample_question, wants, Harness, NO, YES};
 use super::core::transport::{ConnectionMode, MessageEvent};
@@ -74,6 +74,7 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
         encrypted: true,
         body: format!("/pair {code}"),
         sent_at: None,
+        reply_to: None,
     };
     h.transport.set_join_messages("!ctrl", vec![msg]);
     h.push(Harness::invite("!ctrl", ALICE, true), T + 3);
@@ -97,6 +98,7 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
             encrypted: true,
             body: "/new".into(),
             sent_at: None,
+            reply_to: None,
         }),
         T + 4,
     );
@@ -279,6 +281,7 @@ fn an_invited_room_whose_joined_encryption_is_missing_never_pairs() {
         encrypted: true,
         body: format!("/pair {code}"),
         sent_at: None,
+        reply_to: None,
     };
     h.transport.set_join_messages("!unenc", vec![msg]);
     // the stripped invite claims encryption, but the joined room reports NotEncrypted
@@ -421,6 +424,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     transport.set_join_messages("!ctrl", vec![pair_msg]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -484,7 +488,9 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     // a message sent while the first turn runs must not call record_send (which clears the
     // in-flight assistant events): it is queued and placed on its `message-received` receipt
     // (the accepted-send table resolves the receipt), keeping the transcript in order
-    host_agent.send(&chat_id, "alpha-one [fake:slow]").unwrap();
+    host_agent
+        .send(&chat_id, HostMessage::text("alpha-one [fake:slow]"))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if writer
@@ -499,7 +505,9 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    host_agent.send(&chat_id, "bravo-two").unwrap();
+    host_agent
+        .send(&chat_id, HostMessage::text("bravo-two"))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         text = chat_store::load(&root, &chat_id)
@@ -669,7 +677,9 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     // forget the fake CLI's saved session for this chat: `--resume` now answers with the result
     // error, and the runner replaces it with a fresh session id + replay seed
     let _ = std::fs::remove_file(fake_home.join(format!("{chat_id}.json")));
-    host_agent2.send(&chat_id, "again").unwrap();
+    host_agent2
+        .send(&chat_id, HostMessage::text("again"))
+        .unwrap();
     let spawn_argv = |raw: &str| -> Vec<Vec<String>> {
         raw.lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
@@ -709,7 +719,9 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         std::thread::sleep(Duration::from_millis(50));
     };
     // the new session's first message is seeded from the chat note
-    host_agent2.send(&chat_id, "after-replace").unwrap();
+    host_agent2
+        .send(&chat_id, HostMessage::text("after-replace"))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let note = chat_store::load(&root, &chat_id)
@@ -731,7 +743,9 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     assert_ne!(new_session, chat_id);
     // a send whose session turns terminal between the busy check and `queue_line` falls back
     // to the idle path (restart + send) instead of failing the user's message
-    host_agent2.send(&chat_id, "race-slow [fake:slow]").unwrap();
+    host_agent2
+        .send(&chat_id, HostMessage::text("race-slow [fake:slow]"))
+        .unwrap();
     let sessions2 = Arc::clone(host_agent2.running().unwrap().sessions());
     let deadline = Instant::now() + Duration::from_secs(30);
     while !sessions2.by_chat(&chat_id).is_some_and(|s| s.is_working()) {
@@ -751,7 +765,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
             let _ = closer.close(crate::serve::SERVE_LABEL, &chat_for_hook);
         })));
     host_agent2
-        .send(&chat_id, "after-terminal-race")
+        .send(&chat_id, HostMessage::text("after-terminal-race"))
         .expect("the terminal race falls back to the idle send");
     host_agent2.running().unwrap().set_queue_hook(None);
     let queued = queued_state.lock().take().expect("the message was queued");
@@ -942,7 +956,9 @@ fn chat_read_flushes_the_debounced_host_note_writer_before_loading() {
         },
         sink,
     );
-    host_agent.send(&chat_id, "hello").unwrap();
+    host_agent
+        .send(&chat_id, HostMessage::text("hello"))
+        .unwrap();
     // wait for the turn's finish notification: at this instant the writer slot is dirty and the
     // note on disk still lacks the reply
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -1145,7 +1161,9 @@ fn ownership_take_flushes_the_debounced_host_note_writer_before_loading() {
         },
         sink,
     );
-    host_agent.send(&chat_id, "hello").unwrap();
+    host_agent
+        .send(&chat_id, HostMessage::text("hello"))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
@@ -1258,7 +1276,9 @@ fn a_cancelled_ownership_take_leaves_owner_epoch_and_session_unchanged() {
         },
         sink,
     );
-    host_agent.send(&chat_id, "hello").unwrap();
+    host_agent
+        .send(&chat_id, HostMessage::text("hello"))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let note = chat_store::load(&root, &chat_id)
@@ -2107,6 +2127,7 @@ fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     transport.set_join_messages("!ctrl", vec![pair_msg]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -2239,6 +2260,7 @@ fn chat_action_archive_triggers_the_gateway_reconcile_without_the_fallback_tick(
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     transport.set_join_messages("!ctrl", vec![pair_msg]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -2380,6 +2402,7 @@ fn watcher_changes_reconcile_only_chat_notes_not_written_by_the_gateway() {
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     transport.set_join_messages("!ctrl", vec![pair_msg]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -2806,7 +2829,7 @@ fn host_agent_writer_tools_run_through_the_host_app_link() {
         Arc::new(|_| {}),
     );
     host_agent
-        .send(&chat_id, "go [fake:in-process-call]")
+        .send(&chat_id, HostMessage::text("go [fake:in-process-call]"))
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut text = String::new();
@@ -3064,6 +3087,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     transport.set_join_messages("!ctrl", vec![pair]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -3645,6 +3669,7 @@ fn gateway_counters_log_counts_only_without_text_or_ids() {
                 encrypted: true,
                 body: "SENTINEL-TEXT-XYZ".into(),
                 sent_at: None,
+                reply_to: None,
             }),
             1_002,
         );
@@ -3667,6 +3692,7 @@ fn gateway_counters_log_counts_only_without_text_or_ids() {
                 encrypted: true,
                 body: format!("/pair {wrong}"),
                 sent_at: None,
+                reply_to: None,
             }],
         );
         h.push(Harness::invite("!wrong-room-xyz", BOB, true), 1_004);

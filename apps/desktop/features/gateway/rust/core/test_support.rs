@@ -2,27 +2,40 @@
 //! network, no disk outside temp dirs.
 
 use super::agent::{
-    AgentNotification, AgentOpen, AgentPort, AgentSink, NotAnswered, OwnershipRequestResult,
-    TurnState,
+    AgentNotification, AgentOpen, AgentPort, AgentSink, HostMessage, NotAnswered,
+    OwnershipRequestResult, SendRefused, TurnState,
 };
 use super::config::{self, GatewayConfig, SettingsWriter};
 use super::engine::Engine;
 use super::transport::{
-    ConnectionMode, EmojiEntry, EventId, GatewayTransport, InviteEvent, JoinedRoom, LoginInfo,
-    LoginRequest, MessageEvent, ReactionEvent, SasInfo, TransportError, TransportErrorKind,
-    TransportEvent, TransportStatus,
+    ConnectionMode, EmojiEntry, EventId, FetchFailed, FileHandle, GatewayTransport, InviteEvent,
+    JoinedRoom, LoginInfo, LoginRequest, MessageEvent, ReactionEvent, RoomFile, SasInfo,
+    TransportError, TransportErrorKind, TransportEvent, TransportStatus,
 };
 use crate::agent::backend::AgentModel;
 use crate::agent::cards::{
     self, CardBlock, CardChoice, CardEnd, CardKind, CardOffer, CardPlace, CardReply, CardView,
     ClosedCard, OpenCard,
 };
-use crate::agent::events::Question;
+use crate::agent::events::{ContextRef, Question};
+use crate::agent::files::{FileKind, FileRefused, NewFile};
 use crate::config::ConfigValue;
+use crate::features::scope::CancelToken;
 use parking_lot::Mutex;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How the fake answers for a file.
+#[derive(Clone)]
+pub enum FakeFile {
+    Bytes(Vec<u8>),
+    Fails(TransportErrorKind),
+    /// Comes after [`FakeTransport::put_file`] gave its bytes: until then a fetch of it runs until
+    /// its time is over or it is stopped.
+    Waits,
+}
 
 #[derive(Default)]
 struct FakeTransportState {
@@ -88,6 +101,16 @@ struct FakeTransportState {
     sync_gate: Option<Arc<SyncGate>>,
     op_gate: Option<(BlockedOp, Arc<SyncGate>)>,
     allowlist: Vec<String>,
+    /// By event id.
+    files: HashMap<EventId, FakeFile>,
+    /// The event and the limit of every fetch that was begun.
+    fetches: Vec<(EventId, u64)>,
+    /// How many run now, and the most that ever did.
+    fetching: (usize, usize),
+    /// How long the last fetch was given.
+    within: Duration,
+    /// Devices that are not verified any more.
+    unverified: HashSet<String>,
     /// Test-controlled membership answers for `is_joined`: absent means joined (the default
     /// state right after `/new` binds the room).
     members: HashMap<(String, String), bool>,
@@ -129,10 +152,19 @@ impl SyncGate {
             *g = true;
             self.entered.1.notify_all();
         }
-        let mut g = self.release.0.lock().unwrap();
-        while !*g {
-            g = self.release.1.wait(g).unwrap();
-        }
+        let (released, told) = &self.release;
+        let wait = told.wait_timeout_while(
+            released.lock().unwrap(),
+            crate::test_script::PATIENCE,
+            |released| !*released,
+        );
+        // whoever should let it go may be the one that is parked here
+        assert!(*wait.unwrap().0, "nobody released the gate");
+    }
+
+    /// Has someone reached the barrier?
+    pub fn is_entered(&self) -> bool {
+        *self.entered.0.lock().unwrap()
     }
 
     /// Wait until `sync_once` reached the barrier.
@@ -405,6 +437,29 @@ impl FakeTransport {
             .insert((room.to_string(), user.to_string()), joined);
     }
 
+    pub fn put_file(&self, event_id: &str, file: FakeFile) {
+        self.inner.lock().files.insert(event_id.into(), file);
+    }
+
+    pub fn fetches(&self) -> Vec<(EventId, u64)> {
+        self.inner.lock().fetches.clone()
+    }
+
+    /// How many files are being fetched now, and the most that were at one time.
+    pub fn fetching(&self) -> (usize, usize) {
+        self.inner.lock().fetching
+    }
+
+    /// How long the last fetch was given.
+    pub fn within(&self) -> Duration {
+        self.inner.lock().within
+    }
+
+    /// The device is not verified any more.
+    pub fn distrust(&self, device: &str) {
+        self.inner.lock().unverified.insert(device.to_string());
+    }
+
     pub fn verification(&self) -> (u32, u32) {
         let g = self.inner.lock();
         (g.verification_accepted, g.verification_rejected)
@@ -598,6 +653,10 @@ impl GatewayTransport for FakeTransport {
         Ok(())
     }
 
+    fn device_verified(&self, _user_id: &str, device_id: &str) -> Result<bool, TransportError> {
+        Ok(!self.inner.lock().unverified.contains(device_id))
+    }
+
     fn send_message(
         &self,
         room_id: &str,
@@ -676,6 +735,47 @@ impl GatewayTransport for FakeTransport {
         Ok(())
     }
 
+    fn fetch_file(
+        &self,
+        file: &RoomFile,
+        limit: u64,
+        within: Duration,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>, FetchFailed> {
+        {
+            let mut g = self.inner.lock();
+            g.fetches.push((file.event_id.clone(), limit));
+            g.within = within;
+            g.fetching.0 += 1;
+            g.fetching.1 = g.fetching.1.max(g.fetching.0);
+        }
+        let failed = |kind| Err(FetchFailed::Failed(TransportError::new(kind, "fetch")));
+        let end = std::time::Instant::now() + within;
+        let lost = file.handle.get::<()>().is_some();
+        let answer = loop {
+            if lost {
+                break failed(TransportErrorKind::Rejected);
+            }
+            let now = self.inner.lock().files.get(&file.event_id).cloned();
+            match now {
+                Some(FakeFile::Bytes(bytes)) if bytes.len() as u64 > limit => {
+                    break Err(FetchFailed::TooLarge)
+                }
+                Some(FakeFile::Bytes(bytes)) => break Ok(bytes),
+                Some(FakeFile::Fails(kind)) => break failed(kind),
+                None => break failed(TransportErrorKind::Rejected),
+                Some(FakeFile::Waits) => {
+                    let over = std::time::Instant::now() >= end;
+                    if over || !cancel.sleep(Duration::from_millis(2)) {
+                        break failed(TransportErrorKind::Network);
+                    }
+                }
+            }
+        };
+        self.inner.lock().fetching.0 -= 1;
+        answer
+    }
+
     fn edit_message(
         &self,
         room_id: &str,
@@ -749,6 +849,16 @@ struct FakeAgentState {
     open_slots: HashSet<String>,
     sinks: HashMap<String, AgentSink>,
     sends: Vec<(String, String)>,
+    /// The id and the files of each of `sends`.
+    sent_files: Vec<(String, Vec<NewFile>)>,
+    /// What each of `sends` names in the vault.
+    sent_context: Vec<Vec<ContextRef>>,
+    /// Where a send with files waits until it is let go.
+    send_gate: Option<Arc<SyncGate>>,
+    /// What [`AgentPort::takes_files`] says, and what a send with files is refused for.
+    takes_files: Option<FileRefused>,
+    refuse_files: Option<FileRefused>,
+    asked_for: Vec<Vec<FileKind>>,
     cancels: Vec<String>,
     /// `(chat, card)` of every card nobody answered yet.
     open_cards: Vec<(String, String)>,
@@ -903,6 +1013,43 @@ impl FakeAgent {
         self.inner.lock().sends.clone()
     }
 
+    /// The id and the files of each of [`Self::sends`].
+    pub fn sent_files(&self) -> Vec<(String, Vec<NewFile>)> {
+        self.inner.lock().sent_files.clone()
+    }
+
+    /// What each of [`Self::sends`] names in the vault.
+    pub fn sent_context(&self) -> Vec<Vec<ContextRef>> {
+        self.inner.lock().sent_context.clone()
+    }
+
+    /// Park every send with files on a barrier until the returned gate is released.
+    pub fn block_files(&self) -> Arc<SyncGate> {
+        let gate = Arc::new(SyncGate::new());
+        self.inner.lock().send_gate = Some(Arc::clone(&gate));
+        gate
+    }
+
+    /// The chat's turn is over, and nobody has heard of it yet.
+    pub fn cancel_quietly(&self, chat_id: &str) {
+        self.inner.lock().running.remove(chat_id);
+    }
+
+    /// The model is known to read no such file.
+    pub fn set_takes_files(&self, refused: Option<FileRefused>) {
+        self.inner.lock().takes_files = refused;
+    }
+
+    /// A send with files is refused, whatever [`AgentPort::takes_files`] said.
+    pub fn refuse_files(&self, why: Option<FileRefused>) {
+        self.inner.lock().refuse_files = why;
+    }
+
+    /// The kinds each [`AgentPort::takes_files`] asked about.
+    pub fn asked_for(&self) -> Vec<Vec<FileKind>> {
+        self.inner.lock().asked_for.clone()
+    }
+
     pub fn cancels(&self) -> Vec<String> {
         self.inner.lock().cancels.clone()
     }
@@ -1005,7 +1152,7 @@ impl AgentPort for FakeAgent {
         chat_id: &str,
         host_device_id: &str,
         owner_device_id: &str,
-        _cancel: &crate::features::scope::CancelToken,
+        _cancel: &CancelToken,
     ) -> OwnershipRequestResult {
         let (gate, result) = {
             let mut g = self.inner.lock();
@@ -1022,17 +1169,34 @@ impl AgentPort for FakeAgent {
         result
     }
 
-    fn send(&self, chat_id: &str, text: &str) -> Result<(), String> {
+    fn takes_files(&self, _chat_id: &str, kinds: &[FileKind]) -> Result<(), FileRefused> {
+        let mut g = self.inner.lock();
+        g.asked_for.push(kinds.to_vec());
+        g.takes_files.clone().map_or(Ok(()), Err)
+    }
+
+    fn send(&self, chat_id: &str, message: HostMessage) -> Result<Vec<ContextRef>, SendRefused> {
+        let gate = self.inner.lock().send_gate.clone();
+        if let Some(gate) = gate.filter(|_| !message.files.is_empty()) {
+            gate.park();
+        }
         let mut g = self.inner.lock();
         if !g.open_slots.contains(chat_id) {
-            return Err("chat is not open".into());
+            return Err(SendRefused::Failed("chat is not open".into()));
         }
         if let Some(error) = &g.send_error {
-            return Err(error.clone());
+            return Err(SendRefused::Failed(error.clone()));
         }
-        g.sends.push((chat_id.to_string(), text.to_string()));
+        if let Some(why) = g.refuse_files.clone().filter(|_| !message.files.is_empty()) {
+            return Err(SendRefused::File(why));
+        }
+        let at = |file: &NewFile| FileKind::Image.context_ref(format!("assets/{}", file.name));
+        let saved = message.files.iter().map(at).collect();
+        g.sends.push((chat_id.to_string(), message.text));
+        g.sent_files.push((message.id, message.files));
+        g.sent_context.push(message.context);
         g.running.insert(chat_id.to_string());
-        Ok(())
+        Ok(saved)
     }
 
     fn cancel(&self, chat_id: &str) -> Result<bool, String> {
@@ -1394,6 +1558,31 @@ impl Harness {
         Self::bound_message_with_id(room, sender, body, &id)
     }
 
+    /// A picture or PDF with a caption (or none), as the adapter reports one.
+    pub fn file(
+        room: &str,
+        sender: &str,
+        caption: &str,
+        event_id: &str,
+        kind: FileKind,
+    ) -> TransportEvent {
+        let TransportEvent::Message(message) =
+            Self::bound_message_with_id(room, sender, caption, event_id)
+        else {
+            unreachable!()
+        };
+        TransportEvent::Attachment {
+            message,
+            file: Some(RoomFile {
+                room_id: room.into(),
+                event_id: event_id.into(),
+                kind,
+                size: None,
+                handle: FileHandle::new(event_id.to_string()),
+            }),
+        }
+    }
+
     /// One bound message with a chosen event id (replay tests reuse the id across deliveries).
     pub fn bound_message_with_id(
         room: &str,
@@ -1411,6 +1600,7 @@ impl Harness {
             encrypted: true,
             body: body.into(),
             sent_at: None,
+            reply_to: None,
         })
     }
 
@@ -1588,6 +1778,7 @@ pub fn pair_alice(h: &mut Harness, now: u64) -> String {
         encrypted: true,
         body: format!("/pair {code}"),
         sent_at: None,
+        reply_to: None,
     };
     h.transport.set_join_messages("!ctrl", vec![msg]);
     h.push(Harness::invite("!ctrl", "@alice:m.example", true), now);

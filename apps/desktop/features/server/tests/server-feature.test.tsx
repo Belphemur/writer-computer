@@ -16,6 +16,8 @@ const ipc = vi.hoisted(() => ({
   hostRemove: vi.fn(),
   secretsList: vi.fn(),
   secretEnter: vi.fn(),
+  secretsSendOpen: vi.fn(),
+  secretsImportOpen: vi.fn(),
   secretsDelete: vi.fn(),
   testConnection: vi.fn(),
   hostInfo: vi.fn(),
@@ -2566,6 +2568,37 @@ describe("server feature", () => {
       await press("Set ASKED");
       expect(at("[data-server-secrets-error]")!.textContent).toBe("the server is away");
       expect(at('[aria-label="Set ASKED"]')!.textContent).toBe("Set…");
+    });
+
+    it("opens the window that sends secrets or imports a file there, one at a time", async () => {
+      for (const [id, label, opens] of [
+        ["send", "Send secrets…", ipc.secretsSendOpen],
+        ["import", "Import file…", ipc.secretsImportOpen],
+      ] as const) {
+        let opened: () => void = () => {};
+        opens.mockImplementationOnce(() => new Promise<void>((r) => (opened = r)));
+        await openSecrets([]);
+        const button = at(`[data-server-secrets-open=${id}]`) as HTMLButtonElement;
+        expect(button.textContent).toBe(label);
+        act(() => button.click());
+        expect(button.textContent).toBe("Opening…");
+        const all = [
+          ...container.querySelectorAll<HTMLButtonElement>("[data-server-secrets-open]"),
+        ];
+        expect(all.map((b) => b.disabled)).toEqual([true, true]);
+        act(() => all.forEach((b) => b.click()));
+        await act(async () => opened());
+        expect(opens.mock.calls).toEqual([["h1"]]);
+        expect(button.textContent).toBe(label);
+        // the window stored it
+        ipc.secretsList.mockResolvedValue([{ name: "SENT", set: true, waiting: false }]);
+        await act(async () => entryDone());
+        expect(row("SENT").textContent).toBe("SENTSetReplace…Remove");
+        opens.mockRejectedValueOnce("EINVAL: the server is away");
+        await click(`[data-server-secrets-open=${id}]`);
+        expect(at("[data-server-secrets-error]")!.textContent).toBe("the server is away");
+        act(() => root.render(<></>));
+      }
     });
 
     it("says an error in words, also of a login that was sent", async () => {

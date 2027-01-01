@@ -3,6 +3,7 @@ import type { SecretEntryTask } from "@/lib/secrets-client";
 import type { EntryClient, EntryFormProps, EntryInfo } from "./client";
 import { ExportForm } from "./export-form";
 import { ImportForm } from "./import-form";
+import { SendForm } from "./send-form";
 import { ValueForm } from "./value-form";
 
 /** What each task of the window shows. */
@@ -10,6 +11,7 @@ const FORMS: Record<SecretEntryTask, ComponentType<EntryFormProps>> = {
   save: ValueForm,
   export: ExportForm,
   import: ImportForm,
+  send: SendForm,
 };
 
 /**

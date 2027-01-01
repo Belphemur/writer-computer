@@ -308,6 +308,27 @@ pub fn native_type(name: &str) -> Option<(FileKind, &'static str)> {
     native_extension(&Path::new(name).extension()?.to_str()?.to_ascii_lowercase())
 }
 
+/// What a file is said to be by who sent it, for a door that asks before its bytes are here: its media
+/// type when that is one a chat takes, else its name. Only a claim: what it is, [`kinds_of_new`] says. A
+/// picture no model reads is a picture too, so that it is refused in the words for it.
+pub fn claimed_kind(media: Option<&str>, name: &str) -> Option<FileKind> {
+    let media = media.unwrap_or_default();
+    let media = media.split(';').next().unwrap_or_default().trim();
+    let image = |m: &str| m.get(..6).is_some_and(|m| m.eq_ignore_ascii_case("image/"));
+    let mut documents = SHARED.document_media_types.values();
+    let ext = Path::new(name).extension().and_then(|e| e.to_str());
+    let heic = |ext: &str| ["heic", "heif"].iter().any(|h| ext.eq_ignore_ascii_case(h));
+    if image(media) {
+        Some(FileKind::Image)
+    } else if documents.any(|m| m.eq_ignore_ascii_case(media)) {
+        Some(FileKind::Document)
+    } else if ext.is_some_and(heic) {
+        Some(FileKind::Image)
+    } else {
+        native_type(name).map(|(kind, _)| kind)
+    }
+}
+
 /// What `bytes` are, by their first ones: the extension, the block kind and the `media_type`.
 fn sniff(bytes: &[u8]) -> Result<(&'static str, FileKind, &'static str), FileRefused> {
     let ext = attachments::sniff_extension(bytes).ok_or(FileRefused::Unsupported)?;
@@ -902,6 +923,31 @@ mod tests {
         assert_eq!(native_type("a.png").map(|t| t.0), Some(FileKind::Image));
         assert_eq!(media("a.pdf"), Some("application/pdf"));
         assert_eq!(native_type("a.docx"), None);
+        // what is said of a file that is not here yet: its type goes before its name
+        for (media, name, kind) in [
+            (
+                Some("application/pdf"),
+                "scan.png",
+                Some(FileKind::Document),
+            ),
+            (
+                Some("Application/PDF; x=1"),
+                "scan",
+                Some(FileKind::Document),
+            ),
+            (Some("image/heic"), "a", Some(FileKind::Image)),
+            (
+                Some("application/octet-stream"),
+                "a.pdf",
+                Some(FileKind::Document),
+            ),
+            (None, "a.JPG", Some(FileKind::Image)),
+            (None, "IMG.HEIC", Some(FileKind::Image)),
+            (Some("application/zip"), "a.zip", None),
+            (Some(""), "", None),
+        ] {
+            assert_eq!(claimed_kind(media, name), kind, "{media:?} {name}");
+        }
     }
 
     #[test]
