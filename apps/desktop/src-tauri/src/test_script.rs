@@ -187,6 +187,42 @@ mod tests {
         }
     }
 
+    /// Tests write programs and start them at the same time: each starts. (Linux only, where a
+    /// program that somebody holds open for writing does not start; 800 starts cost minutes on a
+    /// Mac.) On a slow machine it ends after the starts of 20 seconds.
+    #[test]
+    fn a_program_starts_while_other_tests_start_theirs() {
+        if !cfg!(target_os = "linux") {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let end = Instant::now() + Duration::from_secs(20);
+        let start = |t: usize, i: usize| {
+            let path = dir.path().join(format!("{t}-{i}"));
+            write_program(&path, "#!/bin/sh\n:\n");
+            let started = Command::new(&path).stdin(Stdio::null()).status();
+            started.map(drop).map_err(|e| format!("{e:?}"))
+        };
+        let starts: Vec<Result<(), String>> = std::thread::scope(|s| {
+            let of = |t| {
+                let in_time = move |_: &usize| Instant::now() < end;
+                move || {
+                    let turns = (0..100).take_while(in_time);
+                    turns.map(|i| start(t, i)).collect::<Vec<_>>()
+                }
+            };
+            let threads: Vec<_> = (0..8).map(|t| s.spawn(of(t))).collect();
+            let done = threads.into_iter().map(|t| t.join().unwrap());
+            done.flatten().collect()
+        });
+        let mut failed = std::collections::BTreeMap::new();
+        for why in starts.iter().filter_map(|r| r.as_ref().err()) {
+            *failed.entry(why).or_insert(0) += 1;
+        }
+        let all = starts.len();
+        assert!(failed.is_empty(), "of {all} starts failed: {failed:?}");
+    }
+
     /// Runs `script` and returns the child once it said it is there.
     fn waiting(dir: &Path, script: &str) -> std::process::Child {
         use std::io::Read;
