@@ -64,6 +64,16 @@ const ipc = vi.hoisted(() => ({
   gatewayStatus: vi.fn(),
   gatewayVerificationAccept: vi.fn(),
   gatewayVerificationReject: vi.fn(),
+  gitDefaults: vi.fn(),
+  gitView: vi.fn(),
+  gitPrepare: vi.fn(),
+  gitSetup: vi.fn(),
+  gitSync: vi.fn(),
+  gitCanAdd: vi.fn(),
+  gitKeyAdd: vi.fn(),
+  gitTidy: vi.fn(),
+  gitKeysLeft: vi.fn(),
+  gitRemove: vi.fn(),
 }));
 vi.mock("../web/ipc", () => ({ ...ipc, dataVolume: "writer-data", vaultVolume: "writer-vault" }));
 const openExternal = vi.hoisted(() => vi.fn());
@@ -140,6 +150,12 @@ beforeEach(() => {
   ipc.loginStart.mockResolvedValue("login-1");
   ipc.loginInput.mockResolvedValue(null);
   ipc.loginStop.mockResolvedValue(null);
+  // the Git step has its own tests (git-step.test.tsx)
+  ipc.gitView.mockResolvedValue({ status: { kind: "not-set-up" }, unpublished: [] });
+  ipc.gitTidy.mockResolvedValue([]);
+  ipc.gitKeysLeft.mockResolvedValue([]);
+  ipc.gitDefaults.mockResolvedValue({ deployKey: true, tokenHint: "" });
+  ipc.secretsList.mockResolvedValue([]);
   ipc.gatewayConfigGet.mockResolvedValue({
     enabled: false,
     homeserver: "",
@@ -199,6 +215,9 @@ afterEach(async () => {
 });
 const render = (node: React.ReactNode) => act(() => root.render(node));
 const flush = () => act(async () => {});
+/** A server that was just started is asked about its Git first. */
+const pastGit = () =>
+  act(() => container.querySelector<HTMLButtonElement>("[data-test=server-git-next]")!.click());
 
 describe("server feature", () => {
   it("registers Settings > Server and the kill switch removes exactly it", async () => {
@@ -306,6 +325,7 @@ describe("server feature", () => {
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-next]")!.click());
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-start]")!.click());
     await flush();
+    pastGit();
     expect(container.querySelector("[data-test=server-warning]")?.textContent).toBe(warning);
   });
 
@@ -382,6 +402,8 @@ describe("server feature", () => {
     expect(startArg.port).toBe(8443);
     expect(startArg.bind).toBe("127.0.0.1");
     expect(startArg.address).toBe("127.0.0.1:8443");
+    expect(container.querySelector("[data-test=server-step-git]")).not.toBeNull();
+    pastGit();
     const install = container.querySelector<HTMLButtonElement>(
       "[data-test=server-agent-install-claude]",
     )!;
@@ -451,6 +473,7 @@ describe("server feature", () => {
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-next]")!.click());
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-start]")!.click());
     await flush();
+    pastGit();
     act(() =>
       container.querySelector<HTMLButtonElement>("[data-test=server-agents-next]")!.click(),
     );
@@ -993,6 +1016,7 @@ describe("server feature", () => {
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-next]")!.click());
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-start]")!.click());
     await flush();
+    pastGit();
     act(() =>
       container.querySelector<HTMLButtonElement>("[data-test=server-agents-next]")!.click(),
     );
@@ -1071,6 +1095,7 @@ describe("server feature", () => {
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-next]")!.click());
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-start]")!.click());
     await flush();
+    pastGit();
     const install = container.querySelector<HTMLButtonElement>(
       "[data-test=server-agent-install-claude]",
     )!;
@@ -1507,6 +1532,52 @@ describe("server feature", () => {
     expect(ipc.hostInfo).toHaveBeenCalledWith("h1");
     expect(ipc.dockerInfo).not.toHaveBeenCalled();
     expect(ipc.startAndPair).not.toHaveBeenCalled();
+  });
+
+  it("opens the Git of a configured host from its row, and reads the row's line again after it", async () => {
+    await showHost();
+    expect(at("[data-server-git=h1]")!.textContent).toContain("Git: Not set up");
+    await click("[data-server-git-open=h1]");
+    expect(at("[data-test=server-step-git]")).not.toBeNull();
+    expect(ipc.startAndPair).not.toHaveBeenCalled();
+    ipc.gitView.mockResolvedValue({ status: { kind: "private" }, unpublished: [] });
+    act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    await flush();
+    expect(at("[data-server-git=h1]")!.textContent).toContain("Git: Versions stay on this server");
+  });
+
+  it("names the deploy keys that a removed server leaves on its forge", async () => {
+    await showHost();
+    act(() => root.render(<></>));
+    ipc.hostsList.mockResolvedValue([STUDIO, { ...STUDIO, id: "h2", name: "Attic" }]);
+    render(<ServerSection />);
+    await flush();
+    const line = "Delete the deploy key “Writer: Studio” on GitHub";
+    const other = "Delete the deploy key “Writer: Attic” on GitHub";
+    for (const [id, said, key] of [
+      ["h1", line, "ssh-ed25519 A"],
+      ["h2", other, "ssh-ed25519 B"],
+    ]) {
+      const keysLeft = [{ line: said, page: null, public: key }];
+      ipc.removeHost.mockResolvedValue({ end: "removed", keysLeft });
+      await click(`[data-server-remove-menu=${id}]`);
+      await click(`[data-server-remove=${id}]`);
+    }
+    // the first server's stays beside the second's
+    expect(at("[data-server-keys-left]")!.textContent).toContain(line);
+    expect(at("[data-server-keys-left]")!.textContent).toContain(other);
+    act(() => at("[data-server-keys-left] > button")!.click());
+    expect(at("[data-server-keys-left]")).toBeNull();
+    expect(ipc.gitKeysLeft).toHaveBeenLastCalledWith(["ssh-ed25519 A", "ssh-ed25519 B"]);
+  });
+
+  it("names them again when Settings is opened later, until they are dismissed", async () => {
+    const line = "Delete the deploy key “Writer: Studio” on GitHub";
+    ipc.gitKeysLeft.mockResolvedValue([{ line, page: null, public: "ssh-ed25519 A" }]);
+    render(<ServerSection />);
+    await flush();
+    expect(ipc.gitKeysLeft.mock.calls).toEqual([[[]]]);
+    expect(at("[data-server-keys-left]")!.textContent).toContain(line);
   });
 
   it("opens the gateway of a configured host from its row", async () => {

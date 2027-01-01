@@ -342,7 +342,9 @@ Planned, not built. A "Clone from Git…" button on the welcome screen and the p
 
 On a headless host (`writer serve`) the feature runs with the same engine, cadence, messages and merge, set up over the control channel. Where its repository is, how its `git` child is hardened, the clone and the control commands are [Server mode](server-mode-spec.md) §5.5 and §4.3. What differs from a desktop for this spec:
 
-- Nothing is set up by itself when a vault opens: `git.setup` does it, once.
+- Nothing is set up by itself when a vault opens: `git.setup` does it, once. The desktop sends it from the Git step of Settings > Server ([Server mode](server-mode-spec.md) §5.2): the same repository as the desktop's vault, over SSH with a deploy key or over `https` with a token. The desktop's own login never goes to the server.
+- SSH uses the server's own key and the host keys the user accepted, never the machine's `~/.ssh` (§5.5).
+- Before its first sync a new way in is checked: one read, and one write that changes nothing (`git push --dry-run`). A key that cannot write says so there, not at the first push.
 - "Not set up" means that the host's private repository is not there. The managed block of `.gitignore` says nothing about it (on a desktop it does).
 - `writer git:sync` and `git:resolve` as an agent's tools run in the host: there is no window to ask. `git_resolve` settles a conflict that no merge view can.
 

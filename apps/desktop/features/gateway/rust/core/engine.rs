@@ -5200,6 +5200,19 @@ impl Engine {
         self.queue_text(&turn.room_id, &body, hook);
     }
 
+    /// A line that belongs to no chat, for everyone allowed who has a control room.
+    pub fn tell_control_rooms(&mut self, text: &str) {
+        let rooms: Vec<String> = self
+            .config
+            .allowlist
+            .iter()
+            .filter_map(|user| self.state.control_room_of(user).map(str::to_string))
+            .collect();
+        for room in rooms {
+            self.queue_deliver(&room, text);
+        }
+    }
+
     // ---- archive/delete reconciliation -------------------------------------------------
 
     /// Reconcile every bound chat with its note: an archived note makes the room post

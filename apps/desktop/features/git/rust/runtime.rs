@@ -10,6 +10,7 @@ use crate::agent::api::{
     Baseline, FileChange, FileChangeKind, TurnBaseline, TurnFinished, TurnStarted,
     BASELINE_MAX_BYTES,
 };
+use crate::control::protocol::HostGitStep;
 use crate::features::{lifecycle, Host};
 use crate::git::api::{SyncAttention, SyncState, SYNC_ATTENTION};
 use crate::git::scheduler::{Action, AgentTurn, Cadence, SyncTimer};
@@ -128,8 +129,19 @@ pub struct SyncRecord {
     pub pulled: usize,
     /// The last failure, `None` when the last sync went through.
     pub failure: Option<SyncFailure>,
-    /// The remote refused the login there is, or there is none: true until a sync goes through.
-    pub needs_login: bool,
+    /// What the user has to put right before the next sync can.
+    pub needs: Needs,
+    /// What a headless host does right now.
+    pub step: Option<HostGitStep>,
+}
+
+/// What a sync found missing of the remote: true until one goes through.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Needs {
+    /// The remote refused the login there is, or there is none.
+    pub login: bool,
+    /// Its host showed another key than the accepted one.
+    pub host_key: bool,
 }
 
 /// A failed sync: one line for the status and the sanitized git output for "Details".
@@ -212,6 +224,7 @@ pub struct Vaults {
 struct Attention {
     conflicts: ToldOnce,
     login: ToldOnce,
+    host_key: ToldOnce,
     clear: ToldOnce,
 }
 
@@ -220,15 +233,16 @@ impl Default for Attention {
         Attention {
             conflicts: ToldOnce::new(),
             login: ToldOnce::new(),
+            host_key: ToldOnce::new(),
             clear: ToldOnce::new(),
         }
     }
 }
 
 /// Tells who asked to know (`git.sync-attention`) what the vault at `root` needs of the user after a
-/// sync: `needs_login` as the sync found it, the conflicts as they stand. Said once when it begins
-/// and once when all of it is over.
-pub(super) fn attend(host: &dyn Host, v: &Vaults, root: &Path, needs_login: bool) {
+/// sync: `needs` as the sync found it, the conflicts as they stand. Said once when it begins and once
+/// when all of it is over.
+pub(super) fn attend(host: &dyn Host, v: &Vaults, root: &Path, needs: Needs) {
     let count = git::conflicts::paths(root).map_or(0, |files| files.len());
     let mut states = Vec::new();
     for (holds, told, state) in [
@@ -237,9 +251,14 @@ pub(super) fn attend(host: &dyn Host, v: &Vaults, root: &Path, needs_login: bool
             &v.attention.conflicts,
             SyncState::Conflicts { count },
         ),
-        (needs_login, &v.attention.login, SyncState::NeedsLogin),
+        (needs.login, &v.attention.login, SyncState::NeedsLogin),
         (
-            count == 0 && !needs_login,
+            needs.host_key,
+            &v.attention.host_key,
+            SyncState::HostKeyChanged,
+        ),
+        (
+            count == 0 && needs == Needs::default(),
             &v.attention.clear,
             SyncState::Clear,
         ),
@@ -523,13 +542,20 @@ impl Vaults {
     pub(super) fn start_clean(&self, label: &str) {
         self.with(label, |v| {
             v.record.failure = None;
-            v.record.needs_login = false;
+            v.record.needs = Needs::default();
         });
+    }
+
+    /// Says what a headless host does now, for the desktop that watches it.
+    pub(super) fn step(&self, host: &dyn Host, label: &str, step: HostGitStep) {
+        self.with(label, |v| v.record.step = Some(step));
+        announce_changed(host, label);
     }
 
     pub(crate) fn end_sync(&self, label: &str, update: impl FnOnce(&mut SyncRecord)) {
         self.with(label, |v| {
             v.record.syncing = false;
+            v.record.step = None;
             update(&mut v.record);
         });
     }

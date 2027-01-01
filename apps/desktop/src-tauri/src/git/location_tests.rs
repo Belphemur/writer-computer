@@ -353,8 +353,7 @@ fn only_the_location_spells_the_git_dir() {
             r#"rel == ".git" || rel.starts_with(".git/")"#,
             "a vault path the cadence does not count",
         ),
-        ("transport.rs", r#"_with(".git")"#, "the end of a URL"),
-        ("transport.rs", r#"_matches(".git")"#, "the end of a URL"),
+        ("remote_url.rs", "const SUFFIX", "the end of a URL"),
     ];
     let src = Path::new(env!("CARGO_MANIFEST_DIR"));
     let mut used = std::collections::BTreeSet::new();
