@@ -42,6 +42,11 @@ pub struct SecretDecl {
 pub struct SecretValue(String);
 
 impl SecretValue {
+    /// A secret that this process made or was given, before or beside the store.
+    pub fn new(value: String) -> Self {
+        Self(value)
+    }
+
     /// The value, for the one place that needs it (the request that uses the key).
     pub fn expose(&self) -> &str {
         &self.0

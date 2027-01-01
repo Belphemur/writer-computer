@@ -106,7 +106,11 @@ pub(super) fn waits(root: &Path) -> bool {
 
 /// What `git.setup` asks for beyond a name: `None` when it says nothing of the remote. Everything is
 /// checked, nothing is written.
-pub(super) fn way(root: &Path, args: &GitSetupArgs) -> Result<Option<Way>, IpcError> {
+pub(super) fn way(
+    host: &dyn Host,
+    root: &Path,
+    args: &GitSetupArgs,
+) -> Result<Option<Way>, IpcError> {
     let given = args.url.as_deref().map(str::trim).filter(|u| !u.is_empty());
     let asks =
         given.is_some() || args.auth.is_some() || args.token_for_url || !args.host_keys.is_empty();
@@ -130,12 +134,10 @@ pub(super) fn way(root: &Path, args: &GitSetupArgs) -> Result<Option<Way>, IpcEr
         (_, false) => return Err(refused("A deploy key needs a git@ address")),
         (GitAuth::DeployKey, true) => Some(known.deploy_key_for(&url).map_err(told)?),
         (GitAuth::MountedKey, true) => {
-            let ready = known.keys.contains_key(&Slot::Mounted) && ssh::mounted(root).is_some();
-            Some(
-                ready
-                    .then_some(Slot::Mounted)
-                    .ok_or_else(|| refused(ssh::NO_KEY_FILE))?,
-            )
+            ssh::check_mounted(root, sync::agents_confined(host)).map_err(told)?;
+            let read = known.keys.contains_key(&Slot::Mounted);
+            let slot = read.then_some(Slot::Mounted);
+            Some(slot.ok_or_else(|| refused(ssh::NO_KEY_FILE))?)
         }
     };
     let same = |r: RemoteUrl| r.scheme == Scheme::Ssh && r.repo_id() == url.repo_id();
@@ -332,7 +334,7 @@ fn settle(host: &dyn Host, root: &Path) -> Result<(), TransportError> {
         return Ok(());
     }
     let new = stored(host, secret(Slot::Next))?.ok_or_else(not_kept)?;
-    save(host, Slot::Made, new.expose())?;
+    save(host, Slot::Made, &new)?;
     Known::update(root, |k| {
         if let Some(next) = k.keys.remove(&Slot::Next) {
             k.keys.insert(Slot::Made, next);
@@ -362,8 +364,8 @@ fn secret(slot: Slot) -> &'static str {
     slot.secret().unwrap_or_default()
 }
 
-fn save(host: &dyn Host, slot: Slot, key: &str) -> Result<(), TransportError> {
-    secrets::set_with(store(host)?, runtime::ID, secret(slot), key).map_err(|_| not_kept())
+fn save(host: &dyn Host, slot: Slot, key: &secrets::SecretValue) -> Result<(), TransportError> {
+    secrets::set_with(store(host)?, runtime::ID, secret(slot), key.expose()).map_err(|_| not_kept())
 }
 
 fn drop_secret(host: &dyn Host, slot: Slot) {
@@ -407,8 +409,8 @@ pub(super) fn prepare(host: &dyn Host, args: &GitSshPrepareArgs) -> Result<(), I
     if !ssh::ready(&exec, &root) {
         return Err(not_now(ssh::NO_SSH));
     }
-    if args.key == GitKeySource::Mounted && ssh::mounted(&root).is_none() {
-        return Err(refused(ssh::NO_KEY_FILE));
+    if args.key == GitKeySource::Mounted {
+        ssh::check_mounted(&root, sync::agents_confined(host)).map_err(told)?;
     }
     if !v.begin_sync(&label) {
         return Err(not_now(Skip::Busy.line()));
@@ -472,7 +474,7 @@ fn prepare_now(
         GitKeySource::Made => match to_make(&known, url, new) {
             None => None,
             Some(slot) => {
-                let (private, public) = ssh::make_key(exec, root)?;
+                let (private, public) = ssh::make_key()?;
                 save(host, slot, &private)?;
                 log::info!(target: "git", "git: a deploy key was made");
                 Some((slot, key(public)))

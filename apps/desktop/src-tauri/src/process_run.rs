@@ -25,6 +25,37 @@ pub(crate) fn answer_limit(limit: Duration) -> Duration {
     }
 }
 
+/// `cmd`, and what it starts, inherits the open file `fd`, which is close-on-exec for every other
+/// child. The caller keeps it open until `cmd` has been spawned.
+#[cfg(unix)]
+pub(crate) fn inherit(cmd: &mut Command, fd: std::os::fd::RawFd) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: one `fcntl(2)` between fork and exec. It changes the child's own table only.
+    unsafe {
+        cmd.pre_exec(move || match libc::fcntl(fd, libc::F_SETFD, 0) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+}
+
+/// A crash of `cmd`, or of what it starts, writes no memory to a file.
+#[cfg(unix)]
+pub(crate) fn no_core_dump(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    let none = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: one `setrlimit(2)` between fork and exec, of the child itself.
+    unsafe {
+        cmd.pre_exec(move || match libc::setrlimit(libc::RLIMIT_CORE, &none) {
+            -1 => Err(std::io::Error::last_os_error()),
+            _ => Ok(()),
+        });
+    }
+}
+
 /// Per-stream output cap when the caller names none.
 pub const DEFAULT_MAX_OUT: u64 = 4 << 20;
 

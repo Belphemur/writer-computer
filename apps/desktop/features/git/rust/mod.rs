@@ -109,6 +109,12 @@ impl Feature for Git {
     }
 
     fn start(&self, host: &dyn Host, scope: &FeatureScope) -> Result<(), String> {
+        if host
+            .features()
+            .is_some_and(|f| f.host_kind == crate::features::HostKind::Host)
+        {
+            crate::git::ssh::remove_left_keys();
+        }
         // the Git feature answers which notes a sync could not settle, for the stamp keys' owner
         // (`note_stamp::provide_conflicts`); retracted when the feature stops
         crate::note_stamp::provide_conflicts(Some(crate::git::conflicts::is_conflicted));
