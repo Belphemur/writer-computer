@@ -1099,7 +1099,7 @@ fn user_value(text: &str, files: &[FilePart]) -> Value {
                 FileKind::Image => "image",
                 FileKind::Document => "document",
             };
-            json!({"type":block,"source":{"type":"base64","media_type":f.media_type,"data":f.data}})
+            json!({"type":block,"source":{"type":"base64","media_type":f.media_type,"data":&*f.data}})
         })
         .collect();
     content.push(json!({"type":"text","text":text}));
@@ -1510,6 +1510,9 @@ fn model_row(row: &Value) -> Option<AgentModel> {
         description: text("description"),
         supports_effort: row["supportsEffort"].as_bool().unwrap_or(false),
         effort_levels,
+        // the list does not say
+        images: None,
+        pdfs: None,
         id,
     })
 }

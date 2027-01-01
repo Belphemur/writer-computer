@@ -2,19 +2,18 @@
 // approval card and the secret-entry window. The Rust side says the same to the model
 // (`never_sees!`), and a test pins the two together.
 
+import vaultWrite from "@shared/vault-write-copy.json";
+
 /** The promise, in these words wherever a value is asked for or a secret is used. */
 export const NEVER_SEES = "The agent never sees this value. Only Writer stores it.";
 
 /** Under "Allow for this chat" on the shell route only: what the allowance reaches there (ADR
  *  2026-12-02, addendum D7). A skill's card says it with `shared/skill-allow-notes.json`. */
-export const SHELL_CHAT_NOTE =
-  "Programs the agent's shell starts in this chat can use these secrets too.";
+export const SHELL_CHAT_NOTE: string = vaultWrite.shellChatNote;
 
 /** Under the rows of the folders a run is granted (ADR 2026-12-04): what a grant gives the script. */
 export const FOLDERS_KEYS =
   "The script can read every file in these folders, keys included; Writer can't hide them from its output.";
-
-import vaultWrite from "@shared/vault-write-copy.json";
 
 /** The row of a run that reads the whole vault and can send data out, and its words (ADR
  *  2026-12-11, 6; `shared/vault-write-copy.json`, read by `grants.rs` and `secret_confirm.rs`). */

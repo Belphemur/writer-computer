@@ -35,6 +35,7 @@ A backend kills a tool call after its own limit: Claude's Bash tool stops at 120
 
 - The call answers "still waiting for the user" and tells the agent to wait. It must not retry and must not end the task as done. The card stays, pinned at the bottom of the chat pane until it is answered.
 - When the user answers later, Writer does the action anyway, then hands the agent the outcome as a note that continues the chat. The note carries the run's output, the written skill or the refusal. It never says "approved, run it again".
+- **A card has no time limit of its own.** It ends with an answer, Stop, the end of its chat or a restart. Stop closes every open card of the chat; a feature with cards of its own drops them on the point `agent.cards-stopped`.
 - If the call is gone while an approved run still goes on, the run is stopped with it (its token fires), and a stopped run writes nothing: the token is looked at before the "Keep these changes?" ask and again right before the copy-back. The `LateRun` guard (`ipc::card_wait`) tells the chat once, through `CardNote::RunLost`, so the loss is never silent. It is a fallback to keep rare: the agent must check before running the command again.
 - A run that goes on after its call (`finish_later`) is one of the chat's runs in flight (`agent::live_runs`): Stop stops it even when the turn is over, and a chat has at most 4 runs in flight, python and skill runs together. The fifth is refused by name, with no card and no question.
 - What the agent hears of a late run is one neutral text (`ipc::late_run_note`, `LateWhy`): it claims no approval, says the true reason the run goes on after the call, and a stopped run says nothing.
@@ -56,7 +57,18 @@ A backend kills a tool call after its own limit: Claude's Bash tool stops at 120
 
   Each is confirmed through the native dialog (`ConfirmPort`), because a webview plugin can press a card but can't press the dialog. They're stored in Writer's keychain document, never in a file the agent can write.
 
+  A chat on a server has no dialog there. In its Matrix room the user's reaction is the confirmation (`secret_confirm::AnsweredByUser`, for answers that came from a room or a paired desktop only). The desktop that follows the chat asks in its own native dialog before it sends the answer.
+
 - **Texts are short and say what happens next.** For example "Waiting for your approval in Writer", "Refused by the user: don't retry", "Approved: here is the output". They're the same strings on every route, kept in one place and covered by a test.
+
+## A card in a server's chat
+
+The same card is shown in the chat's Matrix room and on the desktop that follows it, by code that never learns what raised it (`agent/cards.rs`).
+
+- **One registry.** A new kind of card is a row of `CARD_KINDS`: the event that opens it, the one that closes it, what it shows (`CardView`) and how its answer is given. A feature's own card answers the points `agent.card-view` and `agent.card-answer` instead.
+- **One answer path.** Every answer from a place goes through `AgentSessions::answer_card`, which claims the card first. The first answer acts, the second hears "Already answered".
+- **The view says all of it.** What the user must read to decide is in the blocks, whole, with hidden characters marked; the agent's own words are in `AgentSays`. A secret's value is in none of them.
+- **An answer the card does not offer is refused.** A room or a pane shows the offers as they are and adds none.
 
 ## Tests every card needs
 
@@ -64,6 +76,7 @@ A backend kills a tool call after its own limit: Claude's Bash tool stops at 120
 - An answer after the wait reaches the agent as a note carrying the outcome, and the action is done exactly once.
 - No route returns before the answer, and the agent's repeat of the same call does not open a second card.
 - A chat that ends while waiting releases the call with `CHAT_ENDED_TEXT`.
+- On a server: each offer of the card gives its result from the room and from the desktop, and of two answers one acts (`agent/runner_card_tests.rs`).
 
 ## Red flags in a review
 

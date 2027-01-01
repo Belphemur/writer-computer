@@ -10,7 +10,6 @@
 use super::fake_server_tests::FakeServer;
 use super::opencode_api::MIN_VERSION;
 use crate::agent::cli_launcher::{self, LAUNCHER_NAME};
-use crate::agent::events::SecretOutcome;
 use crate::cli::{Env, Outcome, EXIT_FAIL, EXIT_OK};
 use crate::config::ConfigValue;
 use crate::features::gateway::core::agent::{AgentOpen, AgentPort};
@@ -597,7 +596,6 @@ fn the_writer_of_the_plugin() {
 #[test]
 fn each_chat_bound_tool_answers_the_plugin_once() {
     let (s, program) = served(true);
-    s.set("agent.python.network", ConfigValue::Bool(true));
     s.set(
         "agent.skills.auto-create",
         ConfigValue::String("automatic".into()),
@@ -610,7 +608,7 @@ fn each_chat_bound_tool_answers_the_plugin_once() {
     std::fs::write(tidy.join("scripts/run.py"), "print('tidied', 6 * 7)\n").unwrap();
     let host = s.host.clone_host();
     crate::features::approve_skill_for_tests(&host, &s.root, ".agents/skills/tidy");
-    let (gateway, (chat, said), env, server) = chatting(&s, &program);
+    let (gateway, (chat, _said), env, server) = chatting(&s, &program);
     let Some(plugin) = Plugin::of(&s, &env) else {
         return;
     };
@@ -644,7 +642,7 @@ fn each_chat_bound_tool_answers_the_plugin_once() {
             "water",
         ),
         ("list_secrets", json!({}), ""),
-        // the room is asked, and the call waits for its answer
+        // the user is asked, and the call waits for the answer
         (
             "ask_user_for_secret",
             json!({"name": "GARDEN_KEY", "reason": "to read the garden"}),
@@ -673,22 +671,14 @@ fn each_chat_bound_tool_answers_the_plugin_once() {
         }
         steps.push(step(tool, &format!("call_{tool}"), input.clone()));
     }
-    // an online run needs the user's approval in every mode, and no card of a run is shown here yet
-    let online = json!({"code": "print(1)", "online": true});
-    for event in called("writer_run_python", "call_online", &online) {
-        server.emit(&event);
-    }
-    steps.push(step("run_python", "call_online", online));
     let answers = std::thread::scope(|scope| {
         scope.spawn(|| {
-            let asked = || {
-                let said = said.lock();
-                let request = said.iter().find_map(|n| n.split_once("SecretRequest"))?;
-                request.1.split('"').nth(1).map(String::from)
-            };
-            wait_for("the room is asked for the secret", || asked().is_some());
-            let (id, saved) = (asked().unwrap(), SecretOutcome::Saved);
-            gateway.finish_secret_row(&chat, &id, "GARDEN_KEY", saved)
+            wait_for("the card for the secret", || {
+                !s.sessions().open_cards(SERVE_LABEL, &chat).is_empty()
+            });
+            // stored from a paired desktop, which ends the card
+            let put = json!({"name": "GARDEN_KEY", "value": "long-enough-value-1"});
+            s.control("secrets.put", put).unwrap();
         });
         plugin.run(&s, &program, &steps)
     });
@@ -698,11 +688,6 @@ fn each_chat_bound_tool_answers_the_plugin_once() {
             .unwrap_or_else(|| panic!("{tool}: {answer}"));
         assert!(said.contains(want), "{tool}: {answer}");
     }
-    let online = answers.last().unwrap()["error"].as_str().unwrap();
-    assert!(
-        !scripts || online.contains(crate::ipc::NO_CARDS_TEXT),
-        "{online}"
-    );
     assert!(s
         .read(".agents/skills/water/SKILL.md")
         .contains("Water twice."));
@@ -762,6 +747,132 @@ fn each_chat_bound_tool_answers_the_plugin_once() {
     std::fs::write(key, "another-chats-key").unwrap();
     let answers = plugin.run(&s, &program, &[step("temp_list", "call_key", json!({}))]);
     assert!(answers[0]["error"].is_string(), "{answers:?}");
+    gateway.shutdown();
+}
+
+/// What the desktop asks about a script, a server asks too, in auto mode as well: the call opens its
+/// card and waits, a yes runs the script in that same call, the stricter yes runs it with less, and a
+/// no is the end of it. Nothing runs before the answer.
+#[test]
+fn a_run_that_needs_the_user_waits_for_its_card_and_answers_in_the_same_call() {
+    use crate::agent::cards::{CardChoice, CardReply};
+    use crate::pysandbox::Mode;
+    let (s, program) = served(true);
+    if crate::pysandbox::mode_of_host(&s.data) != Mode::Online {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "scripts do not run online here"
+        );
+        eprintln!("skipped: scripts do not run online here");
+        return;
+    }
+    s.set("agent.permission-mode", ConfigValue::String("auto".into()));
+    s.set("agent.python.network", ConfigValue::Bool(true));
+    let store = s.host.secrets().unwrap();
+    store.user_set("GARDEN_KEY", "long-enough-value-1").unwrap();
+    let agent = &crate::pysandbox::secrets::CONSUMER;
+    store.set_access("GARDEN_KEY", agent, true).unwrap();
+    let tidy = s.root.join(".agents/skills/tidy");
+    std::fs::create_dir_all(tidy.join("scripts")).unwrap();
+    let text =
+        "---\nname: tidy\ndescription: Tidies a note when asked.\n---\nRun scripts/run.py.\n";
+    std::fs::write(tidy.join("SKILL.md"), text).unwrap();
+    std::fs::write(tidy.join("scripts/run.py"), "print('tidied', 6 * 7)\n").unwrap();
+    // a folder a script may write to once its card says yes, with no choice of its own first
+    let garden = s.host.spawn_identity().unwrap().home.join(".kube/cache");
+    std::fs::create_dir_all(&garden).unwrap();
+    std::fs::write(garden.join("beds.txt"), "three beds").unwrap();
+    let garden = garden.canonicalize().unwrap();
+    let writes = |name: &str| {
+        let code = format!(
+            "import os\nhere = {:?}\nsaid = open(os.path.join(here, 'beds.txt')).read()\ntry:\n    open(os.path.join(here, {name:?}), 'w').write('x')\n    said += ', wrote'\nexcept OSError:\n    said += ', kept'\nprint(said)\n",
+            garden.display().to_string()
+        );
+        json!({"code": code, "files": "~/.kube/cache rw"})
+    };
+    let online = |n: u32| json!({"code": format!("print('sum', 40 + {n})"), "online": true});
+    let secret = "import os\nprint('got', len(os.environ['GARDEN_KEY']))\n";
+    let (yes, no) = (CardChoice::Yes, CardChoice::No);
+    // each call, its card, the answer to it, and what the call says then
+    let calls = [
+        (
+            "run_python",
+            online(1),
+            "uses the network",
+            no,
+            "don't retry it",
+        ),
+        ("run_python", online(2), "uses the network", yes, "sum 42"),
+        (
+            "run_python",
+            writes("strict.txt"),
+            "reads folders",
+            CardChoice::YesStricter,
+            "three beds, kept",
+        ),
+        (
+            "run_python",
+            writes("new.txt"),
+            "reads folders",
+            yes,
+            "three beds, wrote",
+        ),
+        (
+            "run_python",
+            json!({"code": secret, "secrets": "GARDEN_KEY"}),
+            "uses GARDEN_KEY",
+            yes,
+            "got 19",
+        ),
+        (
+            "skill_run",
+            json!({"skill": "tidy", "script": "scripts/run.py"}),
+            "Run of skill tidy",
+            yes,
+            "tidied 42",
+        ),
+    ];
+    let (gateway, (chat, _said), env, server) = chatting(&s, &program);
+    let Some(plugin) = Plugin::of(&s, &env) else {
+        return;
+    };
+    let mut steps = Vec::new();
+    for (n, (tool, input, ..)) in calls.iter().enumerate() {
+        let id = format!("call_{n}");
+        for event in called(&format!("writer_{tool}"), &id, input) {
+            server.emit(&event);
+        }
+        steps.push(step(tool, &id, input.clone()));
+    }
+    let sessions = s.sessions();
+    let answers = std::thread::scope(|scope| {
+        scope.spawn(|| {
+            let mut before = String::new();
+            for (_, _, title, choice, _) in &calls {
+                let open = || sessions.open_cards(SERVE_LABEL, &chat);
+                let next = || open().into_iter().map(|(_, c)| c).find(|c| c.id != before);
+                wait_for(title, || next().is_some());
+                let card = next().unwrap();
+                assert!(card.view.title.contains(title), "{}", card.view.title);
+                assert_eq!(open().len(), 1, "one card at a time");
+                if *title == "reads folders" {
+                    assert!(!garden.join("new.txt").exists(), "nothing ran yet");
+                }
+                let reply = CardReply::Chose(*choice);
+                let args = json!({"chatId": chat, "cardId": card.id, "reply": reply});
+                s.control("chat.card.answer", args).unwrap();
+                before = card.id;
+            }
+        });
+        plugin.run(&s, &program, &steps)
+    });
+    for ((tool, _, title, choice, want), answer) in calls.iter().zip(&answers) {
+        let said = answer.to_string();
+        assert!(said.contains(want), "{tool}, {title}, {choice:?}: {answer}");
+        assert_eq!(answer["ok"].is_string(), *choice != no, "{answer}");
+    }
+    assert!(garden.join("new.txt").exists() && !garden.join("strict.txt").exists());
+    assert!(sessions.open_cards(SERVE_LABEL, &chat).is_empty());
     gateway.shutdown();
 }
 
@@ -1046,4 +1157,150 @@ fn the_gate_of_its_shell_answers_as_the_host_does() {
             assert_eq!(answer["kind"], "allow");
         }
     }
+}
+
+/// A picture goes to OpenCode as a `data:` file of the prompt; a model whose list names no images
+/// refuses it before anything is written or asked.
+#[test]
+fn a_picture_reaches_opencode_unless_its_model_reads_none() {
+    use crate::agent::files::{FileKind, FileRefused, NewFile};
+    use crate::agent::host_chats::{HostMessage, SendRefused};
+    use crate::serve::agent_host_tests::send_to;
+
+    let (s, program) = served(false);
+    let serving = program.serve();
+    let gateway = gateway(&s);
+    let listed = gateway.fetch_models("opencode").unwrap();
+    let (_env, server) = serving.join().unwrap();
+    let that = |reads| listed.iter().find(|m| m.images == Some(reads)).unwrap();
+    let chats = gateway.running().unwrap();
+    let send = |model: &str| {
+        let chat = host_chat(&s, Some(model));
+        let message = HostMessage {
+            files: vec![NewFile {
+                name: "a.png".into(),
+                bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+            }],
+            ..HostMessage::text("look at this")
+        };
+        send_to(&chats, &chat, None, message)
+    };
+    let blind = that(false);
+    let why = FileRefused::CannotRead {
+        model: blind.label.clone(),
+        kind: FileKind::Image,
+    };
+    assert_eq!(send(&blind.id), Err(SendRefused::File(why)));
+    assert!(server.prompts().is_empty());
+    assert!(!s.root.join(".writer/chats/assets").exists());
+
+    send(&that(true).id).unwrap();
+    wait_for("the prompt arrives", || !server.prompts().is_empty());
+    let prompt = server.prompts().remove(0);
+    assert!(
+        prompt.contains("data:image/png;base64,iVBORw0KGgo="),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("assets/a.png (image, also attached"),
+        "{prompt}"
+    );
+    gateway.shutdown();
+}
+
+/// A server with no list of models yet: the question before a file is fetched starts nothing.
+#[test]
+fn asking_whether_a_chat_takes_a_picture_starts_nothing() {
+    use crate::agent::files::FileKind;
+    let (s, program) = served(true);
+    let gateway = gateway(&s);
+    let chats = gateway.running().unwrap();
+    for model in [None, Some("fake/some-model")] {
+        let chat = host_chat(&s, model);
+        assert_eq!(chats.takes_files(&chat, &[FileKind::Image]), Ok(()));
+    }
+    assert!(!program.was_started());
+    gateway.shutdown();
+}
+
+fn host_chat(s: &Served, model: Option<&str>) -> crate::agent::host_chats::HostChat {
+    crate::agent::host_chats::HostChat {
+        backend: Some("opencode".into()),
+        model: model.map(str::to_string),
+        ..crate::serve::agent_host_tests::chat_of(s)
+    }
+}
+
+/// OpenCode swaps a picture its model does not read for a note to the model. When the kept list does
+/// not say what models read (an earlier version's, or none), the program is asked once it runs, and
+/// the first picture is refused, not lost.
+#[test]
+fn a_first_picture_is_refused_when_only_the_running_program_knows_its_model_reads_none() {
+    use crate::agent::host_chats::{HostMessage, SendRefused};
+    use crate::agent::{files::NewFile, model_cache};
+    use crate::serve::agent_host_tests::send_to;
+
+    let (s, program) = served(false);
+    let serving = program.serve();
+    let gateway = gateway(&s);
+    let listed = gateway.fetch_models("opencode").unwrap();
+    let (_env, server) = serving.join().unwrap();
+    let chats = gateway.running().unwrap();
+    let blind = listed.iter().find(|m| m.images == Some(false)).unwrap();
+    // with no model chosen the chat runs on the first that is on: this one
+    let others = listed.iter().filter(|m| m.id != blind.id);
+    s.set(
+        "agent.opencode.disabled-models",
+        ConfigValue::List(others.map(|m| m.id.clone()).collect()),
+    );
+    let old = || {
+        let mut rows = listed.clone();
+        for row in &mut rows {
+            (row.images, row.pdfs) = (None, None);
+        }
+        model_cache::write(&s.data, "opencode", &rows).unwrap();
+        model_cache::tests_support::make_old(&s.data, "opencode");
+        assert!(!model_cache::is_current(&s.data, "opencode"));
+    };
+    let none = || model_cache::tests_support::forget(&s.data, "opencode");
+    let picture = || HostMessage {
+        files: vec![NewFile {
+            name: "a.png".into(),
+            bytes: b"\x89PNG\r\n\x1a\n".to_vec(),
+        }],
+        ..HostMessage::text("look at this")
+    };
+    let nothing_left = |chat_id: &str| {
+        chats.flush(chat_id).unwrap();
+        let (_, note) = crate::agent::chat_store::load(&s.root, chat_id).unwrap();
+        assert!(!note.contains("look at this"), "{note}");
+        let assets = std::fs::read_dir(s.root.join(".writer/chats/assets"));
+        assert_eq!(assets.map(|d| d.count()).unwrap_or(0), 0);
+    };
+    for (forget, model) in [
+        (&old as &dyn Fn(), Some(blind.id.as_str())),
+        (&none, Some(blind.id.as_str())),
+        (&none, None),
+    ] {
+        forget();
+        let chat = host_chat(&s, model);
+        let sent = send_to(&chats, &chat, None, picture());
+        assert!(
+            matches!(sent, Err(SendRefused::File(_))),
+            "{model:?} {sent:?}"
+        );
+        nothing_left(&chat.chat_id);
+        assert!(model_cache::is_current(&s.data, "opencode"));
+        // the chat goes on, and its running program is asked before the note has the next one
+        send_to(&chats, &chat, None, HostMessage::text("only words")).unwrap();
+        forget();
+        let sent = send_to(&chats, &chat, None, picture());
+        assert!(
+            matches!(sent, Err(SendRefused::File(_))),
+            "{model:?} {sent:?}"
+        );
+        nothing_left(&chat.chat_id);
+    }
+    assert!(server.prompts().iter().all(|p| !p.contains("data:")));
+    gateway.shutdown();
 }

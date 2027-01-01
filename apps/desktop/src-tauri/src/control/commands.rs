@@ -16,10 +16,11 @@
 use super::devices;
 use super::identity;
 use super::protocol::{
-    ChatActionArgs, ChatActionReply, ChatReadArgs, ChatReadReply, ConfigSet, ConfigView,
-    ControlArgs, FollowSnapshot, FollowSubscribeArgs, FollowUnsubscribeArgs, GatewayFlowArgs,
-    GitSetupArgs, HostGitStatus, OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs,
-    OwnershipTakeCancelArgs, OwnershipTakeCancelReply, OwnershipTakeReply,
+    ChatActionArgs, ChatActionReply, ChatCardAnswerArgs, ChatCardAnswerReply, ChatCardArgs,
+    ChatCardReply, ChatReadArgs, ChatReadReply, ConfigSet, ConfigView, ControlArgs, FollowSnapshot,
+    FollowSubscribeArgs, FollowUnsubscribeArgs, GatewayFlowArgs, GitSetupArgs, HostGitStatus,
+    OwnershipGiveArgs, OwnershipGiveReply, OwnershipTakeArgs, OwnershipTakeCancelArgs,
+    OwnershipTakeCancelReply, OwnershipTakeReply,
 };
 use crate::ipc::host::{BoxFuture, Host as IpcHost};
 use crate::ipc::protocol::{ErrorCode, IpcError};
@@ -286,7 +287,7 @@ pub struct NoArgs {}
 pub struct EmptyReply {}
 
 /// The command table, one place every control command is listed.
-static TABLE: [&'static dyn Endpoint; 32] = [
+static TABLE: [&'static dyn Endpoint; 34] = [
     &HOST_INFO,
     &HOST_ACCEPT,
     &VAULT_INFO,
@@ -316,6 +317,8 @@ static TABLE: [&'static dyn Endpoint; 32] = [
     &FOLLOW_UNSUBSCRIBE,
     &CHAT_READ,
     &CHAT_ACTION,
+    &CHAT_CARD_VIEW,
+    &CHAT_CARD_ANSWER,
     &OWNERSHIP_TAKE,
     &OWNERSHIP_TAKE_CANCEL,
     &OWNERSHIP_GIVE,
@@ -1725,6 +1728,10 @@ fn bound_follow_snapshot(mut snapshot: FollowSnapshot) -> Result<FollowSnapshot,
     if lo == 0 {
         snapshot.events.clear();
         if !fits(&snapshot) {
+            // only questions beyond any use are this long; the stream cannot wait for them
+            snapshot.open_cards = None;
+        }
+        if !fits(&snapshot) {
             return Err(IpcError::new(
                 ErrorCode::TooLarge,
                 "the follow snapshot is too large",
@@ -1806,6 +1813,14 @@ impl Rpc for FollowSubscribeCmd {
                     let last = events.last().map(|e| e.seq).unwrap_or(after);
                     (events, last)
                 };
+                let open_cards = sessions
+                    .map(|s| {
+                        s.open_cards(crate::serve::SERVE_LABEL, &chat_id)
+                            .into_iter()
+                            .map(|(event, _)| crate::agent::cards::listed_opening(event))
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 bound_follow_snapshot(FollowSnapshot {
                     chat_id,
                     owner_device_id: host_device,
@@ -1817,6 +1832,7 @@ impl Rpc for FollowSubscribeCmd {
                     events,
                     resync,
                     stream,
+                    open_cards: Some(open_cards),
                 })
             })
             .await
@@ -1935,6 +1951,9 @@ impl Rpc for ChatActionCmd {
     ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
         Box::pin(async move {
             use crate::agent::chat_store::ChatAction;
+            if args.action == "stop" {
+                return stop_chat(&ctx, args.chat_id).await;
+            }
             let action = match args.action.as_str() {
                 "rename" => ChatAction::Rename,
                 "pin" => ChatAction::Pin,
@@ -1993,8 +2012,143 @@ impl Rpc for ChatActionCmd {
     }
 }
 
+/// `chat.action` "stop": the chat's running turn ends, and every card it waits on closes. A chat
+/// with nothing to stop is left as it is.
+async fn stop_chat(ctx: &Call, chat_id: String) -> Result<ChatActionReply, IpcError> {
+    let data_dir = call_data_dir(ctx)?;
+    let root = call_vault_root(ctx)?;
+    let feature_host = ctx.host.feature_host();
+    blocking(move || {
+        let host_device = host_device_id(&data_dir)?;
+        let (summary, _) = load_host_owned_chat(&root, &chat_id, &host_device)?;
+        let chats = feature_host
+            .and_then(|host| host.features())
+            .and_then(|features| crate::features::host_chats(&features));
+        if let Some(chats) = chats {
+            chats
+                .stop_turn(crate::serve::SERVE_LABEL, &chat_id)
+                .map_err(|_| {
+                    IpcError::new(ErrorCode::Unavailable, "The turn could not be stopped.")
+                })?;
+        }
+        Ok(ChatActionReply {
+            summary: Some(summary),
+        })
+    })
+    .await
+}
+
 static CHAT_ACTION: Adapted<ChatActionCmd> = Adapted::new(
     ChatActionCmd,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+/// The chats of this host, for a command about one of their cards.
+fn card_sessions(
+    ctx: &Call,
+) -> Result<std::sync::Arc<crate::agent::session::AgentSessions>, IpcError> {
+    ctx.host.control_chat_sessions().ok_or_else(card_answered)
+}
+
+fn card_answered() -> IpcError {
+    IpcError::new(ErrorCode::Conflict, crate::agent::cards::ALREADY_ANSWERED)
+}
+
+pub struct ChatCardViewCmd;
+
+impl Rpc for ChatCardViewCmd {
+    type Args = ChatCardArgs;
+    type Reply = ChatCardReply;
+
+    fn name(&self) -> &'static str {
+        "chat.card.view"
+    }
+
+    fn call(
+        &self,
+        ctx: Call,
+        args: ChatCardArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let sessions = card_sessions(&ctx)?;
+            blocking(move || {
+                let view =
+                    sessions.card_view(crate::serve::SERVE_LABEL, &args.chat_id, &args.card_id);
+                Ok(ChatCardReply { view })
+            })
+            .await
+        })
+    }
+}
+
+static CHAT_CARD_VIEW: Adapted<ChatCardViewCmd> = Adapted::new(
+    ChatCardViewCmd,
+    CommandDescriptor {
+        vault: VaultRule::MustBeOpen,
+        timeout: DEFAULT_CALL_TIMEOUT,
+        feature: None,
+        tools: &[],
+    },
+);
+
+pub struct ChatCardAnswerCmd;
+
+impl Rpc for ChatCardAnswerCmd {
+    type Args = ChatCardAnswerArgs;
+    type Reply = ChatCardAnswerReply;
+
+    fn name(&self) -> &'static str {
+        "chat.card.answer"
+    }
+
+    /// The desktop is told what became of its answer by the chat's events, like every other place:
+    /// one whose connection is lost here loses nothing.
+    fn call(
+        &self,
+        ctx: Call,
+        args: ChatCardAnswerArgs,
+    ) -> BoxFuture<'static, Result<Self::Reply, IpcError>> {
+        Box::pin(async move {
+            let data_dir = call_data_dir(&ctx)?;
+            let device = call_device_id(&ctx);
+            let sessions = card_sessions(&ctx)?;
+            blocking(move || {
+                if sessions.by_chat(&args.chat_id).is_none() {
+                    return Err(card_answered());
+                }
+                let place = crate::agent::cards::CardPlace::Device {
+                    name: super::devices::name_of(&data_dir, &device),
+                };
+                sessions
+                    .answer_card(
+                        crate::serve::SERVE_LABEL,
+                        &args.chat_id,
+                        &args.card_id,
+                        &args.reply,
+                        place,
+                    )
+                    .map(|end| ChatCardAnswerReply { end })
+                    .map_err(|e| {
+                        if e.0 == crate::agent::cards::ALREADY_ANSWERED {
+                            return card_answered();
+                        }
+                        // why is the host's to know: it can name a file
+                        log::warn!(target: "control", "control: a card's answer could not be carried out");
+                        IpcError::new(ErrorCode::Unavailable, "That could not be done. Try again.")
+                    })
+            })
+            .await
+        })
+    }
+}
+
+static CHAT_CARD_ANSWER: Adapted<ChatCardAnswerCmd> = Adapted::new(
+    ChatCardAnswerCmd,
     CommandDescriptor {
         vault: VaultRule::MustBeOpen,
         timeout: DEFAULT_CALL_TIMEOUT,

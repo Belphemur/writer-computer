@@ -11,10 +11,20 @@ import { PermissionCard } from "./permission-card";
 import { SecretCard } from "./secret-card";
 import { SecretRunCard } from "./secret-run-card";
 import { ChatAllowanceLine } from "./chat-allowance-line";
+import { RemoteCards } from "./remote-cards";
 
-/** Between the transcript and the composer: the permission card (first request, "+N more"),
- *  then the queued-message chip. Precedes the composer in DOM order (spec 3.7). */
+/** Between the transcript and the composer: the open cards of the chat, its own or those of the
+ *  server that runs it. Precedes the composer in DOM order (spec 3.7). */
 export function PinnedStack({ chat, queued }: { chat: Chat; queued: QueuedMessage | undefined }) {
+  return chat.ownershipRefused ? (
+    <RemoteCards chat={chat} />
+  ) : (
+    <OwnStack chat={chat} queued={queued} />
+  );
+}
+
+/** The permission card (first request, "+N more"), then the queued-message chip. */
+function OwnStack({ chat, queued }: { chat: Chat; queued: QueuedMessage | undefined }) {
   const [first, ...rest] = chat.pendingPermissions;
   const secret = chat.secretRequest;
   const secretRun = chat.secretRun;

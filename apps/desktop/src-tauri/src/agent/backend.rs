@@ -45,6 +45,10 @@ pub struct AgentModel {
     pub supports_effort: bool,
     /// The levels it takes, in the program's order (empty when it does not say).
     pub effort_levels: Vec<String>,
+    /// Does the model read images, and PDFs? `None`: the program does not say. What a "no" means is
+    /// `files::refuse_unreadable`.
+    pub images: Option<bool>,
+    pub pdfs: Option<bool>,
 }
 
 /// The model of `models` that `name` asks for: the listed id itself, else the alias the program
@@ -58,6 +62,12 @@ pub fn model_named<'a>(models: &'a [AgentModel], name: &str) -> Option<&'a Agent
             .iter()
             .find(|m| m.id != "default" && m.resolves_to.as_deref() == Some(bare))
     })
+}
+
+/// The model of `models` a chat runs on: `running` can carry its effort level (`<id>#<level>`).
+pub fn model_running<'a>(models: &'a [AgentModel], running: &str) -> Option<&'a AgentModel> {
+    model_named(models, running)
+        .or_else(|| model_named(models, running.split_once('#').map(|(id, _)| id)?))
 }
 
 /// `id` without a trailing `[…]` mark.
@@ -247,6 +257,13 @@ pub trait BackendOps: Send + Sync {
     /// from it is asked at each use ([`BackendOps::refuse_model`]).
     fn models(&self, _ctx: &ModelsCtx<'_>) -> Result<Vec<AgentModel>, ModelsFailure> {
         Err(ModelsFailure::NotListed)
+    }
+
+    /// Whether [`BackendOps::models`] says what each model reads, and the program itself does not say
+    /// so of a file its model does not take (it goes on without it): a list that does not have it yet
+    /// is then asked for again before a chat sends a file. Default: no, the provider's error shows.
+    fn models_say_what_they_read(&self) -> bool {
+        false
     }
 
     /// Why a chat of the window `label` may not run on the model `id` (the user switched it off);
@@ -485,6 +502,8 @@ mod tests {
                 description: None,
                 supports_effort: false,
                 effort_levels: Vec::new(),
+                images: None,
+                pdfs: None,
             })
             .collect();
         for case in vectors["cases"].as_array().unwrap() {
@@ -647,7 +666,10 @@ mod tests {
             ClaudeOps.models(&ctx_of(&Spawner::detached(), &program)),
             Err(ModelsFailure::Failed)
         );
-        assert!(began.elapsed() < crate::test_script::PATIENCE);
+        // (`Failed` is also what a program that could not start gives, at once)
+        let took = began.elapsed();
+        assert!(took >= MODELS_TIMEOUT, "it never started: {took:?}");
+        assert!(took < crate::test_script::PATIENCE);
         let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
         let alive = std::process::Command::new("kill")
             .args(["-0", pid.trim()])

@@ -984,6 +984,17 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             (parsed.online(), parsed.timeout())
         }
     };
+    // no answer of the user makes this machine's sandbox run online: refused before a card (the
+    // setting is theirs to turn on, so the card says that one)
+    if let Some(why) = online
+        .then(|| crate::pysandbox::app_run::online_blocked_note(true))
+        .flatten()
+    {
+        return Err(format!(
+            "`{}` uses the network, so it was not run. {why}",
+            skill.name
+        ));
+    }
     // ADR 2026-12-11, 6: a vault ` rw` line of the skill counts for nothing where scripts get a
     // copy-on-write vault (the folders above already left it out), and a run that can send data out
     // says it reads the whole vault, in the card, the digest and the remembered approval
@@ -4832,6 +4843,24 @@ mod tests {
                 .any(crate::pysandbox::grants::is_whole_vault),
             "the card says it reads the whole vault"
         );
+    }
+
+    /// On a server whose sandbox runs offline only, approving an online skill could run nothing: it
+    /// is refused with the reason and no card. An offline one is asked as ever.
+    #[test]
+    fn where_scripts_run_offline_only_an_online_skill_is_refused_with_no_card() {
+        let f = Fixture::new();
+        skill_with_script(&f, "net", ONLINE, "print(1)\n");
+        skill_with_script(&f, "local", "", "print(1)\n");
+        let server = tempfile::tempdir().unwrap();
+        let _server = crate::settings_snapshot::ChildGuard::of_server(
+            server.path(),
+            crate::pysandbox::Mode::OfflineOnly("the reason".into()),
+        );
+        let refused = handle_run(&f.env(false), &f.root, run_args("net"));
+        let why = refused.err().expect("no card");
+        assert!(why.contains("`net`") && why.contains("the reason"), "{why}");
+        assert!(run_needs_card(&f, "local").is_some());
     }
 
     /// A run that can send the vault out is remembered for the project like any guarded

@@ -427,16 +427,33 @@ fn turn(role: chat_store::Role, text: &str) -> Turn {
     }
 }
 
+/// A message that was never sent is no part of the transcript: with nothing else there is none.
+#[test]
+fn unsent_messages_alone_are_nothing_to_summarize() {
+    let mut unsent = turn(chat_store::Role::User, "Never sent.");
+    unsent.unsent = true;
+    unsent.images = Some(vec!["a.png".into()]);
+    let notes = Notes::default();
+    assert!(build_prompt("Title", &[unsent.clone()], &notes, None).is_none());
+    let mut sent = turn(chat_store::Role::User, "");
+    sent.images = Some(vec!["Projects/Demo/pics/a.png".into()]);
+    let p = build_prompt("Title", &[unsent, sent], &notes, Some("Projects/Demo")).unwrap();
+    assert!(
+        p.contains("(attached: pics/a.png)") && !p.contains("Never sent."),
+        "{p}"
+    );
+}
+
 #[test]
 fn note_whitespace_set_covers_prompt_and_handoff_text() {
     let notes = Notes::default();
     let feff_only = vec![turn(chat_store::Role::User, "\u{FEFF}")];
-    assert!(build_prompt("Title", &feff_only, &notes).is_none());
+    assert!(build_prompt("Title", &feff_only, &notes, None).is_none());
     let mixed = vec![
         turn(chat_store::Role::User, "Hello\u{FEFF}world"),
         turn(chat_store::Role::Assistant, "Reply\u{FEFF}"),
     ];
-    let p = build_prompt("Title", &mixed, &notes).unwrap();
+    let p = build_prompt("Title", &mixed, &notes, None).unwrap();
     assert!(p.contains("Assistant: Reply\n"), "{p}");
     assert!(!p.contains("Reply\u{FEFF}"), "{p}");
     assert_eq!(handoff_summary("Goal.\u{FEFF}", &notes), "Goal.");

@@ -1214,13 +1214,6 @@ fn gateway_host_only_fragment_schema_defaults_and_bounds_are_contract_pinned() {
         "no gateway key leaks into the desktop schema"
     );
     let host = crate::config::settings_schema_with(HostKind::Host);
-    let timeout = host
-        .iter()
-        .find(|d| d.key == "gateway.approval-timeout")
-        .expect("host schema carries the gateway timeout");
-    assert_eq!(timeout.default, ConfigValue::Number(300.0));
-    assert_eq!(timeout.min, Some(10.0));
-    assert_eq!(timeout.max, Some(3600.0));
     let approvals = host
         .iter()
         .find(|d| d.key == "gateway.command-approvals")
@@ -1232,10 +1225,6 @@ fn gateway_host_only_fragment_schema_defaults_and_bounds_are_contract_pinned() {
     assert_eq!(
         settings.get_global_or_default("gateway.command-approvals"),
         Some(&ConfigValue::Bool(false))
-    );
-    assert_eq!(
-        settings.get_global_or_default("gateway.approval-timeout"),
-        Some(&ConfigValue::Number(300.0))
     );
 
     let data = tempfile::tempdir().unwrap();

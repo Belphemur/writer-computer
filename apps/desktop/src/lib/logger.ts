@@ -57,6 +57,16 @@ export function describeError(e: unknown): { message: string; stack?: string } {
   }
 }
 
+/** The agent's commands: `agent_send`, `plugin:agent|agent_send`. */
+const AGENT_COMMAND = /(?:^|\|)agent_/;
+
+/** Why a command failed, for the log. The agent's say it in a sentence for the user, which can name a
+ *  file or a model: only what kind of error it was. */
+function commandError(cmd: string, err: unknown): string {
+  if (!AGENT_COMMAND.test(cmd)) return describeError(err).message;
+  return err instanceof Error ? err.name : typeof err;
+}
+
 /** `console.error(...args)` as one message: errors by name and message, objects as capped JSON. */
 export function formatConsoleArgs(args: readonly unknown[]): { message: string; stack?: string } {
   let stack: string | undefined;
@@ -289,7 +299,7 @@ export function installGlobalLogging(
           const p = origInvoke.call(internals, cmd, args, options);
           if (cmd === "log_event") return p;
           return p.catch((err: unknown) => {
-            log.warn("ipc", `command ${cmd} failed: ${describeError(err).message}`, {
+            log.warn("ipc", `command ${cmd} failed: ${commandError(cmd, err)}`, {
               phase: cmd,
             });
             throw err;

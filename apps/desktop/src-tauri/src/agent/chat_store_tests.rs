@@ -402,6 +402,235 @@ fn delete_removes_the_note() {
     ));
 }
 
+const ASSETS: &str = ".writer/chats/assets";
+
+/// A note of `id` whose first message carries the files at `paths` (vault-relative).
+fn note_with_files(id: &str, project: Option<&str>, paths: &[&str]) -> String {
+    let embeds: String = paths.iter().map(|p| format!("![[{p}]]\n")).collect();
+    let text = note(id, project, "With files", 1)
+        .replacen(
+            "\"at\":1794906725123}",
+            &format!("\"at\":1794906725123,\"images\":{}}}", json!(paths)),
+            1,
+        )
+        .replacen("\nSummarise", &format!("\n{embeds}\nSummarise"), 1);
+    let turns = parse_note(&text).unwrap().1.turns;
+    assert_eq!(turns[0].images.as_ref().unwrap(), paths);
+    text
+}
+
+fn put(root: &Path, rel: &str) -> PathBuf {
+    let at = root.join(rel);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    std::fs::write(&at, "x").unwrap();
+    at
+}
+
+fn delete(root: &Path, id: &str) {
+    action(root, id, ChatAction::Delete, None, true).unwrap();
+}
+
+/// A deleted chat takes the files only it names. One of the vault that was attached where it is, one
+/// a branched chat names too and one no note names stay.
+#[test]
+fn delete_takes_the_chats_own_files_and_no_other() {
+    let (_d, root) = vault();
+    let own = put(&root, &format!("{ASSETS}/own.png"));
+    let shared = put(&root, &format!("{ASSETS}/shared.pdf"));
+    let unnamed = put(&root, &format!("{ASSETS}/unnamed.png"));
+    let photo = put(&root, "Photos/map.png");
+    let outside = put(&root, ".writer/other.png");
+    let named = [
+        format!("{ASSETS}/own.png"),
+        format!("{ASSETS}/shared.pdf"),
+        "Photos/map.png".into(),
+        ".writer/other.png".into(),
+        "../../out.png".into(),
+        format!("{ASSETS}/gone.png"),
+    ];
+    let named: Vec<&str> = named.iter().map(String::as_str).collect();
+    save(&root, ID, &note_with_files(ID, None, &named), None).unwrap();
+    let branch = note_with_files(ID2, Some("Projects/Demo"), &named[1..2]);
+    save(&root, ID2, &branch, None).unwrap();
+    delete(&root, ID);
+    assert!(!own.exists());
+    for kept in [&shared, &unnamed, &photo, &outside] {
+        assert!(kept.exists(), "{}", kept.display());
+    }
+    // the last chat that names it takes it, from another chat's folder too
+    delete(&root, ID2);
+    assert!(!shared.exists() && photo.exists());
+}
+
+/// A name the note cannot hold as it is: JSON writes its quote another way, the embed its bracket.
+#[cfg(unix)]
+#[test]
+fn delete_keeps_a_shared_file_whose_name_is_written_another_way() {
+    let (_d, root) = vault();
+    let rel = format!("{ASSETS}/say \"hi\" [1].png");
+    let shared = put(&root, &rel);
+    let text = note_with_files(ID, None, &[&rel]);
+    save(&root, ID, &text, None).unwrap();
+    let encoded = rel
+        .replace('"', "%22")
+        .replace('[', "%5B")
+        .replace(']', "%5D");
+    let branch = note_with_files(ID2, None, &[&rel]);
+    let branch = branch.replace(&format!("![[{rel}]]"), &format!("![](<{encoded}>)"));
+    assert!(!branch.contains("say \"hi\""));
+    save(&root, ID2, &branch, None).unwrap();
+    delete(&root, ID);
+    assert!(shared.exists());
+    delete(&root, ID2);
+    assert!(!shared.exists());
+}
+
+/// Another chat that cannot be read may name the files: they stay.
+#[cfg(unix)]
+#[test]
+fn delete_keeps_the_files_while_another_chat_cannot_be_read() {
+    let (_d, root) = vault();
+    let rel = format!("{ASSETS}/own.png");
+    let own = put(&root, &rel);
+    save(&root, ID, &note_with_files(ID, None, &[&rel]), None).unwrap();
+    // no text a note can hold
+    let other = root.join(".writer/chats/other.md");
+    std::fs::write(&other, b"\xff\xfe\xff").unwrap();
+    delete(&root, ID);
+    assert!(own.exists());
+    std::fs::remove_file(other).unwrap();
+    save(&root, ID2, &note_with_files(ID2, None, &[&rel]), None).unwrap();
+    delete(&root, ID2);
+    assert!(!own.exists(), "it was only the note that could not be read");
+}
+
+/// A chat with `own.png`, and the vault file `rel` with `text` in it: is the file there once the chat
+/// is deleted?
+fn stays_named_by(rel: &str, text: &str) -> bool {
+    let (_d, root) = vault();
+    let file = format!("{ASSETS}/own (1).png");
+    let own = put(&root, &file);
+    save(&root, ID, &note_with_files(ID, None, &[&file]), None).unwrap();
+    std::fs::write(put(&root, rel), text).unwrap();
+    delete(&root, ID);
+    own.exists()
+}
+
+/// A picture of a chat that was embedded in a note is the note's too.
+#[test]
+fn delete_keeps_a_file_a_note_of_the_vault_names() {
+    for (rel, text) in [
+        ("Garden.md", "# Beds\n![[own (1).png]]\n"),
+        (
+            "Plans/Deep/Garden.md",
+            "![[.writer/chats/assets/OWN (1).png|200]]",
+        ),
+        (
+            "Garden.md",
+            "![bed](.writer/chats/assets/own%20%281%29.png)",
+        ),
+        (
+            "Garden.md",
+            "![bed](<.writer/chats/assets/own \\(1\\).png>)",
+        ),
+        ("Beds.base", "views:\n  - image: own (1).png\n"),
+        (
+            "Beds.canvas",
+            r#"{"nodes":[{"type":"file","file":".writer/chats/assets/own (1).png"}]}"#,
+        ),
+    ] {
+        assert!(stays_named_by(rel, text), "{rel}: {text}");
+    }
+    assert!(!stays_named_by("Garden.md", "# Beds\nown (2).png"));
+    // a note that cannot be read may name it
+    let (_d, root) = vault();
+    let file = format!("{ASSETS}/own.png");
+    let own = put(&root, &file);
+    save(&root, ID, &note_with_files(ID, None, &[&file]), None).unwrap();
+    let garden = root.join("Garden.md");
+    std::fs::write(&garden, b"\xff\xfe\xff").unwrap();
+    delete(&root, ID);
+    assert!(own.exists());
+    // the embed is gone: the next chat that names the file takes it
+    std::fs::write(&garden, "# Beds\n![[own.png]]").unwrap();
+    save(&root, ID2, &note_with_files(ID2, None, &[&file]), None).unwrap();
+    delete(&root, ID2);
+    assert!(own.exists());
+    std::fs::write(&garden, "# Beds").unwrap();
+    save(&root, ID, &note_with_files(ID, None, &[&file]), None).unwrap();
+    delete(&root, ID);
+    assert!(!own.exists());
+}
+
+/// Another chat sent a message with the file, and its note is not saved yet.
+#[test]
+fn delete_keeps_a_file_another_chat_has_just_sent() {
+    let (_d, root) = vault();
+    let file = format!("{ASSETS}/own.png");
+    let own = put(&root, &file);
+    save(&root, ID, &note_with_files(ID, None, &[&file]), None).unwrap();
+    // the chat itself sent it as well: that is no other chat
+    attached(&root, ID, [file.as_str()].into_iter());
+    attached(&root, ID2, [file.as_str()].into_iter());
+    delete(&root, ID);
+    assert!(own.exists());
+    save(&root, ID2, &note_with_files(ID2, None, &[&file]), None).unwrap();
+    delete(&root, ID2);
+    assert!(!own.exists());
+}
+
+/// Another chat links to the file only in its text, written the way a link encodes it.
+#[test]
+fn delete_keeps_a_file_another_chat_links_to_encoded() {
+    let (_d, root) = vault();
+    let file = format!("{ASSETS}/Été à la mer.png");
+    let shared = put(&root, &file);
+    save(&root, ID, &note_with_files(ID, None, &[&file]), None).unwrap();
+    let link = "[it](.writer/chats/assets/%C3%89t%C3%A9%20%C3%A0%20la%20mer.png)";
+    let other =
+        note(ID2, None, "Links", 1).replacen("\nSummarise", &format!("\n{link}\nSummarise"), 1);
+    assert!(other.contains(link));
+    save(&root, ID2, &other, None).unwrap();
+    delete(&root, ID);
+    assert!(shared.exists());
+}
+
+/// The vault is not looked through under the lock every save of a chat waits for.
+#[test]
+fn delete_takes_the_files_after_other_chats_can_be_saved() {
+    struct Saves(PathBuf);
+    impl Writes for Saves {
+        fn wrote(&self, path: &Path) {
+            if path.ends_with("own.png") {
+                save(&self.0, ID2, &note(ID2, None, "Other", 1), None).unwrap();
+            }
+        }
+    }
+    let (_d, root) = vault();
+    let file = format!("{ASSETS}/own.png");
+    let own = put(&root, &file);
+    save(&root, ID, &note_with_files(ID, None, &[&file]), None).unwrap();
+    let expected = current_writer(&root, ID).unwrap();
+    let on_write = Saves(root.clone());
+    let delete = ChatAction::Delete;
+    action_with(&root, ID, delete, None, true, &expected, None, &on_write).unwrap();
+    assert!(!own.exists() && load(&root, ID2).is_ok());
+}
+
+/// A file a link stands for is not the chat's to delete.
+#[cfg(unix)]
+#[test]
+fn delete_follows_no_link_to_a_file() {
+    let (_d, root) = vault();
+    let photo = put(&root, "Photos/map.png");
+    let rel = format!("{ASSETS}/link.png");
+    std::fs::create_dir_all(root.join(ASSETS)).unwrap();
+    std::os::unix::fs::symlink(&photo, root.join(&rel)).unwrap();
+    save(&root, ID, &note_with_files(ID, None, &[&rel]), None).unwrap();
+    delete(&root, ID);
+    assert!(photo.exists());
+}
+
 #[test]
 fn rename_validates_the_title() {
     let (_d, root) = vault();
@@ -643,7 +872,7 @@ fn the_replay_seed_leaves_out_a_message_the_backend_never_took() {
 fn replay_seed_matches_the_shared_goldens_generated_by_the_ts_twin() {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../tests/fixtures/agent-chat-notes/replay-seed");
-    for name in ["unsent", "branched"] {
+    for name in ["unsent", "branched", "attached", "attached-in-project"] {
         let md = std::fs::read_to_string(dir.join(format!("{name}.md")))
             .unwrap_or_else(|e| panic!("{name}.md: {e}"));
         let expected =
@@ -1171,13 +1400,13 @@ fn a_replay_of_turns_up_to_a_message_is_capped_like_the_resume_replay() {
     let up = turns_through(&md, Some("m-user-1")).unwrap();
     assert_eq!((all.len(), up.len()), (2, 1));
     assert!(turns_through(&md, Some("nope")).is_none());
-    let seed = replay_of(&up, 8_000, "intro");
+    let seed = replay_of(&up, 8_000, "intro", None);
     assert!(seed.text.starts_with("intro") && seed.text.contains("User: Summarise"));
     assert!(!seed.text.contains("Assistant:"));
     // the one cap: the resume replay is the same function over every turn
     assert_eq!(
         replay_seed(&md, 8_000),
-        replay_of(&all, 8_000, replay_intro())
+        replay_of(&all, 8_000, replay_intro(), None)
     );
 }
 

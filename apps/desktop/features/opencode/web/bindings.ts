@@ -15,7 +15,7 @@ export const commands = {
 	/**
 	 * The models of the server, live, with provider names, prices and capabilities. The first answer
 	 * after a start can be empty (the server settles its providers a moment later), so it asks again
-	 * for a few seconds before it gives an empty list.
+	 * for a few seconds before it gives an empty list. What it gives is kept (`driver::models_kept`).
 	 */
 	opencodeModels: (options?: InvokeOptions) => __TAURI_INVOKE<OpencodeModel[]>("plugin:opencode|opencode_models", undefined, options),
 	/**
@@ -119,9 +119,10 @@ export type OpencodeModel = {
 	outputCost?: number | null,
 	/**  Costs nothing to use: both prices are zero. */
 	free: boolean,
-	/**  Takes images, PDFs and calls tools, as the server says. */
-	image: boolean,
-	pdf: boolean,
+	/**  Takes images and PDFs, as the server says (`None`: it does not say). */
+	image?: boolean | null,
+	pdf?: boolean | null,
+	/**  Calls tools. */
 	tools: boolean,
 	/**  Has effort levels (variants). */
 	reasoning: boolean,

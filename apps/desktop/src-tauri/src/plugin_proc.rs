@@ -1500,7 +1500,6 @@ mod tests {
 
     #[test]
     fn the_full_consent_log_redacts_every_field_and_keeps_env_name_shape() {
-        crate::logging::test_logger();
         let r = ConsentRequest {
             plugin_id: "ghp_PLUGINSENTINEL1234567890".into(),
             vault: PathBuf::from("/v"),
@@ -1510,12 +1509,11 @@ mod tests {
             env_keys: vec!["sk-ENVSENTINEL12345678".into(), "PLAIN_KEY".into()],
             inherit_env: true,
         };
-        r.log_full();
-        let line = crate::logging::test_records()
-            .into_iter()
-            .rev()
-            .find(|l| l.contains("plugin spawn consent requested"))
-            .expect("the consent line was logged");
+        let lines = crate::logging::test_records_of(|| r.log_full());
+        let [line] = lines.as_slice() else {
+            panic!("one consent line: {lines:?}");
+        };
+        assert!(line.contains("plugin spawn consent requested"));
         for sentinel in [
             "PLUGINSENTINEL",
             "PROGRAMSENTINEL",

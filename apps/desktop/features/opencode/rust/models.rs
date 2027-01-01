@@ -25,9 +25,10 @@ pub struct OpencodeModel {
     pub output_cost: Option<f64>,
     /// Costs nothing to use: both prices are zero.
     pub free: bool,
-    /// Takes images, PDFs and calls tools, as the server says.
-    pub image: bool,
-    pub pdf: bool,
+    /// Takes images and PDFs, as the server says (`None`: it does not say).
+    pub image: Option<bool>,
+    pub pdf: Option<bool>,
+    /// Calls tools.
     pub tools: bool,
     /// Has effort levels (variants).
     pub reasoning: bool,
@@ -125,7 +126,7 @@ pub fn from_replies(models: &Value, providers: &Value) -> Vec<OpencodeModel> {
             let accepts = |kind: &str| {
                 m["capabilities"]["input"]
                     .as_array()
-                    .is_some_and(|a| a.iter().any(|v| v == kind))
+                    .map(|a| a.iter().any(|v| v == kind))
             };
             let variants: Vec<String> = m["variants"]
                 .as_array()
@@ -306,7 +307,8 @@ mod tests {
             (sonnet.input_cost, sonnet.output_cost),
             (Some(2.0), Some(10.0))
         );
-        assert!(sonnet.image && sonnet.pdf && sonnet.tools && sonnet.reasoning && !sonnet.free);
+        assert_eq!((sonnet.image, sonnet.pdf), (Some(true), Some(true)));
+        assert!(sonnet.tools && sonnet.reasoning && !sonnet.free);
         assert_eq!(sonnet.variants, ["low", "medium", "high", "xhigh", "max"]);
         assert_eq!(sonnet.context, Some(1_000_000.0));
         // a context tier does not change the price shown: the first tier is the short context's
@@ -323,6 +325,27 @@ mod tests {
         let plain = rows.iter().find(|m| m.id == "opencode/big-pickle").unwrap();
         assert!(plain.free && !plain.reasoning && plain.variants.is_empty());
         assert!(rows.iter().filter(|m| m.free).count() > 3);
+    }
+
+    /// A list without a kind is a "no"; no list is "the server does not say".
+    #[test]
+    fn a_model_reads_what_its_input_list_names_and_no_list_is_unknown() {
+        let model = |id: &str, capabilities: Value| json!({"id": id, "providerID": "p", "name": id, "capabilities": capabilities});
+        let models = json!({"data": [
+            model("a", json!({"input": ["text", "image"]})),
+            model("b", json!({"input": ["text"]})),
+            model("c", json!({"tools": true})),
+        ]});
+        let rows = from_replies(&models, &json!([]));
+        let reads: Vec<_> = rows.iter().map(|m| (m.image, m.pdf)).collect();
+        assert_eq!(
+            reads,
+            [
+                (Some(true), Some(false)),
+                (Some(false), Some(false)),
+                (None, None)
+            ]
+        );
     }
 
     #[test]

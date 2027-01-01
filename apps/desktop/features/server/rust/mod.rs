@@ -10,6 +10,7 @@ mod commands;
 pub(crate) mod connection;
 pub(crate) mod connections;
 pub(crate) mod control;
+mod followed_cards;
 mod login;
 mod questions;
 mod remote_setup;

@@ -1,7 +1,6 @@
 //! Gateway policy: allowlist/pairing rules, sender and device attribution, thresholds
 //! (SPECs/server-mode-spec.md §6.2–§6.3, §6.7). Pure data; the engine enforces it.
 
-use crate::agent::events::PermissionDecision;
 use crate::features::gateway::core::config::GatewayConfig;
 use std::collections::HashMap;
 use std::path::Path;
@@ -29,16 +28,6 @@ pub fn sender_allowed(
     verified: bool,
 ) -> bool {
     config.allowed(sender) && device.is_some_and(|d| !d.trim().is_empty()) && verified
-}
-
-/// What a verified reaction means on an approval card.
-pub fn approval_reaction(key: &str) -> Option<PermissionDecision> {
-    // an emoji may carry the presentation selector: it looks the same to the user
-    match key.strip_suffix('\u{fe0f}').unwrap_or(key) {
-        "✅" => Some(PermissionDecision::Allow),
-        "❌" => Some(PermissionDecision::Deny),
-        _ => None,
-    }
 }
 
 /// Is `code` the shape of a pairing code: 8 characters of base32 (A-Z, 2-7)?
@@ -201,24 +190,6 @@ mod tests {
         assert!(!sender_allowed(&c, "@a:m", None, true));
         assert!(!sender_allowed(&c, "@a:m", Some(""), true));
         assert!(!sender_allowed(&c, "@a:m", Some("DEV"), false));
-    }
-
-    #[test]
-    fn reactions_map_to_allow_deny_and_ignore_the_rest() {
-        assert_eq!(approval_reaction("✅"), Some(PermissionDecision::Allow));
-        assert_eq!(approval_reaction("❌"), Some(PermissionDecision::Deny));
-        assert_eq!(approval_reaction("👍"), None);
-        // the emoji presentation selector is stripped once, and nothing else is accepted
-        assert_eq!(
-            approval_reaction("\u{2705}\u{fe0f}"),
-            Some(PermissionDecision::Allow)
-        );
-        assert_eq!(
-            approval_reaction("\u{274c}\u{fe0f}"),
-            Some(PermissionDecision::Deny)
-        );
-        assert_eq!(approval_reaction("\u{2705}\u{fe0f}\u{fe0f}"), None);
-        assert_eq!(approval_reaction("\u{fe0f}"), None);
     }
 
     #[test]

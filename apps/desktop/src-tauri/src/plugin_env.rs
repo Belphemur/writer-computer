@@ -1327,7 +1327,6 @@ mod tests {
 
     #[test]
     fn open_target_is_confined_and_never_launches() {
-        use std::os::unix::fs::PermissionsExt;
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let vault = base.join("vault");
@@ -1338,9 +1337,7 @@ mod tests {
         }
         std::fs::write(vault.join("AGENTS.md"), "x").unwrap();
         std::fs::write(vault.join("run.sh"), "x").unwrap();
-        std::fs::write(vault.join("bin"), "x").unwrap();
-        std::fs::set_permissions(vault.join("bin"), std::fs::Permissions::from_mode(0o755))
-            .unwrap();
+        crate::test_script::write_executable(&vault.join("bin"), "x");
         std::fs::write(outside.join("a.md"), "x").unwrap();
         std::os::unix::fs::symlink(&outside, vault.join("escape")).unwrap();
         let homes = vec![home.clone()];

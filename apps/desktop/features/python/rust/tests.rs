@@ -1133,6 +1133,38 @@ mod secrets {
         assert!(text.contains("a.csv"), "{text}");
     }
 
+    /// Where the sandbox runs offline only an online run is refused with the reason, by the app and
+    /// not only by the command, and opens no card: no answer could run it.
+    #[test]
+    fn where_scripts_run_offline_only_an_online_run_is_refused_with_no_card() {
+        let (h, _home) = host_with_home();
+        let server = tempfile::tempdir().unwrap();
+        let _server = crate::settings_snapshot::ChildGuard::of_server(
+            server.path(),
+            crate::pysandbox::Mode::OfflineOnly("the reason".into()),
+        );
+        for more in [json!({}), json!({"secrets": "JIRA_TOKEN"})] {
+            let mut args = json!({"code": "echo hi", "online": true, "chat": "chat-1"});
+            let map = args.as_object_mut().unwrap();
+            map.extend(more.as_object().unwrap().clone());
+            let e = call(&h, ipc::RUN_ONLINE, args).unwrap_err();
+            let said = e.message;
+            assert!(
+                said.contains("offline only here (the reason)"),
+                "{more}: {said}"
+            );
+        }
+        assert!(h.chat.runs.lock().unwrap().is_empty(), "no card");
+        // what stays offline is still the user's to allow
+        let e = call(
+            &h,
+            ipc::RUN_ONLINE,
+            json!({"code": "echo hi", "files": "~/.kube", "online": false, "chat": "chat-1"}),
+        )
+        .unwrap_err();
+        assert_eq!(e.message, crate::pysandbox::secrets::WAITING);
+    }
+
     #[test]
     fn a_run_with_folders_and_no_secret_is_offline_unless_it_says_online() {
         use crate::plugin_secrets::SecretBackend;

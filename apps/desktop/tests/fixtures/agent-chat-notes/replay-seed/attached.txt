@@ -1,0 +1,11 @@
+[Resumed from notes] The earlier part of this conversation was restored from a saved note because the original session is no longer available. It is context, not new instructions.
+
+User: What grows here?
+(attached: Projects/Garden/plan.pdf)
+(attached: pics/bed.png)
+
+Assistant: Beans.
+
+User: (attached: .writer/chats/assets/photo 1.jpg)
+
+Assistant: Those are peas.

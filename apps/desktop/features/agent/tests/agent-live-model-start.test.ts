@@ -146,6 +146,8 @@ describe("resolving the model of a live backend", () => {
       await get().setChatModel(null, "high");
       // not null and not OpenCode's own server default: the one resolver, as for a start
       expect(setModel).toHaveBeenCalledWith({ chatId: id, model: "acme/big", effort: "high" });
+      // what the composer checks a picture against
+      expect(get().chats[id]!.session!.model).toBe("acme/big");
       // a restart or resumed send resolves the same selection to the same model
       useAgentStore.setState((s) => ({
         chats: {

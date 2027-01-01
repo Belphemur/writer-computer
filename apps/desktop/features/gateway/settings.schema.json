@@ -77,18 +77,6 @@
       "type": "boolean",
       "scope": "global",
       "default": false
-    },
-    {
-      "key": "gateway.approval-timeout",
-      "label": "Approval timeout",
-      "description": "Seconds an unanswered approval or question waits before it is denied.",
-      "category": "Gateway",
-      "type": "number",
-      "scope": "global",
-      "default": 300,
-      "min": 10,
-      "max": 3600,
-      "step": 1
     }
   ]
 }
