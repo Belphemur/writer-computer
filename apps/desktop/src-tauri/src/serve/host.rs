@@ -68,6 +68,9 @@ struct ServeHostInner {
     no_socket: OnceLock<String>,
     /// The host→desktop `Ask` hub shared with the control listener (`ownership.request`).
     ask_hub: Arc<crate::control::server::AskHub>,
+    /// What a test states about online runs, in place of this machine's sandbox.
+    #[cfg(test)]
+    runs_online: parking_lot::Mutex<Option<bool>>,
 }
 
 impl std::fmt::Debug for ServeHost {
@@ -126,6 +129,8 @@ impl ServeHost {
                 state,
                 indices: IndexRegistry::default(),
                 features: RwLock::new(None),
+                #[cfg(test)]
+                runs_online: Default::default(),
                 encrypted: store.as_ref().is_some_and(|s| s.encrypted),
                 secrets: store.map(|s| Arc::new(s.secrets)),
                 app_link: OnceLock::new(),
@@ -227,7 +232,7 @@ impl ServeHost {
                 .filter(|p| **p != self.inner.data_dir)
                 .cloned()
                 .collect(),
-            python: crate::pysandbox::mode(),
+            python: crate::pysandbox::app_run::mode_of(self),
         };
         crate::settings_snapshot::write(&dir, facts, settings)
     }
@@ -239,12 +244,32 @@ impl ServeHost {
             self.inner.identity.as_ref(),
             &self.inner.data_dir,
         );
-        if crate::settings_snapshot::python_in(dir) == Some(crate::pysandbox::mode()) {
+        if crate::settings_snapshot::python_in(dir)
+            == Some(crate::pysandbox::app_run::mode_of(self))
+        {
             return;
         }
         if let Some(Err(e)) = self.with_settings(|settings| self.publish_settings(settings)) {
             log::warn!("{e}");
         }
+    }
+
+    /// States for a test whether scripts run online here, and tells the agents.
+    #[cfg(test)]
+    pub(crate) fn state_online_runs(&self, online: bool) {
+        *self.inner.runs_online.lock() = Some(online);
+        self.renew_python();
+    }
+
+    /// This machine's engine with what the test stated, if it did.
+    #[cfg(test)]
+    fn stated_engine(&self) -> Option<Arc<crate::pysandbox::Engine>> {
+        let online = (*self.inner.runs_online.lock())?;
+        let (dir, identity) = (self.inner.data_dir.clone(), self.inner.identity.as_ref());
+        let mut engine = crate::pysandbox::Engine::system(dir, identity).ok()?;
+        let real = engine.sandbox;
+        engine.sandbox = Box::new(crate::pysandbox::testkit::Stated { real, online });
+        Some(Arc::new(engine))
     }
 
     /// The composition root's runtime, once composed.
@@ -389,6 +414,11 @@ impl IpcHost for ServeLinkHost {
     fn points(&self) -> Option<crate::features::points::Points> {
         self.host()
             .and_then(|h| h.features_arc().map(|f| f.points.clone()))
+    }
+
+    #[cfg(test)]
+    fn python_engine(&self) -> Option<Arc<crate::pysandbox::Engine>> {
+        self.host()?.stated_engine()
     }
 
     fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
@@ -724,6 +754,11 @@ impl IpcHost for ServeHost {
 
     fn points(&self) -> Option<crate::features::points::Points> {
         self.features_arc().map(|f| f.points.clone())
+    }
+
+    #[cfg(test)]
+    fn python_engine(&self) -> Option<Arc<crate::pysandbox::Engine>> {
+        self.stated_engine()
     }
 
     fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {

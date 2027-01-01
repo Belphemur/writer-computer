@@ -585,7 +585,7 @@ fn a_call_that_needs_the_user_waits_for_their_answer_on_a_host() {
     answer(&card, CardChoice::Yes);
     let text = h.served.read(&format!("{TIDY}/SKILL.md"));
     assert!(text.contains("Other."), "{text}");
-    if !python_runs() {
+    if !python_runs(&h) {
         return;
     }
     let run = json!({"skill": "tidy", "script": "scripts/run.py"});
@@ -669,7 +669,7 @@ fn what_needs_no_card_works_on_a_host() {
             .contains("Water."),
         "{made}"
     );
-    if !python_runs() {
+    if !python_runs(&h) {
         return;
     }
     let (ran, _) = h.tool(&chat, "run_python", json!({"code": "print('sum', 40 + 2)"}));
@@ -694,7 +694,7 @@ fn the_same_calls_open_a_card_in_auto_mode_as_in_manual() {
     tidy(&h);
     h.served
         .set("agent.python.network", ConfigValue::Bool(true));
-    let scripts = python_runs();
+    let scripts = python_runs(&h);
     for (name, mode) in [
         ("manual", AgentPermissionMode::Manual),
         ("auto", AgentPermissionMode::Auto),
@@ -766,7 +766,7 @@ fn the_same_calls_open_a_card_in_auto_mode_as_in_manual() {
 fn a_secret_is_never_shown_and_a_lasting_yes_from_either_place_outlives_a_restart() {
     const VALUE: &str = "marker-Zq93-VALUE-of-the-garden";
     let Some(h) = agent_host() else { return };
-    if !python_runs() {
+    if !python_runs(&h) {
         return;
     }
     h.served
@@ -838,13 +838,15 @@ fn a_secret_is_never_shown_and_a_lasting_yes_from_either_place_outlives_a_restar
     assert!(!shown.contains(VALUE), "the value is shown somewhere");
 }
 
-/// Does this machine have what a script needs? Said once when not.
-fn python_runs() -> bool {
+/// Does this machine have what a script needs? Said once when not. On `h` scripts then run online.
+fn python_runs(h: &AgentHost) -> bool {
     let find = |name: &str| crate::plugin_env::which(name).ok().flatten();
     let runs = crate::pysandbox::available(&Default::default(), &find);
     if !runs {
         skip("no sandbox or no python3 (the part with scripts)");
     }
+    // (what a machine whose sandbox is offline only answers has its own tests)
+    h.served.host.state_online_runs(true);
     runs
 }
 

@@ -1137,30 +1137,13 @@ mod secrets {
     /// not only by the command, and opens no card: no answer could run it.
     #[test]
     fn where_scripts_run_offline_only_an_online_run_is_refused_with_no_card() {
-        struct Offline;
-        impl crate::pysandbox::Sandbox for Offline {
-            fn name(&self) -> &'static str {
-                "offline"
-            }
-            fn check(&self) -> Result<(), String> {
-                Ok(())
-            }
-            fn wrap(
-                &self,
-                policy: &crate::pysandbox::Policy,
-                program: &Path,
-                args: &[std::ffi::OsString],
-            ) -> Result<crate::pysandbox::Wrapped, String> {
-                crate::pysandbox::testkit::Passthrough.wrap(policy, program, args)
-            }
-            fn online(&self) -> bool {
-                false
-            }
-        }
         let (mut h, _home) = host_with_home();
         let engine = Arc::get_mut(&mut h).map(|h| &mut h.engine);
         let engine = engine.and_then(Arc::get_mut).unwrap();
-        engine.sandbox = Box::new(Offline);
+        engine.sandbox = Box::new(crate::pysandbox::testkit::Stated {
+            real: Box::new(crate::pysandbox::testkit::Passthrough),
+            online: false,
+        });
         for more in [json!({}), json!({"secrets": "JIRA_TOKEN"})] {
             let mut args = json!({"code": "echo hi", "online": true, "chat": "chat-1"});
             let map = args.as_object_mut().unwrap();

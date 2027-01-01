@@ -2,7 +2,7 @@
 //! "python" that is `sh`, and a Keychain in memory. Shared by the Python feature's socket tests
 //! and the Skills feature's `skill_run` tests, so a run is faked one way.
 
-use super::{Engine, Policy, Sandbox, Settings, Wrapped};
+use super::{Engine, Layer, Overlay, Policy, Sandbox, Settings, Wrapped};
 use std::ffi::OsString;
 use std::path::Path;
 use std::sync::Arc;
@@ -27,6 +27,45 @@ impl Sandbox for Passthrough {
             confine: None,
             seccomp: None,
         })
+    }
+}
+
+/// A sandbox that says what the test states about online runs, whatever machine it is on. Under one that
+/// has none to give (Landlock), a run stated online is made without the network.
+pub struct Stated {
+    pub real: Box<dyn Sandbox>,
+    pub online: bool,
+}
+
+impl Sandbox for Stated {
+    fn name(&self) -> &'static str {
+        self.real.name()
+    }
+    fn check(&self) -> Result<(), String> {
+        self.real.check()
+    }
+    fn wrap(&self, policy: &Policy, program: &Path, args: &[OsString]) -> Result<Wrapped, String> {
+        let network = policy.network && self.real.online();
+        let policy = Policy {
+            network,
+            ..policy.clone()
+        };
+        self.real.wrap(&policy, program, args)
+    }
+    fn layer(&self, scratch: &Path) -> Layer {
+        self.real.layer(scratch)
+    }
+    fn online(&self) -> bool {
+        self.online
+    }
+    fn overlay_usable(&self, overlay: &Overlay) -> bool {
+        self.real.overlay_usable(overlay)
+    }
+    fn can_hide(&self) -> bool {
+        self.real.can_hide()
+    }
+    fn ends_descendants(&self) -> bool {
+        self.real.ends_descendants()
     }
 }
 

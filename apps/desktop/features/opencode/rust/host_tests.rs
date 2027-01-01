@@ -721,8 +721,7 @@ fn each_chat_bound_tool_answers_the_plugin_once() {
     let Some(plugin) = Plugin::of(&s, &env) else {
         return;
     };
-    let find = |name: &str| crate::plugin_env::which(name).ok().flatten();
-    let scripts = crate::pysandbox::available(&Default::default(), &find);
+    let scripts = scripts_run();
     // the socket is for the agent's `writer`, not for a script of its
     let token = crate::ipc::endpoint::ipc_dir(&s.host.spawn_identity().unwrap().shared_dir);
     let token = token.join("ipc.token");
@@ -859,22 +858,72 @@ fn each_chat_bound_tool_answers_the_plugin_once() {
     gateway.shutdown();
 }
 
+/// Does this machine have what a script needs? CI's does.
+fn scripts_run() -> bool {
+    let find = |name: &str| crate::plugin_env::which(name).ok().flatten();
+    let runs = crate::pysandbox::available(&Default::default(), &find);
+    if !runs {
+        assert!(std::env::var_os("CI").is_none(), "no script runs here");
+        eprintln!("skipped: no sandbox or no python3");
+    }
+    runs
+}
+
+/// On a server whose sandbox runs offline only, what needs the network is refused with the reason and
+/// opens no card: no answer could run it. What stays offline runs.
+#[test]
+fn an_online_run_is_refused_with_no_card_where_scripts_run_offline_only() {
+    let (s, program) = served(true);
+    if !scripts_run() {
+        return;
+    }
+    s.host.state_online_runs(false);
+    s.set("agent.permission-mode", ConfigValue::String("auto".into()));
+    s.set("agent.python.network", ConfigValue::Bool(true));
+    let store = s.host.secrets().unwrap();
+    store.user_set("GARDEN_KEY", "long-enough-value-1").unwrap();
+    let agent = &crate::pysandbox::secrets::CONSUMER;
+    store.set_access("GARDEN_KEY", agent, true).unwrap();
+    let (gateway, (chat, _said), env, server) = chatting(&s, &program);
+    let Some(plugin) = Plugin::of(&s, &env) else {
+        return;
+    };
+    let code = "print('sum', 40 + 2)";
+    let calls = [
+        (json!({"code": code, "online": true}), false),
+        (json!({"code": code, "secrets": "GARDEN_KEY"}), false),
+        (json!({"code": code}), true),
+    ];
+    let mut steps = Vec::new();
+    for (n, (input, _)) in calls.iter().enumerate() {
+        let id = format!("call_{n}");
+        for event in called("writer_run_python", &id, input) {
+            server.emit(&event);
+        }
+        steps.push(step("run_python", &id, input.clone()));
+    }
+    // (a card would hold the calls back: nobody answers here)
+    for ((input, runs), answer) in calls.iter().zip(plugin.run(&s, &program, &steps)) {
+        let said = answer.to_string();
+        assert_eq!(said.contains("sum 42"), *runs, "{input}: {answer}");
+        let refused = said.contains("Python runs offline only here (");
+        assert_eq!(refused, !*runs, "{input}: {answer}");
+    }
+    assert!(s.sessions().open_cards(SERVE_LABEL, &chat).is_empty());
+    gateway.shutdown();
+}
+
 /// What the desktop asks about a script, a server asks too, in auto mode as well: the call opens its
 /// card and waits, a yes runs the script in that same call, the stricter yes runs it with less, and a
 /// no is the end of it. Nothing runs before the answer.
 #[test]
 fn a_run_that_needs_the_user_waits_for_its_card_and_answers_in_the_same_call() {
     use crate::agent::cards::{CardChoice, CardReply};
-    use crate::pysandbox::Mode;
     let (s, program) = served(true);
-    if crate::pysandbox::mode_of_host(&s.data) != Mode::Online {
-        assert!(
-            std::env::var_os("CI").is_none(),
-            "scripts do not run online here"
-        );
-        eprintln!("skipped: scripts do not run online here");
+    if !scripts_run() {
         return;
     }
+    s.host.state_online_runs(true);
     s.set("agent.permission-mode", ConfigValue::String("auto".into()));
     s.set("agent.python.network", ConfigValue::Bool(true));
     let store = s.host.secrets().unwrap();
