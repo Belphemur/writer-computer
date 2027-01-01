@@ -8,9 +8,10 @@ import type {
   AgentRemoteChat,
   AgentRemoteChatContribution,
   RemoteActionReply,
-  RemoteCardAnswer,
+  RemoteAnswer,
   RemoteCardReply,
   RemoteCardView,
+  RemoteChatMessage,
   RemoteEventEnvelope,
   RemoteFollowCursor,
   RemoteFollowEvent,
@@ -39,6 +40,7 @@ const snapshotOf = (raw: ipc.FollowSnapshot): RemoteFollowSnapshot => ({
   })),
   resync: raw.resync,
   openCards: (raw.openCards as unknown as RemoteFollowEvent[] | null | undefined) ?? null,
+  takes: raw.takes ?? null,
 });
 
 const targetFor = (
@@ -121,8 +123,34 @@ const targetFor = (
   async viewCard(chatId: string, cardId: string): Promise<RemoteCardView | null> {
     return (await ipc.chatCardView(host.id, chatId, cardId)).view ?? null;
   },
-  answerCard: (chatId: string, cardId: string, reply: RemoteCardReply): Promise<RemoteCardAnswer> =>
+  answerCard: (chatId: string, cardId: string, reply: RemoteCardReply): Promise<RemoteAnswer> =>
     ipc.chatCardAnswer(host.id, chatId, cardId, reply),
+  async send(
+    message: RemoteChatMessage,
+    onProgress: (sent: number, total: number) => void,
+  ): Promise<RemoteAnswer> {
+    // there before the first byte goes; without it the message goes all the same
+    const off = await ipc
+      .listenChatSendProgress((p) => {
+        if (p.messageId === message.messageId) onProgress(p.sent, p.total);
+      })
+      .catch((e: unknown) => {
+        logger.warn("server", `the progress of a message cannot be shown: ${String(e)}`);
+        return () => {};
+      });
+    try {
+      return await ipc.chatSend(host.id, {
+        ...message,
+        context: message.context as ipc.ChatMessage["context"],
+      });
+    } finally {
+      off();
+    }
+  },
+  cancelSend: (messageId: string): Promise<boolean> => ipc.chatSendCancel(messageId),
+  fileStamps: (paths: string[]): Promise<(string | null)[]> => ipc.chatFileStamps(paths),
+  picture: (chatId: string, path: string): Promise<string | null> =>
+    ipc.chatPicture(host.id, chatId, path),
   async enterSecret(name: string): Promise<void> {
     await ipc.secretEnter(host.id, name);
   },

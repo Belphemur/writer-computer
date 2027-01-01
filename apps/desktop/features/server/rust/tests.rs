@@ -7278,6 +7278,94 @@ fn a_followed_chats_card_is_answered_and_a_lasting_answer_is_confirmed_first() {
     assert_eq!(answer(json!({"chose": "yes"}))["state"], "unknown");
 }
 
+/// A message of the pane to a followed chat: what the server gets, and what each answer comes to.
+#[test]
+fn a_message_to_a_followed_chat_says_what_became_of_it() {
+    use crate::control::protocol::{ControlError, ControlErrorCode};
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(false);
+    std::fs::write(m.root.join("a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let set = |cmd: &'static str, reply| m.stub.replies.lock().unwrap().insert(cmd, reply);
+    let send = |files: &[&str]| {
+        let message = json!({
+            "chatId": "c1", "messageId": uuid::Uuid::new_v4().to_string(), "text": "look",
+            "prompt": "look closely", "context": [], "files": files, "again": false,
+        });
+        let args = json!({"hostId": "host-1", "message": message});
+        call(&m.app, "server_chat_send", args).unwrap()
+    };
+    let sent = || received(&m.stub, "chat.send");
+
+    set("chat.send", Some(Ok(json!({"state": "taken"}))));
+    assert_eq!(send(&[]), json!({"state": "taken"}));
+    {
+        let calls = m.stub.call_args.lock().unwrap();
+        let (_, args) = calls.iter().rfind(|(cmd, _)| cmd == "chat.send").unwrap();
+        assert_eq!(args["text"], "look");
+        assert_eq!(args["prompt"], "look closely");
+    }
+    // a file that is not in the vault stops the message here
+    let missing = send(&["gone.png"]);
+    assert_eq!(missing["state"], "refused");
+    assert!(missing["message"].as_str().unwrap().contains("gone.png"));
+    assert_eq!(sent(), 1);
+    // the server says no to a file: its sentence, and the message does not go
+    let no = json!({"state": "refused", "message": "words cannot read images"});
+    set("chat.file.put", Some(Ok(no.clone())));
+    set("chat.file.drop", Some(Ok(json!({}))));
+    assert_eq!(send(&["a.png"]), no);
+    assert_eq!(sent(), 1);
+    assert_eq!(received(&m.stub, "chat.file.drop"), 1);
+    set(
+        "chat.file.put",
+        Some(Ok(json!({"state": "whole", "fileId": "x"}))),
+    );
+    assert_eq!(send(&["a.png"]), json!({"state": "taken"}));
+    set("chat.send", Some(Ok(no.clone())));
+    assert_eq!(send(&[]), no);
+    set("chat.send", Some(Err(ControlError::unknown_command())));
+    let old = json!({"state": "refused", "message": "Update the server to reply from here."});
+    assert_eq!(send(&[]), old);
+    let busy = ControlError::new(ControlErrorCode::BadRequest, "the chat is archived");
+    set("chat.send", Some(Err(busy)));
+    assert_eq!(
+        send(&[]),
+        json!({"state": "refused", "message": "the chat is archived"})
+    );
+    // the connection goes away under every try: nobody knows
+    set("chat.send", None);
+    assert_eq!(send(&[])["state"], "unknown");
+    let id = json!({"messageId": "not-on-its-way"});
+    assert_eq!(
+        call(&m.app, "server_chat_send_cancel", id).unwrap(),
+        json!(false)
+    );
+
+    let picture = json!({"size": 4, "bytes": [1, 2, 3, 4]});
+    set("chat.file.get", Some(Ok(picture)));
+    let get = |path: &str| {
+        let args = json!({"hostId": "host-1", "chatId": "c1", "path": path});
+        call(&m.app, "server_chat_picture", args)
+    };
+    assert_eq!(get("x/a.png").unwrap(), "data:image/png;base64,AQIDBA==");
+    assert!(get("x/a.pdf").is_err(), "a picture only");
+    // the same picture is here: this vault's own is shown
+    let here = json!({"size": 8, "bytes": b"\x89PNG\r\n\x1a\n"});
+    set("chat.file.get", Some(Ok(here)));
+    assert_eq!(get("a.png").unwrap(), json!(null));
+
+    let stamps = || {
+        let args = json!({"paths": ["a.png", "gone.png"]});
+        call(&m.app, "server_chat_file_stamps", args).unwrap()
+    };
+    let before = stamps();
+    assert!(before[0].is_string() && before[1].is_null(), "{before}");
+    assert_eq!(stamps(), before);
+    std::fs::write(m.root.join("a.png"), b"\x89PNG\r\n\x1a\nmore").unwrap();
+    assert_ne!(stamps()[0], before[0]);
+}
+
 fn received(stub: &ControlStub, cmd: &str) -> usize {
     let calls = stub.calls.lock().unwrap();
     calls.iter().filter(|c| *c == cmd).count()

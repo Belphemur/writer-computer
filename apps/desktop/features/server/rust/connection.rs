@@ -587,6 +587,7 @@ fn refused_resubscribe_snapshot(
         resync: true,
         stream: None,
         open_cards: None,
+        takes: Some(crate::control::protocol::ChatTakes::not_known_now()),
     })
     .map(|v| snapshot_json(&v))
     .unwrap_or(serde_json::Value::Null)

@@ -1208,8 +1208,22 @@ export const takesNoMessage = (chat: Chat): boolean =>
   chat.state === "cancelling" ||
   chat.state === "reconnecting";
 
-export const isComposerDisabled = (chat: Chat): boolean =>
-  takesNoMessage(chat) ||
-  (chat.state === "error" &&
-    chat.error !== null &&
-    (BLOCKING_ERROR_KINDS as readonly string[]).includes(chat.error.kind));
+/** Sending again cannot work until the user fixes something. */
+const isBlocked = (chat: Chat): boolean =>
+  chat.state === "error" &&
+  chat.error !== null &&
+  (BLOCKING_ERROR_KINDS as readonly string[]).includes(chat.error.kind);
+
+/** The chat is another device's, followed live, and that device takes messages from here. */
+export const takesRemoteMessage = (chat: Chat): boolean =>
+  chat.ownershipRefused === true &&
+  chat.remoteFollowing === true &&
+  chat.remoteInfo?.state === "remote-online" &&
+  chat.remoteTakes !== undefined &&
+  !chat.remoteTakes.noMessages &&
+  chat.remotePending === undefined;
+
+export const isComposerDisabled = (chat: Chat): boolean => {
+  if (chat.ownershipRefused) return !takesRemoteMessage(chat);
+  return takesNoMessage(chat) || isBlocked(chat);
+};
