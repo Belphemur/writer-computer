@@ -5,6 +5,7 @@
 //! `agent::files`'s. No name is known here, and nothing of a file but its kind and size may be logged.
 
 use super::agent::AgentPort;
+use super::render::file_word;
 use super::transport::{
     EventId, FetchFailed, FileHandle, GatewayTransport, MessageEvent, RoomFile, TransportErrorKind,
 };
@@ -706,11 +707,8 @@ pub(crate) fn refusal(why: &FileRefused) -> String {
 pub(crate) fn not_fetched(why: &NotFetched, kind: FileKind) -> String {
     match (why, kind) {
         (NotFetched::Refused(why), _) => refusal(why),
-        (NotFetched::Failed(_), FileKind::Image) => {
-            "Could not get that picture. Send it again.".to_string()
-        }
-        (NotFetched::Failed(_), FileKind::Document) => {
-            "Could not get that PDF. Send it again.".to_string()
+        (NotFetched::Failed(_), kind) => {
+            format!("Could not get that {}. Send it again.", file_word(kind))
         }
     }
 }

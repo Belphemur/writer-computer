@@ -3,17 +3,21 @@
 //! room is a sink that keeps what it hears.
 
 use super::core::agent::{
-    AgentNotification, AgentPort, AgentSink, HostMessage, SendFailure, SendRefused,
+    AgentNotification, AgentOpen, AgentPort, AgentSink, HostMessage, SendFailure, SendRefused,
 };
+use super::core::store;
 use super::host_agent::HostAgent;
 use crate::agent::backend::AgentModel;
+use crate::agent::chat_store::{self, ExpectedWriter, Quiet};
 use crate::agent::files::{FileKind, FileRefused, NewFile};
 use crate::agent::model_cache;
+use crate::agent::session::SessionOrigin;
 use crate::features::host::Host;
 use crate::features::lifecycle;
 use crate::serve::agent_host_tests::{agent_host, AgentHost};
 use crate::serve::feature_tests::wait_for;
 use parking_lot::Mutex;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 /// The agent seam of the running gateway.
@@ -161,6 +165,118 @@ fn a_rooms_picture_is_saved_and_named_in_the_note_once() {
         Err(SendRefused::File(said)) => assert_eq!(said, why),
         other => panic!("{other:?}"),
     }
+}
+
+/// The lines of a desktop's messages that the room heard.
+fn from_desktop(heard: &Mutex<Vec<AgentNotification>>) -> Vec<(String, Vec<FileKind>)> {
+    let heard = heard.lock();
+    let lines = heard.iter().filter_map(|n| match n {
+        AgentNotification::FromDesktop { text, files } => Some((text.clone(), files.clone())),
+        _ => None,
+    });
+    lines.collect()
+}
+
+/// What `chat.send` of a paired desktop does.
+fn desktop_writes(h: &AgentHost, chat: &AgentOpen, message: HostMessage) {
+    let door = SessionOrigin::HostControl;
+    h.chats().send(chat, door, None, message).unwrap();
+}
+
+/// The room hears the message that starts the chat too, each once however often it is sent, and none
+/// of its own. A chat with no room tells nobody, and an agent that was switched off and on is heard
+/// again.
+#[test]
+fn a_room_hears_what_a_desktop_writes_to_its_chat_once() {
+    let Some(h) = agent_host() else { return };
+    h.served.switch("gateway", true);
+    let agent = gateway(&h);
+    let (chat, plain) = (h.chat(), h.chat());
+    let (sink, heard) = room();
+    agent.open(chat.clone(), sink);
+    assert!(h.chats().sessions().by_chat(&chat.chat_id).is_none());
+
+    let file = |name: &str, bytes: &[u8]| NewFile {
+        name: name.into(),
+        bytes: bytes.to_vec(),
+    };
+    let look = HostMessage {
+        files: vec![
+            file("a.pdf", b"%PDF-1.7\nzq"),
+            file("b.png", b"\x89PNG\r\n\x1a\nzq"),
+        ],
+        ..HostMessage::text("look")
+    };
+    desktop_writes(&h, &chat, look.clone());
+    desktop_writes(&h, &chat, look);
+    let kinds = vec![FileKind::Document, FileKind::Image];
+    assert_eq!(from_desktop(&heard), [("look".to_string(), kinds)]);
+
+    agent
+        .send(&chat.chat_id, HostMessage::text("from the room"))
+        .unwrap();
+    desktop_writes(&h, &plain, HostMessage::text("no room"));
+    assert_eq!(from_desktop(&heard).len(), 1);
+
+    h.served.switch("agent", false);
+    h.served.switch("agent", true);
+    assert!(!agent.is_open(&chat.chat_id), "it is another agent");
+    let (sink, heard) = room();
+    agent.open(chat.clone(), sink);
+    assert!(agent.is_open(&chat.chat_id));
+    desktop_writes(&h, &chat, HostMessage::text("again"));
+    assert_eq!(from_desktop(&heard), [("again".to_string(), vec![])]);
+}
+
+/// A gateway that starts on the rooms of an earlier run hears their chats, with no homeserver yet.
+#[test]
+fn a_gateway_that_starts_hears_the_chats_of_its_rooms() {
+    let Some(h) = agent_host() else { return };
+    let (chat, plain) = (h.chat(), h.chat());
+    let dir = h.served.data.join("gateway");
+    store::ensure_gateway_dir(&dir).unwrap();
+    let mut state = store::GatewayState::load(&dir).unwrap();
+    state.bind_chat(&chat.chat_id, "!room", "@alice:m.example");
+    state.save(&dir).unwrap();
+    h.served.switch("gateway", true);
+    assert!(h.chats().is_heard(&chat.chat_id));
+    assert!(!h.chats().is_heard(&plain.chat_id));
+    assert!(!h.chats().has_writer(), "nothing is started for it");
+}
+
+/// The write of the note is Writer's own, so no watcher tells the gateway: it is asked to look.
+#[test]
+fn a_chat_given_to_this_host_is_looked_at_at_once() {
+    let Some(h) = agent_host() else { return };
+    h.served.switch("gateway", true);
+    let chat = h.chat();
+    let host = crate::device::existing_id(&h.served.data).unwrap();
+    let hand = |from: &str, to: &str| {
+        let meta = chat_store::meta_from_text(&h.note(&chat)).unwrap().unwrap();
+        let comment = chat_store::HandoffComment {
+            from: from.into(),
+            from_name: None,
+            to: to.into(),
+            epoch: 0,
+            at: 0,
+            source: chat_store::HandoffSource::Replay,
+            reason: None,
+            summary: "The plants are watered.".into(),
+        };
+        let expected = ExpectedWriter::from_meta(&meta);
+        let (root, id) = (&h.served.root, &chat.chat_id);
+        chat_store::handoff(root, id, &expected, to, comment, 5_000, &Quiet).unwrap()
+    };
+    hand(&host, "desk-1");
+    let (markdown, epoch) = hand("desk-1", &host);
+    let runtime = super::runtime(&h.served.host).unwrap();
+    runtime.reconcile_pending.store(false, Ordering::SeqCst);
+    let args = serde_json::json!({
+        "chatId": chat.chat_id, "markdown": markdown, "epoch": epoch,
+    });
+    let given = h.served.control("ownership.give", args).unwrap();
+    assert_eq!(given["accepted"], true, "{given}");
+    assert!(runtime.reconcile_pending.load(Ordering::SeqCst));
 }
 
 /// With the agent switched off a room hears the line it always had for that; switched on again,

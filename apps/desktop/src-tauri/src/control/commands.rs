@@ -2711,6 +2711,7 @@ impl Rpc for OwnershipGiveCmd {
             let chat_id = args.chat_id;
             let markdown = args.markdown;
             let epoch = args.epoch;
+            let feature_host = ctx.host.feature_host();
             blocking(move || {
                 let host_device = host_device_id(&data_dir)?;
                 let replaced = devices::replaced_ids(&data_dir, &caller)
@@ -2725,6 +2726,10 @@ impl Rpc for OwnershipGiveCmd {
                     &writes,
                 )
                 .map_err(|m| IpcError::new(ErrorCode::Internal, m))?;
+                // its room hears it again at once: the desktop can write to it from here on
+                if let Some(feature_host) = feature_host.as_deref().filter(|_| reason.is_none()) {
+                    crate::features::host_chat_changed(feature_host, &chat_id);
+                }
                 Ok(OwnershipGiveReply {
                     accepted: reason.is_none(),
                     reason,

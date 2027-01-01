@@ -15,14 +15,14 @@ use crate::agent::events::{AgentEvent, ContextRef};
 use crate::agent::files::{FileKind, FileRefused};
 use crate::agent::host_chats::{ChatNews, ChatSink, HostChats, HostMessage, SendRefused};
 use crate::agent::host_settings::host_permission_mode;
-use crate::agent::session::{AgentSessions, SessionOrigin, AGENT_UNAVAILABLE};
+use crate::agent::session::{SessionOrigin, AGENT_UNAVAILABLE};
 use crate::features::host::Host;
 use crate::features::points::Points;
 use crate::serve::SERVE_LABEL;
 use crate::text_diff::DiffRowKind;
 use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
 
 /// The chats with a room, each with what its room hears.
 pub struct HostAgent {
@@ -113,14 +113,11 @@ impl HostAgent {
     }
 }
 
-/// What the room of a chat hears of it. Its cards come from the session, as every other place that
-/// shows them has them.
-fn room_sink(
-    sink: AgentSink,
-    sessions: Weak<AgentSessions>,
-    label: String,
-    chat: String,
-) -> ChatSink {
+/// What the room of a chat hears of it from `agent`. Its cards come from the session, as every other
+/// place that shows them has them.
+fn room_sink(agent: &HostChats, open: &AgentOpen, sink: AgentSink) -> ChatSink {
+    let sessions = Arc::downgrade(agent.sessions());
+    let (label, chat) = (open.label.clone(), open.chat_id.clone());
     Arc::new(move |news| {
         let event = match news {
             ChatNews::Event { event } => event,
@@ -130,7 +127,24 @@ fn room_sink(
                 });
                 return;
             }
-            ChatNews::Sent { .. } => return,
+            ChatNews::Sent {
+                origin,
+                text,
+                files,
+                ..
+            } => {
+                match origin {
+                    // the room has its own messages already
+                    SessionOrigin::HostGateway => {}
+                    SessionOrigin::HostControl | SessionOrigin::Desktop => {
+                        sink(AgentNotification::FromDesktop {
+                            text: text.to_string(),
+                            files: files.to_vec(),
+                        });
+                    }
+                }
+                return;
+            }
         };
         if let Some(n) = notification_from_event(event) {
             sink(n);
@@ -155,33 +169,27 @@ fn room_sink(
 
 impl AgentPort for HostAgent {
     fn open(&self, request: AgentOpen, sink: AgentSink) {
-        let (label, chat) = (request.label.clone(), request.chat_id.clone());
-        self.opens
-            .lock()
-            .insert(chat.clone(), (request, Arc::clone(&sink)));
-        // a chat that runs already (a desktop started it): its room hears it from now on, and has
-        // the cards that wait
+        let kept = (request.clone(), Arc::clone(&sink));
+        self.opens.lock().insert(request.chat_id.clone(), kept);
         let Some(agent) = self.running() else {
             return;
         };
-        let sessions = agent.sessions();
-        if sessions.by_chat(&chat).is_none() {
-            return;
-        }
-        let hears = room_sink(
-            Arc::clone(&sink),
-            Arc::downgrade(sessions),
-            label.clone(),
-            chat.clone(),
-        );
-        agent.set_sink(&chat, hears);
-        for (_, card) in sessions.open_cards(&label, &chat) {
+        // whether the chat runs or not: a desktop may be the one who starts it
+        let hears = room_sink(&agent, &request, Arc::clone(&sink));
+        agent.set_sink(&request.chat_id, hears);
+        // one that runs already may have cards that wait
+        let open = agent
+            .sessions()
+            .open_cards(&request.label, &request.chat_id);
+        for (_, card) in open {
             sink(AgentNotification::CardOpened(card));
         }
     }
 
     fn is_open(&self, chat_id: &str) -> bool {
-        self.opens.lock().contains_key(chat_id)
+        // an agent that was switched off and on is another one, which nobody hears yet
+        let heard = || self.running().is_none_or(|a| a.is_heard(chat_id));
+        self.opened(chat_id).is_some() && heard()
     }
 
     fn turn_state(&self, chat_id: &str) -> TurnState {
@@ -265,15 +273,10 @@ impl AgentPort for HostAgent {
         let saved = agent.send_saving(
             &open,
             SessionOrigin::HostGateway,
-            Some(room_sink(
-                sink,
-                Arc::downgrade(agent.sessions()),
-                open.label.clone(),
-                chat_id.to_string(),
-            )),
+            Some(room_sink(&agent, &open, sink)),
             message,
         )?;
-        if !self.is_open(chat_id) {
+        if self.opened(chat_id).is_none() {
             // the gateway stopped or the chat was closed before the agent knew of this message
             agent.close(&open.label, chat_id);
             return Err(closed());

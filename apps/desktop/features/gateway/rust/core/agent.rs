@@ -53,6 +53,11 @@ pub enum AgentNotification {
     Saving {
         problem: Option<String>,
     },
+    /// A message was written to the chat on a desktop: what it says, and the kind of each file.
+    FromDesktop {
+        text: String,
+        files: Vec<FileKind>,
+    },
     /// The agent took up a message: its turn runs from here, also when it waited for another one.
     Received,
     /// A message that waited for a turn will never be run (the turn was ended for a take-over, or
@@ -283,12 +288,13 @@ pub enum NotAnswered {
 /// The agent operations the gateway uses. Implemented by the feature glue over
 /// `AgentSessions` and by the fake in the tests.
 pub trait AgentPort: Send + Sync {
-    /// Record a chat's launch parameters and its event sink; no process starts yet.
+    /// Record a chat's launch parameters; `sink` hears the chat from now on, whoever starts it or
+    /// writes to it. No process starts yet.
     fn open(&self, request: AgentOpen, sink: AgentSink);
 
-    /// Is `chat_id` still open on this port? The engine caches its open chats (`opened`), and
-    /// when the port closed one behind its back (a desktop take-over through the neutral
-    /// `close_host_chat` seam) the next message re-opens it here.
+    /// Is `chat_id` still open on this port, and heard? The engine caches its open chats (`opened`),
+    /// and when the port closed one behind its back (a desktop take-over through the neutral
+    /// `close_host_chat` seam, an agent that was switched off and on) it is opened again here.
     fn is_open(&self, _chat_id: &str) -> bool {
         true
     }

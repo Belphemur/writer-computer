@@ -1,5 +1,7 @@
 //! Message rendering, splitting and cards (SPECs/server-mode-spec.md §6.6–§6.7). Pure: no IO.
 
+use crate::agent::files::FileKind;
+
 /// The Matrix message size bound: messages over this are split at paragraph then line boundaries
 /// (16 KiB, safe under Matrix's 64 KiB event limit after encryption/base64 overhead).
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
@@ -271,6 +273,30 @@ fn plural(count: usize, word: &str) -> String {
     }
 }
 
+/// What a room calls a file of this kind.
+pub fn file_word(kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::Image => "picture",
+        FileKind::Document => "PDF",
+    }
+}
+
+/// A message that was written to the chat on a desktop, for who reads the room: its text, and how
+/// many files came with it.
+pub fn from_desktop(text: &str, files: &[FileKind]) -> String {
+    let counted: Vec<String> = [FileKind::Image, FileKind::Document]
+        .into_iter()
+        .map(|kind| (kind, files.iter().filter(|f| **f == kind).count()))
+        .filter(|(_, count)| *count > 0)
+        .map(|(kind, count)| format!("{count} {}", plural(count, file_word(kind))))
+        .collect();
+    let counted = counted.join(", ");
+    // a paragraph each: a text can begin with a list or a fence
+    let lines = ["From the desktop:", text.trim(), &counted];
+    let lines: Vec<&str> = lines.into_iter().filter(|l| !l.is_empty()).collect();
+    lines.join("\n\n")
+}
+
 /// Cut `s` to at most `max_bytes` UTF-8 bytes, appending `…` when anything was dropped.
 fn truncate_bytes(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
@@ -522,6 +548,29 @@ fn split_bodies(text: &str, budget: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_desktops_message_is_its_text_and_a_count_of_each_kind_of_file() {
+        let (image, pdf) = (FileKind::Image, FileKind::Document);
+        let cases: [(&str, &[FileKind], &str); 5] = [
+            ("look", &[], "From the desktop:\n\nlook"),
+            (
+                "- a\n- b\n",
+                &[image],
+                "From the desktop:\n\n- a\n- b\n\n1 picture",
+            ),
+            ("", &[image, image], "From the desktop:\n\n2 pictures"),
+            (" ", &[pdf], "From the desktop:\n\n1 PDF"),
+            (
+                "a",
+                &[pdf, image, pdf],
+                "From the desktop:\n\na\n\n1 picture, 2 PDFs",
+            ),
+        ];
+        for (text, files, says) in cases {
+            assert_eq!(from_desktop(text, files), says);
+        }
+    }
 
     #[test]
     fn short_text_is_one_part_with_no_marker() {

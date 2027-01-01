@@ -10,6 +10,7 @@ use super::transport::{ConnectionMode, MembershipEvent, MessageEvent, TransportE
 use crate::agent::cards::{CardChoice, CardEnd, CardReply};
 use crate::agent::chat_store::{self, ExpectedWriter, ListOptions, ListScope};
 use crate::agent::events::{Question, QuestionOption, TurnFinishReason};
+use crate::agent::files::FileKind;
 
 const ALICE: &str = "@alice:m.example";
 const BOB: &str = "@bob:m.example";
@@ -5958,6 +5959,79 @@ fn a_gap_in_a_bound_room_is_told_once() {
         vec!["Some messages may have been missed. Send them again."]
     );
     assert!(sent_in(&h, "!elsewhere").is_empty());
+}
+
+// ---- what a desktop writes -----------------------------------------------------------
+
+fn from_desktop(text: &str, files: &[FileKind]) -> AgentNotification {
+    AgentNotification::FromDesktop {
+        text: text.into(),
+        files: files.to_vec(),
+    }
+}
+
+#[test]
+fn a_desktops_message_is_one_line_in_the_chats_room_after_the_answer_before_it() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.notify(&chat, rf_text("the first answer"), T + 1);
+    h.notify(&chat, rf_finished(false), T + 2);
+    let control = sent_in(&h, "!ctrl").len();
+    h.notify(&chat, from_desktop("and <b>?", &[FileKind::Image]), T + 3);
+    let line = "From the desktop:\n\nand <b>?\n\n1 picture";
+    assert_eq!(sent_in(&h, &room), ["the first answer", line]);
+
+    // a long one is split as any other message is
+    let long = vec!["a line of a long question"; 2_000].join("\n");
+    h.notify(&chat, from_desktop(&long, &[]), T + 4);
+    let parts = sent_in(&h, &room)[2..].to_vec();
+    assert!(parts.len() > 1);
+    assert!(parts[0].starts_with(&format!("(1/{})\nFrom the desktop:", parts.len())));
+    assert_eq!(sent_in(&h, "!ctrl").len(), control);
+
+    // a chat with no room
+    let sent = h.transport.sent().len();
+    h.engine
+        .on_agent_notification("no-room", from_desktop("hello", &[]), T + 5);
+    remove_alice(&mut h, T + 6);
+    h.notify(&chat, from_desktop("hello", &[]), T + 7);
+    h.run_for(T + 7, 2);
+    assert_eq!(h.transport.sent().len(), sent);
+}
+
+/// Nobody in the room has said anything since the host started.
+#[test]
+fn the_first_message_after_a_restart_is_shown_in_the_rooms_of_this_hosts_chats() {
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    let (moved, _) = new_chat(&mut h, T + 1, "");
+    let (archived, _) = new_chat(&mut h, T + 2, "");
+    hand_to(&h, &moved, "desk-9");
+    rf_action(&h, &archived, chat_store::ChatAction::Archive);
+
+    h.restart();
+    assert!(h.agent.is_chat_open(&chat), "before the first sync");
+    assert!(!h.agent.is_chat_open(&moved) && !h.agent.is_chat_open(&archived));
+    h.notify(&chat, from_desktop("good morning", &[]), T + 10);
+    assert_eq!(sent_in(&h, &room), ["From the desktop:\n\ngood morning"]);
+
+    // one that comes back later, or that the port lost, is heard from the next look on
+    super::agent::AgentPort::close_chat(h.agent.as_ref(), &chat);
+    hand_to(&h, &moved, "host-device-1");
+    h.engine.reconcile_chats(T + 11);
+    assert!(h.agent.is_chat_open(&chat) && h.agent.is_chat_open(&moved));
+}
+
+#[test]
+fn a_desktops_message_that_may_hold_the_secret_a_card_asks_for_is_not_repeated() {
+    const VALUE: &str = "marker-Zq93-VALUE-of-the-garden";
+    let mut h = pair_and_ready();
+    let (chat, room) = new_chat(&mut h, T, "");
+    h.notify(&chat, wants("s-1", &["GARDEN_KEY"]), T + 1);
+    h.notify(&chat, from_desktop(VALUE, &[]), T + 2);
+    let line = "From the desktop:\n\nNot shown here: that looks like a secret.";
+    assert_eq!(sent_in(&h, &room).last().unwrap(), line);
+    assert!(!format!("{:?}", h.transport.sent()).contains(VALUE));
 }
 
 // ---- restart and hand-over -----------------------------------------------------------
