@@ -740,11 +740,9 @@ impl HostChats {
         let mut before = before.unwrap_or_default();
         for (kind, file) in new_kinds.iter().zip(&new) {
             let is_it = |path: &String| {
-                let at = chat.root.join(path);
-                let same_size = at
-                    .metadata()
-                    .is_ok_and(|m| m.len() == file.bytes.len() as u64);
-                same_size && crate::open_folder::read(&at).is_ok_and(|b| b == file.bytes)
+                // one byte more than it says that the file there is longer
+                let (at, cap) = (chat.root.join(path), file.bytes.len() as u64);
+                crate::open_folder::read_capped(&at, cap).is_ok_and(|b| b == file.bytes)
             };
             if let Some(at) = before.iter().position(is_it) {
                 let path = before.remove(at);
