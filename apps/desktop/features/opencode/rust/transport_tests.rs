@@ -145,6 +145,7 @@ impl Rig {
                 spawner: crate::features::scope::Spawner::detached(),
                 inbound: tx,
                 app_link: Arc::new(crate::agent::ports::NoApp),
+                approvals: crate::agent::ports::AgentPorts::default().approvals(),
             },
             Arc::clone(&h.server),
             policy,

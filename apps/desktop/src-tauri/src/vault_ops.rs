@@ -4,7 +4,8 @@
 //! front ends).
 //!
 //! Nothing here writes to `.git` (in any spelling), follows a symlink out of the vault, or edits
-//! a non-markdown file's properties; [`confine`] also refuses `.obsidian`, [`confine_with`] (the
+//! a non-markdown file's properties; [`confine`] also refuses `.obsidian`, and on a server Claude's
+//! settings ([`is_unattended_protected`]), [`confine_with`] (the
 //! writes of a sync or a merge) refuses device-local prefixes instead and never writes through a
 //! link.
 
@@ -83,15 +84,48 @@ pub fn is_protected_name(component: &str) -> bool {
     names_dot_git(component) || names_protected(component, ".obsidian")
 }
 
-/// Would a write to `path` (relative to `cwd`, or absolute) land in such a folder: by its own words
-/// or through a link? One that cannot be resolved counts as if it did.
+/// Claude Code's settings of a folder: who writes them allows itself tools and runs commands as
+/// hooks. Only an unattended chat is kept from them ([`is_unattended_protected`]): Writer and the
+/// user's own chats on the desktop read and write them.
+pub(crate) const CLAUDE_SETTINGS: [&str; 2] =
+    [".claude/settings.json", ".claude/settings.local.json"];
+
+/// The one list of what a chat with nobody at the app (a server's) does not write, for the edit
+/// tools, Writer's own tools ([`confine`]), the gateway's cards and the shell's words:
+/// [`is_protected_rel`] and [`CLAUDE_SETTINGS`] of any folder, in any spelling.
+pub fn is_unattended_protected(rel: &str) -> bool {
+    // as it is written and as a file system reads its `..`: the words of a shell line are no one path
+    let written: Vec<&str> = rel.split('/').filter(|p| !["", "."].contains(p)).collect();
+    let mut read: Vec<&str> = Vec::new();
+    for part in &written {
+        match *part {
+            ".." => drop(read.pop()),
+            part => read.push(part),
+        }
+    }
+    let settings = |parts: &[&str]| {
+        CLAUDE_SETTINGS.iter().any(|file| {
+            let names: Vec<&str> = file.split('/').collect();
+            parts
+                .windows(names.len())
+                .any(|at| at.iter().zip(&names).all(|(p, n)| names_protected(p, n)))
+        })
+    };
+    is_protected_rel(rel) || settings(&written) || settings(&read)
+}
+
+/// Would a write to `path` (relative to `cwd`, or absolute) of an unattended chat land in one of them
+/// ([`is_unattended_protected`]): by its own words or through a link? One that cannot be resolved
+/// counts as if it did, a link to a file that is not there yet included.
 pub fn writes_protected(root: &Path, cwd: &Path, path: &str) -> bool {
     let target = cwd.join(path);
     let below = |p: &Path| {
         // the folders above the vault are not its configuration
-        is_protected_rel(&p.strip_prefix(root).unwrap_or(p).to_string_lossy())
+        is_unattended_protected(&p.strip_prefix(root).unwrap_or(p).to_string_lossy())
     };
-    below(&target) || resolve_lenient(&target).map_or(true, |resolved| below(&resolved))
+    below(&target)
+        || target.ancestors().any(|p| p.is_symlink() && !p.exists())
+        || resolve_lenient(&target).map_or(true, |resolved| below(&resolved))
 }
 
 /// A path accepted by [`confine`]: the resolved absolute path and the
@@ -306,8 +340,12 @@ fn protected(input: &str, name: &str) -> VaultOpError {
 /// Confine `input` (vault-relative, or absolute inside the vault) to `root`,
 /// which must be canonical. Rejects `..`, absolute paths outside the vault,
 /// symlinks that resolve outside it and protected folders (any case).
+///
+/// On a server the callers are the tools of chats nobody is at the app for, so it also rejects what
+/// those do not write ([`is_unattended_protected`]), as typed and as resolved: a tool gets it here,
+/// whatever it calls its arguments.
 pub fn confine(root: &Path, input: &str) -> Result<Confined, VaultOpError> {
-    confine_by(
+    let at = confine_by(
         root,
         input,
         &Rules {
@@ -316,7 +354,17 @@ pub fn confine(root: &Path, input: &str) -> Result<Confined, VaultOpError> {
             no_links: false,
             nested: false,
         },
-    )
+    )?;
+    let typed = Path::new(input.trim());
+    let typed = typed.strip_prefix(root).unwrap_or(typed).to_string_lossy();
+    if HostKind::running() == HostKind::Host
+        && [&*typed, &at.rel].into_iter().any(is_unattended_protected)
+    {
+        return Err(VaultOpError::Invalid(format!(
+            "{input} holds the agent's own permissions, which a chat on a server never reads or writes"
+        )));
+    }
+    Ok(at)
 }
 
 /// A vault-relative path with a dot segment or `node_modules`: Writer's index, sidebar and the
@@ -2138,6 +2186,65 @@ mod tests {
         let (_d, r) = root();
         for bad in [".obsidian\u{200C}/x.json", ".obsidian./x"] {
             assert!(confine(&r, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    /// Claude's settings are kept from an unattended chat alone: the confinement of Writer's tools
+    /// takes them on the desktop and refuses them on a server.
+    #[test]
+    fn an_unattended_chat_does_not_write_claudes_settings() {
+        for rel in [
+            ".claude/settings.json",
+            "P/q/.claude/settings.local.json",
+            ".Claude/Settings.Local.json",
+            ".claude./settings.json ",
+            ".claude/./settings.json",
+            ".claude//settings.json",
+            ".claude/skills/../settings.local.json",
+            "x/../.claude/settings.json",
+            // as written too: what a shell line names beside it does not hide it
+            ".claude/settings.json/../x",
+            ".obsidian/app.json",
+            "a/.git/x",
+        ] {
+            assert!(is_unattended_protected(rel), "{rel:?}");
+        }
+        let notes = [
+            ".claude/skills/tidy/SKILL.md",
+            ".claude",
+            "settings.json",
+            "claude/settings.json",
+            ".claude/old/settings.json",
+            ".claude/../settings.json",
+            ".claude/settings.json.md",
+        ];
+        for rel in notes {
+            assert!(!is_unattended_protected(rel), "{rel:?}");
+        }
+        let (_d, r) = root();
+        for file in CLAUDE_SETTINGS {
+            assert!(!is_protected_rel(file));
+            assert!(confine(&r, file).is_ok());
+        }
+        let _host = crate::features::HostGuard::host();
+        for file in CLAUDE_SETTINGS {
+            let nested = format!("P/{file}");
+            let whole = r.join(file);
+            for typed in [file, &nested, whole.to_str().unwrap()] {
+                assert!(confine(&r, typed).is_err(), "{typed}");
+            }
+        }
+        assert!(confine(&r, ".claude/skills/tidy/SKILL.md").is_ok());
+        #[cfg(unix)]
+        {
+            std::fs::create_dir_all(r.join("agents")).unwrap();
+            std::fs::create_dir_all(r.join("P/.claude")).unwrap();
+            std::os::unix::fs::symlink("agents", r.join(".claude")).unwrap();
+            std::os::unix::fs::symlink("P/.claude", r.join("plain")).unwrap();
+            // by its own words, and where a link leads
+            assert!(confine(&r, ".claude/settings.json").is_err());
+            assert!(confine(&r, "plain/settings.json").is_err());
+            assert!(confine(&r, "agents/settings.json").is_ok());
         }
     }
 

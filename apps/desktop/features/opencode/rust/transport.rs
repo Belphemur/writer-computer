@@ -82,7 +82,7 @@ pub trait Policy: Send + Sync {
     fn auto_allow(&self, ask: &Ask<'_>) -> bool;
     /// The tool the card of `ask` is about, when the request must be put to the user every time it
     /// is not answered by the mode: no saved rule or "for this chat" answers it and none is offered.
-    fn asks_every_time(&self, _ask: &Ask<'_>) -> Option<&'static str> {
+    fn asks_every_time<'a>(&self, _ask: &Ask<'a>) -> Option<&'a str> {
         None
     }
     /// What `ask` is to the shell gate: the command the agent typed (the call's own input, or the
@@ -180,7 +180,7 @@ enum Answer {
     Reply(Reply),
     /// The user's: the card. `about` is [`Policy::asks_every_time`]'s tool.
     Card {
-        about: Option<&'static str>,
+        about: Option<String>,
     },
 }
 
@@ -188,7 +188,7 @@ enum Answer {
 enum Step {
     /// Writer does not answer it: the card.
     Card {
-        about: Option<&'static str>,
+        about: Option<String>,
     },
     Reply(Reply),
     /// A shell request with a known command: the gate decides.
@@ -2133,7 +2133,7 @@ impl TInner {
             args: d["metadata"].get("input"),
             unattended: st.gate.as_ref().is_some_and(ShellGate::is_gateway),
         };
-        let about = self.policy.asks_every_time(&ask);
+        let about = self.policy.asks_every_time(&ask).map(String::from);
         let covered = (kept && about.is_none()) || self.policy.auto_allow(&ask);
         let shell_call = self.policy.shell_call(&ask);
         if let Some(gate) = &st.gate {

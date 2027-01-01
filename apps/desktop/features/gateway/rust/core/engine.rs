@@ -5069,7 +5069,7 @@ impl Engine {
                     .map_or(self.root.as_path(), Path::new);
                 let files = (!card.shell).then_some((self.root.as_path(), cwd));
                 let refused = (card.shell && !self.config.command_approvals)
-                    || policy::touches_vault_config(&card.input, files);
+                    || crate::agent::vault_config::touches_vault_config(&card.input, files);
                 if refused {
                     self.refuse_card(chat_id, &card.id);
                     return;

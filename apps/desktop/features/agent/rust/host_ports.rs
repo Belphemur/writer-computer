@@ -156,6 +156,12 @@ impl Allowed<'_> {
             .unwrap_or_default()
     }
 
+    pub(super) fn tool_rules(&self, project: &Path) -> Vec<String> {
+        self.0
+            .and_then(|s| s.tool_rules(&project_key(project)).ok())
+            .unwrap_or_default()
+    }
+
     pub(super) fn folder_choices(&self) -> crate::pysandbox::grants::Choices {
         self.0
             .and_then(|s| s.folder_choices().ok())
@@ -220,6 +226,19 @@ impl ApprovalsPort for Approvals {
 
     fn allow_shell(&self, project: &Path, rules: &[String]) -> Result<(), String> {
         secret_confirm::approve_shell_always(
+            self.store()?,
+            &AnsweredByUser,
+            &project_key(project),
+            rules,
+        )
+    }
+
+    fn tool_rules(&self, project: &Path) -> Option<Vec<String>> {
+        Some(Allowed(self.0.secrets()).tool_rules(project))
+    }
+
+    fn allow_tools(&self, project: &Path, rules: &[String]) -> Result<(), String> {
+        secret_confirm::approve_tools_always(
             self.store()?,
             &AnsweredByUser,
             &project_key(project),

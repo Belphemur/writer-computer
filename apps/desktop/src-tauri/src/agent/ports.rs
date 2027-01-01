@@ -559,6 +559,16 @@ pub trait ApprovalsPort: Send + Sync {
     fn allow_shell(&self, _project: &Path, _rules: &[String]) -> Result<(), String> {
         Err(crate::secret_confirm::UNAVAILABLE.into())
     }
+    /// The saved rules of `project` for every tool but the shell, where Writer keeps them: a server,
+    /// whose agents can write what their backend would keep them in. `None`: the backend keeps them
+    /// (the desktop). A store that cannot be read has none, so a call asks.
+    fn tool_rules(&self, _project: &Path) -> Option<Vec<String>> {
+        None
+    }
+    /// Saves the rules a card of another tool showed; asked only where [`Self::tool_rules`] answers.
+    fn allow_tools(&self, _project: &Path, _rules: &[String]) -> Result<(), String> {
+        Err(crate::secret_confirm::UNAVAILABLE.into())
+    }
 }
 
 struct NoApprovals;
