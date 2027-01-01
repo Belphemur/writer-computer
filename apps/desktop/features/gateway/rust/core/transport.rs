@@ -7,6 +7,12 @@
 //! cannot attribute is delivered with `device_verified: false`, never dropped silently, so the
 //! core fails closed on it.
 
+use crate::agent::files::FileKind;
+use crate::features::scope::CancelToken;
+use std::any::Any;
+use std::sync::Arc;
+use std::time::Duration;
+
 pub type RoomId = String;
 pub type EventId = String;
 
@@ -24,6 +30,64 @@ pub struct MessageEvent {
     pub body: String,
     /// When the sender's homeserver took the message (Unix ms); `None` counts as now.
     pub sent_at: Option<u64>,
+    /// The event this one is a reply to.
+    pub reply_to: Option<EventId>,
+}
+
+/// A picture or PDF in a room, before it is fetched: where it is and what its sender says of it,
+/// which is only a claim. The sender's name for it goes no further than the adapter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RoomFile {
+    pub room_id: RoomId,
+    pub event_id: EventId,
+    pub kind: FileKind,
+    /// In bytes, when it was said.
+    pub size: Option<u64>,
+    pub handle: FileHandle,
+}
+
+/// How the adapter gets to a file ([`GatewayTransport::fetch_file`]): its address and its key, which
+/// only the adapter can read. The adapter keeps no copy, so the key is gone when who holds the file
+/// lets go of it. The default one leads nowhere.
+#[derive(Clone)]
+pub struct FileHandle(Arc<dyn Any + Send + Sync>);
+
+impl FileHandle {
+    pub fn new(way: impl Any + Send + Sync) -> Self {
+        Self(Arc::new(way))
+    }
+
+    pub fn get<T: Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl Default for FileHandle {
+    fn default() -> Self {
+        Self::new(())
+    }
+}
+
+impl std::fmt::Debug for FileHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("FileHandle(<redacted>)")
+    }
+}
+
+impl PartialEq for FileHandle {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for FileHandle {}
+
+/// Why [`GatewayTransport::fetch_file`] has no bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FetchFailed {
+    /// There is more of it than was allowed: the rest was not fetched.
+    TooLarge,
+    Failed(TransportError),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,9 +142,13 @@ pub enum TransportEvent {
     },
     Membership(MembershipEvent),
     Invite(InviteEvent),
-    /// A photo, file, voice note or video (`body` is empty): the gateway only says it cannot
-    /// read one.
-    Attachment(MessageEvent),
+    /// A photo, file, voice note or video. Apart from [`Self::Message`], so that a caption (`body`)
+    /// is never read as a command, a code or the answer to a card.
+    Attachment {
+        message: MessageEvent,
+        /// `None`: not one the gateway reads.
+        file: Option<RoomFile>,
+    },
     /// The sync returned only the newest events of this room: older ones were not seen.
     Gap {
         room_id: RoomId,
@@ -205,8 +273,8 @@ pub struct TransportStatus {
 pub use crate::control::protocol::{EmojiEntry, SasInfo};
 
 /// The Matrix operations the gateway uses. Implementations keep the SDK client inside the
-/// adapter; the core is synchronous and calls these from its one worker thread (tests use a
-/// fake with no network).
+/// adapter; the core is synchronous and calls these from its one worker thread, `fetch_file` and
+/// `device_verified` apart (tests use a fake with no network).
 pub trait GatewayTransport: Send + Sync {
     fn status(&self) -> TransportStatus;
 
@@ -263,6 +331,10 @@ pub trait GatewayTransport: Send + Sync {
     /// unless it is verified. Local, and nothing to do for a device that is not known.
     fn forget_pairing_device(&self, user_id: &str, device_id: &str) -> Result<(), TransportError>;
 
+    /// Is this device of `user_id` verified now? An event says it of the moment it came; this is for
+    /// one that waited since. Local.
+    fn device_verified(&self, user_id: &str, device_id: &str) -> Result<bool, TransportError>;
+
     /// Leave a room the bot is in (idempotent).
     fn leave_room(&self, room_id: &str) -> Result<(), TransportError>;
 
@@ -289,6 +361,17 @@ pub trait GatewayTransport: Send + Sync {
         key: &str,
         txn_id: &str,
     ) -> Result<(), TransportError>;
+
+    /// The bytes of a file, decrypted and checked against the hash its sender gave. Blocking: one
+    /// attempt that ends after `within`, when more than `limit` bytes come, or soon after `cancel`
+    /// fired. Never called from the worker's thread, so no message and no sync waits for it.
+    fn fetch_file(
+        &self,
+        file: &RoomFile,
+        limit: u64,
+        within: Duration,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>, FetchFailed>;
 
     /// Edit a message the bot sent (a card).
     fn edit_message(&self, room_id: &str, event_id: &str, body: &str)

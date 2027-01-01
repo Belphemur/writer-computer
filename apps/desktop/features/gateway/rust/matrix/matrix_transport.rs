@@ -14,12 +14,14 @@ use super::gate::{
     invite_encrypted, invite_is_direct, invite_sender, joined_gate, require_encrypted,
 };
 use super::sas::sas_info;
+use crate::agent::files::{claimed_kind, FileKind};
 use crate::features::gateway::core::store::write_private;
 use crate::features::gateway::core::transport::{
-    ConnectionMode, EventId, GatewayTransport, InviteEvent, JoinedRoom, LoginInfo, LoginRequest,
-    MembershipEvent, MessageEvent, ReactionEvent, RoomId, SasInfo, TransportError,
-    TransportErrorKind, TransportEvent, TransportStatus,
+    ConnectionMode, EventId, FetchFailed, FileHandle, GatewayTransport, InviteEvent, JoinedRoom,
+    LoginInfo, LoginRequest, MembershipEvent, MessageEvent, ReactionEvent, RoomFile, RoomId,
+    SasInfo, TransportError, TransportErrorKind, TransportEvent, TransportStatus,
 };
+use crate::features::scope::CancelToken;
 use crate::host_secret::{HostSecret, MATRIX_SESSION};
 use matrix_sdk::authentication::matrix::MatrixSession;
 use matrix_sdk::config::{RequestConfig, SyncSettings, SyncToken};
@@ -28,15 +30,20 @@ use matrix_sdk::encryption::verification::{
     SasVerification, VerificationRequest, VerificationRequestState,
 };
 use matrix_sdk::encryption::LocalTrust;
+use matrix_sdk::media::{MediaFormat, MediaRequestParameters};
+use matrix_sdk::ruma::api::auth_scheme::SendAccessToken;
 use matrix_sdk::ruma::api::client::room::create_room::v3::{
     Request as CreateRoomRequest, RoomPreset,
 };
+use matrix_sdk::ruma::api::client::{authenticated_media, media};
 use matrix_sdk::ruma::api::error::ErrorKind as RumaErrorKind;
+use matrix_sdk::ruma::api::{Metadata as _, OutgoingRequestExt as _};
 use matrix_sdk::ruma::events::reaction::ReactionEventContent;
 use matrix_sdk::ruma::events::relation::Annotation;
 use matrix_sdk::ruma::events::room::member::{MembershipState, OriginalSyncRoomMemberEvent};
-use matrix_sdk::ruma::events::room::message::{MessageType, SyncRoomMessageEvent};
+use matrix_sdk::ruma::events::room::message::{MessageType, Relation, SyncRoomMessageEvent};
 use matrix_sdk::ruma::events::room::redaction::SyncRoomRedactionEvent;
+use matrix_sdk::ruma::events::room::MediaSource;
 use matrix_sdk::ruma::events::{
     room::encryption::RoomEncryptionEventContent, AnyStrippedStateEvent, AnyToDeviceEvent,
     InitialStateEvent, SyncMessageLikeEvent,
@@ -47,6 +54,7 @@ use matrix_sdk::ruma::{
 };
 use matrix_sdk::{Client, EncryptionState, Room, RoomMemberships, RoomState};
 use parking_lot::{Mutex, RwLock};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -76,6 +84,10 @@ const LOGIN_TIMEOUT: Duration = Duration::from_secs(2);
 /// How long setting up the bot's cross-signing keys after a login may take: with the login's own
 /// bound it stays below what the desktop waits for the answer.
 const CROSS_SIGNING_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// How often a file on its way is asked whether it is still wanted: a stop, a new login and a chat that
+/// ended wait no longer than this for it.
+const FETCH_LOOK: Duration = Duration::from_millis(50);
 
 /// The SDK client's request limits: one bounded timeout and one attempt (`retry_limit(1)` means no
 /// retry). The core's outbox is the one place that tries again.
@@ -452,6 +464,103 @@ fn clear_session_state(inner: &Inner) {
     *inner.creates.lock() = CreateWatch::default();
 }
 
+/// How much the homeserver has of the file at `source`, without keeping any of it: too much is a
+/// refusal, whether it says so or not. What the SDK reads has no limit that could be set, and its
+/// progress must not be observed: it then reserves as many bytes as the `Content-Length` says before the
+/// first one is here, and a wrong one ends the process.
+///
+/// What this leaves: the file is asked for again, by the SDK, and a homeserver that answers that
+/// differently can send without end until the time of the file is over. Closing that needs the SDK's
+/// `AttachmentDecryptor`, which `matrix-sdk` 0.21 does not export (`matrix-sdk-base` does): what is
+/// counted here could then be decrypted here, and not be asked for twice.
+///
+/// An answer that is no file is not looked at: the SDK's own request says what is wrong.
+async fn measure(client: &Client, source: &MediaSource, limit: u64) -> Result<(), FetchFailed> {
+    let failed = |e: matrix_sdk::Error| FetchFailed::Failed(map_sdk(&e));
+    let bad = || FetchFailed::Failed(err(TransportErrorKind::Rejected, "no address of a file"));
+    let uri = match source {
+        MediaSource::Plain(uri) => uri,
+        MediaSource::Encrypted(file) => &file.url,
+    };
+    // the request the SDK makes (`media::DefaultMediaFetcher`)
+    let versions = client
+        .supported_versions()
+        .await
+        .map_err(|e| failed(e.into()))?;
+    let (server, token) = (client.homeserver(), client.access_token());
+    let token = SendAccessToken::IfRequired(token.as_deref().unwrap_or_default());
+    let by = || Cow::Borrowed(&versions);
+    type Authenticated = authenticated_media::get_content::v1::Request;
+    let request = if Authenticated::PATH_BUILDER.is_supported(&versions) {
+        let request = Authenticated::from_uri(uri).map_err(|_| bad())?;
+        request.try_into_http_request::<Vec<u8>>(server.as_str(), token, by())
+    } else {
+        #[allow(deprecated)]
+        let request = media::get_content::v3::Request::from_url(uri).map_err(|_| bad())?;
+        request.try_into_http_request::<Vec<u8>>(server.as_str(), token, by())
+    };
+    let request = matrix_sdk::reqwest::Request::try_from(request.map_err(|_| bad())?);
+    let network = |_| FetchFailed::Failed(err(TransportErrorKind::Network, "network"));
+    let answer = client
+        .http_client()
+        .raw()
+        .execute(request.map_err(|_| bad())?);
+    let mut answer = answer.await.map_err(network)?;
+    if !answer.status().is_success() {
+        return Ok(());
+    }
+    match answer.content_length() {
+        Some(said) if said > limit => return Err(FetchFailed::TooLarge),
+        // no more than it said can come
+        Some(_) => return Ok(()),
+        None => {}
+    }
+    let mut came = 0;
+    while let Some(part) = answer.chunk().await.map_err(network)? {
+        came += part.len() as u64;
+        if came > limit {
+            return Err(FetchFailed::TooLarge);
+        }
+    }
+    Ok(())
+}
+
+/// Download and decrypt the file at `source`, which is [`measure`]d first. The SDK checks the hash of an
+/// encrypted one and keeps no copy (`use_cache` is off). `stop` is looked at while it runs, and leaving
+/// drops the connection.
+async fn download(
+    client: &Client,
+    source: MediaSource,
+    limit: u64,
+    stop: impl Fn() -> bool,
+) -> Result<Vec<u8>, FetchFailed> {
+    let bytes = async {
+        measure(client, &source, limit).await?;
+        let request = MediaRequestParameters {
+            source,
+            format: MediaFormat::File,
+        };
+        let media = client.media();
+        let bytes = media.get_media_content(&request, false).await;
+        let bytes = bytes.map_err(|e| FetchFailed::Failed(map_sdk(&e)))?;
+        match bytes.len() as u64 > limit {
+            true => Err(FetchFailed::TooLarge),
+            false => Ok(bytes),
+        }
+    };
+    tokio::pin!(bytes);
+    loop {
+        tokio::select! {
+            done = &mut bytes => return done,
+            () = tokio::time::sleep(FETCH_LOOK) => {}
+        }
+        if stop() {
+            let stopped = err(TransportErrorKind::Network, "the download was stopped");
+            return Err(FetchFailed::Failed(stopped));
+        }
+    }
+}
+
 /// Rooms the homeserver may have made although its answer never came (`createRoom` has no
 /// transaction id to repeat). The engine was told the room failed, so one that turns up later is
 /// left instead of staying as an invitation to a room nobody answers in.
@@ -766,6 +875,15 @@ fn attribution_fields(
     (info.sender.clone(), info.sender_device.clone(), key)
 }
 
+async fn is_verified(
+    client: &Client,
+    user: &UserId,
+    device: &DeviceId,
+) -> Result<bool, matrix_sdk::encryption::CryptoStoreError> {
+    let device = client.encryption().get_device(user, device).await?;
+    Ok(device.is_some_and(|d| d.is_verified()))
+}
+
 async fn attribution(
     client: &Client,
     fallback_sender: &UserId,
@@ -773,13 +891,7 @@ async fn attribution(
 ) -> (String, Option<String>, Option<String>, bool) {
     let (sender, device, key) = attribution_fields(fallback_sender, info);
     let verified = match &device {
-        Some(device) => client
-            .encryption()
-            .get_device(&sender, device)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|d| d.is_verified()),
+        Some(device) => is_verified(client, &sender, device).await.unwrap_or(false),
         None => false,
     };
     let device = device.map(|d| d.to_string());
@@ -834,22 +946,44 @@ fn is_edit_event(ev: &SyncRoomMessageEvent) -> bool {
     )
 }
 
-/// What a room message is to the gateway: text it reads, or an attachment it can only say it does
-/// not read. Everything else (notices, emotes, locations...) is `None`: answering a notice could
-/// set two bots talking to each other.
-#[derive(Debug, PartialEq, Eq)]
+/// What a room message is to the gateway: text it reads, a picture or PDF the agent may read, or an
+/// attachment it can only say it does not read. Everything else (notices, emotes, locations...) is
+/// `None`: answering a notice could set two bots talking to each other. Not `Debug`: a source holds
+/// the key of its file.
 enum Incoming {
     Text(String),
+    File {
+        caption: String,
+        kind: FileKind,
+        size: Option<u64>,
+        source: MediaSource,
+    },
     Attachment,
 }
 
 fn incoming_kind(msgtype: &MessageType) -> Option<Incoming> {
     match msgtype {
         MessageType::Text(text) => Some(Incoming::Text(text.body.clone())),
-        MessageType::Image(_)
-        | MessageType::File(_)
-        | MessageType::Audio(_)
-        | MessageType::Video(_) => Some(Incoming::Attachment),
+        MessageType::Image(image) => Some(Incoming::File {
+            caption: image.caption().unwrap_or_default().to_string(),
+            kind: FileKind::Image,
+            size: image.info.as_ref().and_then(|i| i.size).map(u64::from),
+            source: image.source.clone(),
+        }),
+        MessageType::File(file) => {
+            let info = file.info.as_ref();
+            let mimetype = info.and_then(|i| i.mimetype.as_deref());
+            let Some(kind) = claimed_kind(mimetype, file.filename()) else {
+                return Some(Incoming::Attachment);
+            };
+            Some(Incoming::File {
+                caption: file.caption().unwrap_or_default().to_string(),
+                kind,
+                size: info.and_then(|i| i.size).map(u64::from),
+                source: file.source.clone(),
+            })
+        }
+        MessageType::Audio(_) | MessageType::Video(_) => Some(Incoming::Attachment),
         _ => None,
     }
 }
@@ -1005,9 +1139,17 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                         log::info!(target: "gateway", "gateway: replayed event dropped");
                         return;
                     }
+                    let (room_id, event_id) =
+                        (room.room_id().to_string(), original.event_id.to_string());
+                    let reply_to = match &original.content.relates_to {
+                        Some(Relation::Reply(reply)) => {
+                            Some(reply.in_reply_to.event_id.to_string())
+                        }
+                        _ => None,
+                    };
                     let event = |body| MessageEvent {
-                        room_id: room.room_id().to_string(),
-                        event_id: original.event_id.to_string(),
+                        room_id: room_id.clone(),
+                        event_id: event_id.clone(),
                         sender,
                         sender_device,
                         sender_key,
@@ -1015,11 +1157,31 @@ fn register_handlers(inner: &Arc<Inner>, client: &Client) {
                         encrypted: true,
                         body,
                         sent_at: Some(u64::from(original.origin_server_ts.get())),
+                        reply_to,
                     };
-                    inner.events.lock().push_back(match incoming {
+                    let event = match incoming {
                         Incoming::Text(body) => TransportEvent::Message(event(body)),
-                        Incoming::Attachment => TransportEvent::Attachment(event(String::new())),
-                    });
+                        Incoming::File {
+                            caption,
+                            kind,
+                            size,
+                            source,
+                        } => TransportEvent::Attachment {
+                            message: event(caption),
+                            file: Some(RoomFile {
+                                room_id: room_id.clone(),
+                                event_id: event_id.clone(),
+                                kind,
+                                size,
+                                handle: FileHandle::new(source),
+                            }),
+                        },
+                        Incoming::Attachment => TransportEvent::Attachment {
+                            message: event(String::new()),
+                            file: None,
+                        },
+                    };
+                    inner.events.lock().push_back(event);
                 }
             },
         );
@@ -1529,7 +1691,7 @@ fn drain_filtered(inner: &Inner) -> Vec<TransportEvent> {
             _ if mode == ConnectionMode::Full => true,
             _ if mode == ConnectionMode::PairingOnly => {
                 let room = match &event {
-                    TransportEvent::Message(m) | TransportEvent::Attachment(m) => {
+                    TransportEvent::Message(m) | TransportEvent::Attachment { message: m, .. } => {
                         Some(m.room_id.as_str())
                     }
                     TransportEvent::Reaction(r) => Some(r.room_id.as_str()),
@@ -1968,7 +2130,9 @@ impl GatewayTransport for MatrixTransport {
         let Some(b) = backup else {
             return Ok(());
         };
-        let _write = inner.lifecycle.gate.write();
+        // a download under way lets go of the old client at once
+        let switch = inner.lifecycle.begin_switch();
+        let _write = switch.lock();
         // stop using the new client before touching the store/session files
         *inner.client.lock() = None;
         let real_store = inner.store_dir.join("store");
@@ -2134,6 +2298,19 @@ impl GatewayTransport for MatrixTransport {
                     .map_err(store),
                 _ => Ok(()),
             }
+        })
+    }
+
+    fn device_verified(&self, user_id: &str, device_id: &str) -> Result<bool, TransportError> {
+        let inner = Arc::clone(&self.inner);
+        self.bounded(async move {
+            let client = ensure_client(&inner).await?;
+            let user: OwnedUserId = user_id
+                .parse()
+                .map_err(|_| err(TransportErrorKind::Refused, "invalid user id"))?;
+            is_verified(&client, &user, device_id.into())
+                .await
+                .map_err(|_| err(TransportErrorKind::Internal, "device store"))
         })
     }
 
@@ -2317,6 +2494,38 @@ impl GatewayTransport for MatrixTransport {
         })
     }
 
+    fn fetch_file(
+        &self,
+        file: &RoomFile,
+        limit: u64,
+        within: Duration,
+        cancel: &CancelToken,
+    ) -> Result<Vec<u8>, FetchFailed> {
+        let failed = |kind, detail: &str| FetchFailed::Failed(err(kind, detail));
+        let inner = &self.inner;
+        if inner.lifecycle.is_switching() {
+            return Err(failed(TransportErrorKind::Network, "a login is under way"));
+        }
+        let _operation = inner.lifecycle.gate.read();
+        let source = file.handle.get::<MediaSource>().cloned();
+        let source = source.ok_or_else(|| failed(TransportErrorKind::Rejected, "unknown file"))?;
+        let client = inner.client.lock().clone();
+        let client =
+            client.ok_or_else(|| failed(TransportErrorKind::Unconfigured, "not logged in"))?;
+        // a login waits for the lock this holds: it is let go when one begins
+        let stop = || cancel.is_cancelled() || inner.lifecycle.is_switching();
+        self.rt.block_on(async {
+            let bytes = download(&client, source, limit, stop);
+            match tokio::time::timeout(within, bytes).await {
+                Ok(done) => done,
+                Err(_) => Err(failed(
+                    TransportErrorKind::Network,
+                    "the download timed out",
+                )),
+            }
+        })
+    }
+
     fn edit_message(
         &self,
         room_id: &str,
@@ -2441,7 +2650,7 @@ impl GatewayTransport for MatrixTransport {
 
 #[cfg(test)]
 mod tests {
-    use super::super::api_tests::{self, TestApi};
+    use super::super::api_tests::{self, Media, TestApi};
     use super::*;
 
     fn session_file(t: &MatrixTransport) -> PathBuf {
@@ -2506,25 +2715,84 @@ mod tests {
         let kind = |value: serde_json::Value| {
             incoming_kind(&serde_json::from_value::<MessageType>(value).unwrap())
         };
-        assert_eq!(
-            kind(serde_json::json!({"msgtype": "m.text", "body": "hi"})),
-            Some(Incoming::Text("hi".into()))
-        );
-        for attachment in ["m.image", "m.file", "m.audio", "m.video"] {
-            assert_eq!(
-                kind(serde_json::json!({
-                    "msgtype": attachment, "body": "x", "url": "mxc://m.example/x"
-                })),
-                Some(Incoming::Attachment),
-                "{attachment}"
+        let text = kind(serde_json::json!({"msgtype": "m.text", "body": "hi"}));
+        assert!(matches!(text, Some(Incoming::Text(body)) if body == "hi"));
+        for (attachment, name) in [
+            ("m.file", "x"),
+            ("m.file", "notes.zip"),
+            ("m.audio", "x.png"),
+            ("m.video", "x.png"),
+        ] {
+            let value = serde_json::json!({
+                "msgtype": attachment, "body": name, "url": "mxc://m.example/x"
+            });
+            assert!(
+                matches!(kind(value), Some(Incoming::Attachment)),
+                "{attachment} {name}"
             );
         }
         for other in ["m.notice", "m.emote"] {
-            assert_eq!(
-                kind(serde_json::json!({"msgtype": other, "body": "x"})),
+            let value = serde_json::json!({"msgtype": other, "body": "x"});
+            assert!(kind(value).is_none(), "{other}");
+        }
+    }
+
+    #[test]
+    fn a_picture_or_pdf_is_told_by_what_is_said_of_it_and_a_name_is_no_caption() {
+        use serde_json::json;
+        let file = |mut value: serde_json::Value| {
+            value["url"] = json!("mxc://m.example/x");
+            match incoming_kind(&serde_json::from_value::<MessageType>(value).unwrap()) {
+                Some(Incoming::File {
+                    caption,
+                    kind,
+                    size,
+                    ..
+                }) => Some((kind, caption, size)),
+                _ => None,
+            }
+        };
+        let (image, pdf) = (FileKind::Image, FileKind::Document);
+        for (value, expected) in [
+            (
+                json!({"msgtype": "m.image", "body": "a.jpg", "info": {"size": 7}}),
+                Some((image, "", Some(7))),
+            ),
+            (
+                json!({"msgtype": "m.image", "body": "what is it?", "filename": "a.jpg"}),
+                Some((image, "what is it?", None)),
+            ),
+            (
+                json!({"msgtype": "m.image", "body": "a.jpg", "filename": "a.jpg"}),
+                Some((image, "", None)),
+            ),
+            (
+                json!({"msgtype": "m.file", "body": "read it", "filename": "A.PDF"}),
+                Some((pdf, "read it", None)),
+            ),
+            (
+                json!({"msgtype": "m.file", "body": "scan", "info": {"mimetype": "application/pdf"}}),
+                Some((pdf, "", None)),
+            ),
+            (
+                json!({"msgtype": "m.file", "body": "IMG.HEIC", "info": {"mimetype": "image/heic"}}),
+                Some((image, "", None)),
+            ),
+            (
+                json!({"msgtype": "m.file", "body": "a.zip", "info": {"mimetype": "application/zip"}}),
                 None,
-                "{other}"
-            );
+            ),
+            (
+                json!({"msgtype": "m.file", "body": "a.png", "info": {"mimetype": "application/pdf"}}),
+                Some((pdf, "", None)),
+            ),
+            (
+                json!({"msgtype": "m.file", "body": "IMG.HEIC"}),
+                Some((image, "", None)),
+            ),
+        ] {
+            let said = expected.map(|(kind, caption, size)| (kind, caption.to_string(), size));
+            assert_eq!(file(value.clone()), said, "{value}");
         }
     }
 
@@ -2566,8 +2834,7 @@ mod tests {
     }
 
     /// Alice's `device` with new keys made in `store`: the homeserver now names these for its id.
-    /// Answers its own key.
-    fn publish_device(t: &MatrixTransport, api: &TestApi, store: &Path, device: &str) -> String {
+    fn phone(t: &MatrixTransport, api: &TestApi, store: &Path, device: &str) -> Client {
         t.rt.block_on(async {
             let client = build_client_at(store, &api.url, "phone").await.unwrap();
             let session = MatrixSession {
@@ -2582,8 +2849,14 @@ mod tests {
             };
             client.restore_session(session).await.unwrap();
             client.sync_once(sync_settings(SYNC_TIMEOUT)).await.unwrap();
-            client.encryption().ed25519_key().await.unwrap()
+            client
         })
+    }
+
+    /// [`phone`], for a test that needs only the device's own key.
+    fn publish_device(t: &MatrixTransport, api: &TestApi, store: &Path, device: &str) -> String {
+        let client = phone(t, api, store, device);
+        t.rt.block_on(client.encryption().ed25519_key()).unwrap()
     }
 
     fn got_room_key(api: &TestApi, device: &str) -> bool {
@@ -2686,6 +2959,322 @@ mod tests {
         t.forget_pairing_device(ALICE, "PHONE").unwrap();
         assert_eq!(phone().local_trust_state(), LocalTrust::Unset);
         t.forget_pairing_device(ALICE, "GHOST").unwrap();
+    }
+
+    const DM: &str = "!dm:m.example";
+
+    /// A room of Alice's phone and the bot in which each reads the other.
+    struct Dm {
+        api: TestApi,
+        t: MatrixTransport,
+        phone: Client,
+        dirs: [tempfile::TempDir; 2],
+    }
+
+    impl Dm {
+        fn new() -> Self {
+            let api = TestApi::start();
+            let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+            let t = logged_in(&api, dirs[0].path());
+            t.set_allowlist(&[ALICE.to_string()]);
+            let phone = phone(&t, &api, dirs[1].path(), "PHONE");
+            let members = vec![api_tests::member(BOT), api_tests::member(ALICE)];
+            api.set_members(members.clone());
+            api.queue_sync(api_tests::joined_room(DM, ALICE, &members));
+            t.sync_once().unwrap();
+            api.queue_sync(api_tests::joined_room(DM, ALICE, &members));
+            let bot = t.inner.client.lock().clone().unwrap();
+            t.rt.block_on(async {
+                phone.sync_once(sync_settings(SYNC_TIMEOUT)).await.unwrap();
+                let key = bot.encryption().ed25519_key().await.unwrap();
+                let user: OwnedUserId = BOT.parse().unwrap();
+                share_keys_with(&phone, &user, "BOTDEV".into(), &key)
+                    .await
+                    .unwrap();
+            });
+            Self {
+                api,
+                t,
+                phone,
+                dirs,
+            }
+        }
+
+        /// The phone sends this content, encrypted; what the bot makes of it.
+        fn say(&self, content: serde_json::Value) -> Vec<TransportEvent> {
+            let id: OwnedRoomId = DM.parse().unwrap();
+            let room = self.phone.get_room(&id).unwrap();
+            let sent = async { room.send_raw("m.room.message", content).await };
+            self.t.rt.block_on(sent).unwrap();
+            let mut answer = self.api.timeline(DM, ALICE, &self.api.last_sent());
+            let keys = self.api.to_device_events(BOT, "BOTDEV");
+            answer["to_device"] = serde_json::json!({ "events": keys });
+            self.api.queue_sync(answer);
+            self.t.sync_once().unwrap()
+        }
+
+        /// The one file the bot sees in what the phone sends.
+        fn file(&self, content: serde_json::Value) -> (MessageEvent, RoomFile) {
+            let mut events = self.say(content);
+            match (events.len(), events.pop()) {
+                (1, Some(TransportEvent::Attachment { message, file })) => (message, file.unwrap()),
+                (n, last) => panic!("{n} events, {last:?}"),
+            }
+        }
+
+        /// What the phone uploads, encrypted: the `file` of a message.
+        fn upload(&self, bytes: &[u8]) -> serde_json::Value {
+            let mut reader = std::io::Cursor::new(bytes.to_vec());
+            let file = self
+                .t
+                .rt
+                .block_on(async { self.phone.upload_encrypted_file(&mut reader).await.unwrap() });
+            serde_json::to_value(file).unwrap()
+        }
+
+        /// A picture at an address with no key, as a client may send even in an encrypted room.
+        fn plain(&self, id: &str, media: Media) -> RoomFile {
+            self.api.put_media(id, media);
+            let url = format!("mxc://m.example/{id}");
+            self.file(serde_json::json!({"msgtype": "m.image", "body": "a.png", "url": url}))
+                .1
+        }
+
+        fn fetch(&self, file: &RoomFile, limit: u64) -> Result<Vec<u8>, FetchFailed> {
+            let cancel = CancelToken::default();
+            self.t
+                .fetch_file(file, limit, crate::test_script::PATIENCE, &cancel)
+        }
+
+        fn downloads(&self) -> usize {
+            self.api.count("media/download/")
+        }
+    }
+
+    fn failed(result: Result<Vec<u8>, FetchFailed>) -> TransportErrorKind {
+        match result {
+            Err(FetchFailed::Failed(e)) => e.kind,
+            other => panic!("{:?}", other.map(|bytes| bytes.len())),
+        }
+    }
+
+    #[test]
+    fn an_encrypted_picture_and_pdf_come_with_their_words_and_are_fetched_only_when_asked() {
+        let dm = Dm::new();
+        let marker = "zqMARKERqz";
+        let bytes = [b"\x89PNG\r\n\x1a\n", marker.as_bytes()].concat();
+        let lines = crate::git::log_tests::logged(|| {
+            for (msgtype, kind) in [("m.image", FileKind::Image), ("m.file", FileKind::Document)] {
+                let sealed = dm.upload(&bytes);
+                let before = dm.downloads();
+                let (message, file) = dm.file(serde_json::json!({
+                    "msgtype": msgtype, "body": format!("look {marker}"), "file": sealed,
+                    "filename": format!("{marker}.pdf"), "info": {"size": bytes.len()},
+                }));
+                assert_eq!(message.body, format!("look {marker}"));
+                assert!(message.encrypted);
+                assert_eq!(message.sender, ALICE);
+                assert_eq!(message.sender_device.as_deref(), Some("PHONE"));
+                assert_eq!((file.kind, file.size), (kind, Some(bytes.len() as u64)));
+                assert_eq!(file.event_id, message.event_id);
+                let seen = format!("{file:?}");
+                assert!(!seen.contains(marker) && !seen.contains("mxc"), "{seen}");
+                assert_eq!(dm.downloads(), before, "nothing comes by itself");
+                assert_eq!(dm.fetch(&file, 1_000).unwrap(), bytes);
+                assert_eq!(dm.downloads(), before + 2, "how much it is, then the file");
+                // and again, as nothing of it is kept
+                assert_eq!(dm.fetch(&file, 1_000).unwrap(), bytes);
+                assert_eq!(dm.downloads(), before + 4);
+            }
+        });
+        let lines = serde_json::json!(lines).to_string();
+        assert!(
+            !lines.contains(marker) && !lines.contains("mxc:"),
+            "{lines}"
+        );
+        // what the homeserver holds is not what was sent, and nothing of it is on the disk here
+        for entry in walk(dm.dirs[0].path()) {
+            let held = std::fs::read(&entry).unwrap();
+            let found = held.windows(marker.len()).any(|w| w == marker.as_bytes());
+            assert!(!found, "{}", entry.display());
+        }
+    }
+
+    fn walk(dir: &Path) -> Vec<PathBuf> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                files.extend(walk(&path));
+            } else {
+                files.push(path);
+            }
+        }
+        files
+    }
+
+    /// A room's rules are the ones of a text: an event that is not encrypted is dropped.
+    #[test]
+    fn a_picture_that_was_not_encrypted_is_ignored_and_never_fetched() {
+        let dm = Dm::new();
+        dm.api.put_media("open", Media::Bytes(b"x".to_vec()));
+        let event = serde_json::json!({
+            "type": "m.room.message", "sender": ALICE, "event_id": "$open", "origin_server_ts": 3,
+            "content": {"msgtype": "m.image", "body": "a.png", "url": "mxc://m.example/open"},
+        });
+        dm.api
+            .queue_sync(serde_json::json!({"rooms": {"join": {DM: {"timeline": {
+                "events": [event], "limited": false, "prev_batch": "p",
+            }}}}}));
+        let events = dm.t.sync_once().unwrap();
+        assert!(
+            matches!(&events[..], [TransportEvent::Ignored]),
+            "{events:?}"
+        );
+        assert_eq!(dm.downloads(), 0);
+    }
+
+    #[test]
+    fn a_file_the_homeserver_changed_is_no_file() {
+        let dm = Dm::new();
+        let sealed = dm.upload(b"what was sent");
+        for id in dm.api.media_ids() {
+            dm.api
+                .put_media(&id, Media::Bytes(b"what was not".to_vec()));
+        }
+        let content = serde_json::json!({"msgtype": "m.image", "body": "a.png", "file": sealed});
+        let (_, file) = dm.file(content);
+        let kind = failed(dm.fetch(&file, 1_000));
+        assert!(
+            !matches!(
+                kind,
+                TransportErrorKind::Network | TransportErrorKind::RateLimited
+            ),
+            "{kind:?}: it is not asked for again"
+        );
+    }
+
+    /// The first look takes no more than the limit, whatever the homeserver says of the size, and what
+    /// is too large is not asked for again.
+    #[test]
+    fn a_download_is_cut_at_the_limit_whatever_the_homeserver_says_of_its_size() {
+        let dm = Dm::new();
+        let large = vec![7; 3_000_000];
+        let whole = dm.plain("fits", Media::Unsized(large.clone()));
+        assert_eq!(dm.fetch(&whole, 3_000_000).unwrap().len(), large.len());
+        for (id, media) in [
+            ("said", Media::Bytes(large.clone())),
+            ("unsaid", Media::Unsized(large.clone())),
+            ("lie", Media::Says(1_000_000_000_000_000)),
+            // it never ends: only who counts what came leaves
+            ("endless", Media::Endless(vec![7; 2_000])),
+        ] {
+            let (file, before) = (dm.plain(id, media), dm.downloads());
+            let got = dm.fetch(&file, 1_000);
+            assert!(matches!(got, Err(FetchFailed::TooLarge)), "{id}");
+            assert_eq!(dm.downloads(), before + 1, "{id}");
+        }
+        let gone = dm.plain("gone", Media::Stalled);
+        dm.api.forget_media("gone");
+        // the body that says so is longer than the limit, and it is no file
+        assert_ne!(failed(dm.fetch(&gone, 10)), TransportErrorKind::Auth);
+    }
+
+    /// A homeserver that says something else the second time: no header of it reserves memory. Were the
+    /// SDK's progress observed, this would end the test process.
+    #[test]
+    fn a_size_that_is_a_lie_the_second_time_ends_nothing() {
+        let dm = Dm::new();
+        let lie = Media::Turns(vec![
+            Media::Bytes(b"x".to_vec()),
+            Media::Says(1_000_000_000_000_000),
+        ]);
+        let file = dm.plain("lie", lie);
+        assert_eq!(failed(dm.fetch(&file, 1_000)), TransportErrorKind::Network);
+        let larger = Media::Turns(vec![Media::Bytes(vec![7]), Media::Bytes(vec![7; 2_000])]);
+        let file = dm.plain("larger", larger);
+        assert!(matches!(dm.fetch(&file, 1_000), Err(FetchFailed::TooLarge)));
+    }
+
+    /// One that never ends stops at its time, when its chat ends, and when a login needs the client;
+    /// the room goes on meanwhile.
+    #[test]
+    fn a_download_that_never_ends_is_let_go() {
+        let dm = Dm::new();
+        let file = dm.plain("slow", Media::Stalled);
+        let cancel = CancelToken::default();
+        let short = Duration::from_millis(60);
+        let kind = failed(dm.t.fetch_file(&file, 5_000, short, &cancel));
+        assert_eq!(kind, TransportErrorKind::Network);
+
+        let started = dm.downloads();
+        let running = |n: usize| {
+            crate::serve::feature_tests::wait_for("the download", || dm.downloads() == n);
+        };
+        let long = crate::test_script::PATIENCE * 10;
+        std::thread::scope(|scope| {
+            let fetching = scope.spawn(|| failed(dm.t.fetch_file(&file, 5_000, long, &cancel)));
+            running(started + 2);
+            let said = dm.say(serde_json::json!({"msgtype": "m.text", "body": "meanwhile"}));
+            assert!(
+                matches!(&said[..], [TransportEvent::Message(m)] if m.body == "meanwhile"),
+                "{said:?}"
+            );
+            assert!(!fetching.is_finished());
+            cancel.cancel();
+            assert_eq!(fetching.join().unwrap(), TransportErrorKind::Network);
+
+            let open = CancelToken::default();
+            let fetching = scope.spawn({
+                let (dm, file) = (&dm, &file);
+                move || failed(dm.t.fetch_file(file, 5_000, long, &open))
+            });
+            running(started + 4);
+            dm.t.login(login_request(&dm.api, None)).unwrap();
+            assert_eq!(fetching.join().unwrap(), TransportErrorKind::Network);
+        });
+        assert_eq!(dm.downloads(), started + 4);
+    }
+
+    /// The adapter keeps no way to a file: the key is in the handle alone, and a handle to nothing is
+    /// not asked for.
+    #[test]
+    fn the_way_to_a_file_goes_with_who_holds_it() {
+        let dm = Dm::new();
+        let mut file = dm.plain("one", Media::Bytes(b"x".to_vec()));
+        let held = file.handle.clone();
+        assert_eq!(dm.fetch(&file, 10).unwrap(), b"x");
+        file.handle = FileHandle::default();
+        assert_ne!(held, file.handle);
+        let before = dm.downloads();
+        assert_eq!(failed(dm.fetch(&file, 10)), TransportErrorKind::Rejected);
+        assert_eq!(dm.downloads(), before);
+    }
+
+    #[test]
+    fn a_device_is_asked_again_whether_it_is_verified() {
+        let dm = Dm::new();
+        let alice: OwnedUserId = ALICE.parse().unwrap();
+        assert!(!dm.t.device_verified(ALICE, "PHONE").unwrap());
+        assert!(!dm.t.device_verified(ALICE, "GHOST").unwrap());
+        assert!(dm.t.device_verified("nobody", "PHONE").is_err());
+        let bot = dm.t.inner.client.lock().clone().unwrap();
+        let trust = |trust| {
+            dm.t.rt.block_on(async {
+                let encryption = bot.encryption();
+                let phone = encryption.get_device(&alice, "PHONE".into()).await;
+                phone
+                    .unwrap()
+                    .unwrap()
+                    .set_local_trust(trust)
+                    .await
+                    .unwrap();
+            });
+        };
+        trust(LocalTrust::Verified);
+        assert!(dm.t.device_verified(ALICE, "PHONE").unwrap());
+        trust(LocalTrust::BlackListed);
+        assert!(!dm.t.device_verified(ALICE, "PHONE").unwrap());
     }
 
     #[test]
@@ -2835,6 +3424,7 @@ mod tests {
             encrypted: true,
             body: "x".into(),
             sent_at: None,
+            reply_to: None,
         })
     }
 

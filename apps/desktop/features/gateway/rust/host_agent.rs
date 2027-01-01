@@ -11,8 +11,9 @@ use super::core::agent::{
 use super::core::cards::CardKey;
 use crate::agent::backend::AgentModel;
 use crate::agent::cards::{CardPlace, CardReply, ALREADY_ANSWERED};
-use crate::agent::events::AgentEvent;
-use crate::agent::host_chats::{ChatNews, ChatSink, HostChats, HostMessage};
+use crate::agent::events::{AgentEvent, ContextRef};
+use crate::agent::files::{FileKind, FileRefused};
+use crate::agent::host_chats::{ChatNews, ChatSink, HostChats, HostMessage, SendRefused};
 use crate::agent::host_settings::host_permission_mode;
 use crate::agent::session::{AgentSessions, SessionOrigin, AGENT_UNAVAILABLE};
 use crate::features::host::Host;
@@ -248,33 +249,35 @@ impl AgentPort for HostAgent {
         }
     }
 
-    fn send(&self, chat_id: &str, text: &str) -> Result<(), String> {
-        let agent = self.agent()?;
-        let (open, sink) = self
-            .opens
-            .lock()
-            .get(chat_id)
-            .cloned()
-            .ok_or_else(|| "chat is not open".to_string())?;
-        agent
-            .send(
-                &open,
-                SessionOrigin::HostGateway,
-                Some(room_sink(
-                    sink,
-                    Arc::downgrade(agent.sessions()),
-                    open.label.clone(),
-                    chat_id.to_string(),
-                )),
-                HostMessage::text(text),
-            )
-            .map_err(|e| e.to_string())?;
+    fn takes_files(&self, chat_id: &str, kinds: &[FileKind]) -> Result<(), FileRefused> {
+        match (self.running(), self.opened(chat_id)) {
+            (Some(agent), Some(open)) => agent.takes_files(&open, kinds),
+            // the send says what is wrong
+            _ => Ok(()),
+        }
+    }
+
+    fn send(&self, chat_id: &str, message: HostMessage) -> Result<Vec<ContextRef>, SendRefused> {
+        let closed = || SendRefused::Failed("chat is not open".to_string());
+        let agent = self.agent().map_err(SendRefused::Failed)?;
+        let (open, sink) = self.opens.lock().get(chat_id).cloned().ok_or_else(closed)?;
+        let saved = agent.send_saving(
+            &open,
+            SessionOrigin::HostGateway,
+            Some(room_sink(
+                sink,
+                Arc::downgrade(agent.sessions()),
+                open.label.clone(),
+                chat_id.to_string(),
+            )),
+            message,
+        )?;
         if !self.is_open(chat_id) {
             // the gateway stopped or the chat was closed before the agent knew of this message
             agent.close(&open.label, chat_id);
-            return Err("chat is not open".into());
+            return Err(closed());
         }
-        Ok(())
+        Ok(saved)
     }
 
     fn close_chat(&self, chat_id: &str) {

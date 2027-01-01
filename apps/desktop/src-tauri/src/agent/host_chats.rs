@@ -103,6 +103,13 @@ struct Ready {
     saved: SavedFiles,
 }
 
+impl Ready {
+    /// The files that came with it, where they are now.
+    fn new_files(&self) -> Vec<ContextRef> {
+        self.context[self.context.len() - self.saved.paths.len()..].to_vec()
+    }
+}
+
 /// The files a send saved: taken away again when it ends before the message has a place (the note, or
 /// the agent's queue).
 #[derive(Default)]
@@ -243,15 +250,18 @@ struct Sending {
 /// How many sends are remembered, those that are not over yet aside.
 const REMEMBERED_SENDS: usize = 256;
 
+/// What a send came to: where the files that came with it are in the vault, in order.
+type Sent = Result<Vec<ContextRef>, SendRefused>;
+
 /// What a send came to, once it is over; who repeats it meanwhile waits.
 #[derive(Default)]
 struct Answer {
-    said: Mutex<Option<Result<(), SendRefused>>>,
+    said: Mutex<Option<Sent>>,
     over: Condvar,
 }
 
 impl Answer {
-    fn wait(&self) -> Result<(), SendRefused> {
+    fn wait(&self) -> Sent {
         let mut said = self.said.lock();
         loop {
             if let Some(answer) = said.as_ref() {
@@ -261,7 +271,7 @@ impl Answer {
         }
     }
 
-    fn set(&self, answer: Result<(), SendRefused>) {
+    fn set(&self, answer: Sent) {
         self.said.lock().get_or_insert(answer);
         self.over.notify_all();
     }
@@ -277,12 +287,7 @@ type SendKey = (String, Uuid);
 
 impl Sends {
     /// `send`, or the answer of the first send of this message to this chat.
-    fn once(
-        &self,
-        chat_id: &str,
-        message_id: Uuid,
-        send: impl FnOnce() -> Result<(), SendRefused>,
-    ) -> Result<(), SendRefused> {
+    fn once(&self, chat_id: &str, message_id: Uuid, send: impl FnOnce() -> Sent) -> Sent {
         /// A send that panics is over too.
         struct Over(Arc<Answer>);
         impl Drop for Over {
@@ -673,6 +678,18 @@ impl HostChats {
         sink: Option<ChatSink>,
         message: HostMessage,
     ) -> Result<(), SendRefused> {
+        self.send_saving(chat, origin, sink, message).map(drop)
+    }
+
+    /// [`Self::send`], for a caller that names the files again later ([`HostMessage::context`]): where
+    /// each of [`HostMessage::files`] was saved, in their order.
+    pub fn send_saving(
+        &self,
+        chat: &HostChat,
+        origin: SessionOrigin,
+        sink: Option<ChatSink>,
+        message: HostMessage,
+    ) -> Result<Vec<ContextRef>, SendRefused> {
         let Ok(id) = Uuid::try_parse(&message.id) else {
             return Err(SendRefused::Invalid("a message id must be a UUID".into()));
         };
@@ -687,7 +704,7 @@ impl HostChats {
         origin: SessionOrigin,
         sink: Option<ChatSink>,
         message: HostMessage,
-    ) -> Result<(), SendRefused> {
+    ) -> Sent {
         let sending = Arc::new(Sending {
             chat_id: chat.chat_id.clone(),
             ended: AtomicBool::new(false),
@@ -696,7 +713,9 @@ impl HostChats {
         let sent = self.ready(chat, message).and_then(|message| {
             #[cfg(test)]
             run(&self.ready_hook);
+            let saved = message.new_files();
             self.send_unless_ended(chat, origin, sink, message, &sending)
+                .map(|()| saved)
         });
         self.sending.lock().retain(|s| !Arc::ptr_eq(s, &sending));
         if sent.is_err() && sending.ended.load(Ordering::SeqCst) {
