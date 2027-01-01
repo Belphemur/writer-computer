@@ -402,7 +402,7 @@ mod tests {
             file: "agent/binary.rs",
             call: "spawner.command(program)",
             cfg: None,
-            why: "env_clear + `agent::env::current`, which reads `host_env::vars`",
+            why: "`helper_command`: env_clear + its callers' env, from `agent::env` over `host_env::vars`",
         },
         Exempt {
             file: "agent/config_sync.rs",

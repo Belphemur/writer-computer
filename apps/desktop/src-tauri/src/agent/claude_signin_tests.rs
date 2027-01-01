@@ -5,6 +5,7 @@ use super::super::mcp_servers::{McpServerDef, McpTransport};
 use super::super::ports::NotGiven;
 use super::*;
 use crate::features::scope::Spawner;
+use crate::spawn_identity::SpawnIdentity;
 use crate::test_script::{write_program, HANG, PATIENCE};
 use serde_json::json;
 use std::path::Path;
@@ -82,7 +83,7 @@ fn program(dir: &Path, answers: &[Value]) -> std::path::PathBuf {
     write_program(
         &path,
         &format!(
-            "#!/bin/sh\nd=\"${{0%/*}}\"\necho $$ > \"$d/pid\"\nexec 3< \"$d/answers\"\n\
+            "#!/bin/sh\nd=\"${{0%/*}}\"\necho $$ > \"$d/pid\"\nenv > \"$d/env\"\nexec 3< \"$d/answers\"\n\
              while read -r line; do\nprintf '%s\\n' \"$line\" >> \"$d/asked\"\n\
              IFS= read -r answer <&3 || {{ : > \"$d/silent\"; {HANG}; }}\nprintf '%s\\n' \"$answer\"\ndone\n"
         ),
@@ -114,11 +115,18 @@ fn notes() -> McpServerDef {
 }
 
 fn with<T>(answers: &[Value], work: impl FnOnce(&HelperCtx<'_>, GivenNow<'_>, &Path) -> T) -> T {
+    with_spawner(&Spawner::detached(), answers, work)
+}
+
+fn with_spawner<T>(
+    spawner: &Spawner,
+    answers: &[Value],
+    work: impl FnOnce(&HelperCtx<'_>, GivenNow<'_>, &Path) -> T,
+) -> T {
     let dir = tempfile::tempdir().unwrap();
     let program = program(dir.path(), answers);
-    let spawner = Spawner::detached();
     let ctx = HelperCtx {
-        spawner: &spawner,
+        spawner,
         program: &program,
         cwd: dir.path(),
         label: "w",
@@ -130,6 +138,40 @@ fn with<T>(answers: &[Value], work: impl FnOnce(&HelperCtx<'_>, GivenNow<'_>, &P
         Ok(Some((Launch::Argv(args), Vec::new())))
     };
     work(&ctx, &given, dir.path())
+}
+
+/// It is a child of the server's agents: their home and folders, the values it was given, and nothing of
+/// the environment it was started from that a chat's Claude would not get.
+#[test]
+fn it_runs_as_the_servers_agents_do() {
+    let data = tempfile::tempdir().unwrap();
+    let identity = SpawnIdentity::for_host_data_dir(&data.path().join("writer"));
+    crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
+    let of_the_host = identity.env.clone();
+    let spawner = Spawner::for_host(std::sync::Arc::new(identity));
+    let answers = [said(1, json!({})), state(2, "connected")];
+    let given = [("NOTES_KEY".to_string(), "sentinel-value".to_string())];
+    let (got, chats) = with_spawner(&spawner, &answers, |ctx, _, dir| {
+        let servers = || Ok(Some((Launch::Argv(Vec::new()), given.to_vec())));
+        check(ctx, &servers).unwrap();
+        let got = std::fs::read_to_string(dir.join("env")).unwrap();
+        (got, env::for_chat(ctx.spawner, &given, None, ctx.root))
+    });
+    let got: std::collections::HashMap<_, _> =
+        got.lines().filter_map(|l| l.split_once('=')).collect();
+    assert!(of_the_host.iter().any(|(name, _)| name == "HOME"));
+    for (name, value) in of_the_host.iter().chain(&given) {
+        assert_eq!(got.get(name.as_str()), Some(&value.as_str()), "{name}");
+    }
+    // a shell sets these by itself
+    let of_a_shell = ["PWD", "OLDPWD", "SHLVL", "_", "__CF_USER_TEXT_ENCODING"];
+    let named = |name: &str| chats.iter().any(|(n, _)| n == name);
+    let more: Vec<_> = got
+        .keys()
+        .filter(|n| n.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+        .filter(|n| !named(n) && !of_a_shell.contains(n))
+        .collect();
+    assert!(more.is_empty(), "{more:?}");
 }
 
 /// What the program was asked.

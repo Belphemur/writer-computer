@@ -7,6 +7,7 @@
 //! What it reads has an address with a state in it: nothing here logs, and no text of Claude's leaves.
 
 use super::backend::HelperCtx;
+use super::binary::helper_command;
 use super::claude_stream::{
     build_control_args, encode_initialize, encode_mcp_request, parse_control_answer,
     parse_mcp_status, ControlAnswer, McpRequest,
@@ -60,18 +61,12 @@ impl Control {
             return Err(Failure::NoSignIn);
         };
         let injected: Vec<_> = ctx.injected_env.iter().cloned().chain(values).collect();
-        let mut cmd = ctx.spawner.command(ctx.program);
-        cmd.args(build_control_args())
-            .args(servers)
-            .current_dir(ctx.cwd)
-            .env_clear()
-            .envs(env::for_chat(ctx.spawner, &injected, None, ctx.root))
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+        let env = env::for_chat(ctx.spawner, &injected, None, ctx.root);
+        let args = build_control_args().into_iter().chain(servers);
+        let mut cmd = helper_command(ctx.spawner, ctx.program, args, ctx.cwd, env);
         let mut child = ctx
             .spawner
-            .process(&mut cmd)
+            .process(cmd.stdin(Stdio::piped()))
             .map_err(|_| Failure::NoAnswer)?;
         let (stdin, stdout) = (child.take_stdin(), child.take_stdout());
         let (tx, from) = channel();

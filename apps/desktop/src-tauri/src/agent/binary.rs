@@ -18,6 +18,7 @@ use crate::spawn_identity::SpawnIdentity;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -394,23 +395,34 @@ fn capture_command(
     max_out: u64,
     injected: &[(String, String)],
 ) -> (Command, RunOptions) {
-    let mut cmd = spawner.command(program);
-    cmd.args(args)
-        .env_clear()
-        .envs(super::env::current_with(
-            spawner.identity().as_deref(),
-            injected,
-            None,
-        ))
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    let env = super::env::current_with(spawner.identity().as_deref(), injected, None);
+    let cmd = helper_command(spawner, program, args, cwd, env);
     let mut opts = RunOptions::new(timeout).max_out(max_out);
     if let Some(text) = stdin_text {
         opts = opts.stdin(text);
     }
     (cmd, opts)
+}
+
+/// A `claude` Writer runs outside a chat, held as an agent's child ([`Spawner::command`]) and with
+/// `env` alone, which `agent::env` made. Its stdout is read, its stderr goes nowhere, and it has no
+/// stdin unless the caller gives it one.
+pub(super) fn helper_command(
+    spawner: &Spawner,
+    program: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    cwd: &Path,
+    env: Vec<(String, String)>,
+) -> Command {
+    let mut cmd = spawner.command(program);
+    cmd.args(args)
+        .env_clear()
+        .envs(env)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    cmd
 }
 
 /// [`run_capture`] for a probe: no stdin, in the temp dir, the first 16 KiB.
