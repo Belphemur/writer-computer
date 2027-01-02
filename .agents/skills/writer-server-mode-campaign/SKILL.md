@@ -1,7 +1,7 @@
 ---
 name: writer-server-mode-campaign
 description: Keep writer-computer server-mode phase state current.
-version: 0.12.30
+version: 0.12.31
 author: Writer maintainers
 license: MIT
 platforms: [linux]
@@ -44,6 +44,7 @@ campaign current so any session resumes from the file, not from context. The fil
 - An owner branch-review issue on the lane (a new GitHub issue with a finding table / "Decisions needed" / a fix round on it): also load `references/owner-issue-fix-rounds.md` (read the whole issue + comments first, spot-verify at the then-head, auto-mode decisions posted as a comment, owner override recorded on the issue and in the brief, base line pinned in the brief/cont, queue behind the running round, close the board row only on verified deliverables, then post a closing summary comment and close the issue — `gh issue close <N> --reason completed`).
 - When the phase touches the host feature plan (`manifest.host`, `HostKind::runs_feature`, `host.info.features`, `SHIPPED_HOST_PLAN`, `runnableBackends`): load `references/host-capability-parity.md`.
 - When the phase, fix round or review touches `features/gateway/` (the `gateway` feature, its `matrix/` adapter, `spike/matrix/`) — or an owner issue review round on it: load `references/matrix-gateway.md` (feature contract and registration, `matrix-sdk 0.21` + `rusqlite 0.43` dependency facts, live-verified gate shapes, the approval-path owner rulings — reactions are the plaintext approval gesture, autonomy over approvals — the fix-round shape, and the findings class of each blind pass).
+- You brief, run, review or land a lane of phase 19 (Writer's own list of MCP servers): load `references/phase-19-writer-mcp-list.md`.
 - You need an owner ruling, the scope or the ledger row of phases 9 to 18, or whether a dependency was approved: load `references/closed-phases.md`.
 
 ## Prerequisites
@@ -54,6 +55,7 @@ campaign current so any session resumes from the file, not from context. The fil
 
 - Phases 9 to 14, closed phases: see `references/closed-phases.md`.
 - **Phases 15 to 18 are built (2027-01-01), merged into the default branch on 2027-01-01 as `f2529ecc` (PR #134, from `feat/phase-15-server-parity`).** 15 a server does what the desktop does, 16 secrets export, import and sending them to a server, 17 images in a server's chats, 18 the desktop's MCP servers on a server and their sign-in. Every lane with its pull request and squash commit, what was left out and the lessons: `references/phase-15-server-parity.md`. Owner rulings and scope: `references/closed-phases.md`, with the five rulings of 2027-01-01 (supported kernel, Landlock as the fallback, global secrets, writing in a followed chat, the SDK crate). The last three lanes are #149 (one bounded picture download), #150 (lasting tool approvals in Writer's store) and #151 (the review threads of #134). PR #152 is not part of it: it lands on its own after #134. What nobody has proven on a real server or in a real window: the "not proven anywhere" lines of `TODOS.md`. Ledger rows 23 to 26.
+- **Phase 19 is decided, its lanes are not started (2027-01-02).** Writer keeps one list of MCP servers on the desktop, gives it to both agents and sends it to a server; import from an agent is on request. Phase branch `feat/phase-19-writer-mcp-list`, five lanes (A and E, then B and D, then C), ledger row 27. ADR `docs/decisions/2027-01-02-keep-one-list-of-mcp-servers-in-writer-give-it-to-both-agents-and-send-it-to-a-server.md`; rulings, lanes and brief rules: `references/phase-19-writer-mcp-list.md`.
 - A PR-wide review answered by parallel fix lanes (the round-3 review of PR #122): load `references/review-fix-lanes.md`.
 
 ## Procedure

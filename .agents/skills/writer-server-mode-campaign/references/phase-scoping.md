@@ -125,6 +125,7 @@ own ADR, spec §9.2 bullet, ledger row and bullet in SKILL.md:
 | 16    | Secrets export and import in one encrypted file, and through it the desktop's secrets on a server       | owner, in session | 24         | merged with #134: #135, #140                                                                                            |
 | 17    | Images in a server's chats, from the Matrix room and from the desktop                                   | owner, in session | 25         | merged with #134: #137, #142, #143, #146, #149                                                                          |
 | 18    | A server has the desktop's MCP servers, and the desktop signs in to them for it                         | owner, in session | 26         | merged with #134: #145, #148; the line in the Matrix room is not built                                                  |
+| 19    | One list of MCP servers in Writer, given to both agents and sent to a server                            | owner, in session | 27         | ADR accepted, lanes not started (2027-01-02); `phase-19-writer-mcp-list.md`                                             |
 
 Check `state.py show` for the next free row: issue texts guess it and are wrong once another phase
 was appended first (issue #124 said row 17, the next free one was 20).

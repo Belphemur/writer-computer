@@ -127,3 +127,5 @@ Chosen option: **A**, accepted 2026-11-24 with phase 2 built. The OpenCode half 
 - Revisit when OpenCode changes its policy order or `GET /api/config`, or Claude defers or names MCP tools differently.
 
 **Note, 2026-12-31 (phase 18).** Writer still reads no harness config file. For a Writer server it now also reads each server's definition, not only its name, through the harness's own command or API (`claude mcp get`, OpenCode's `GET /api/config`), to give a server the desktop's MCP servers. See [give a server the desktop's MCP servers, and sign in to them from the desktop](2026-12-31-give-a-server-the-desktops-mcp-servers-and-sign-in-to-them-from-the-desktop.md).
+
+**Note, 2027-01-02 (phase 19).** Writer gets a list of MCP servers of its own, and for a server on it that list, not the two switch settings, says whether it is on. Servers that are only in an agent keep the switches of this record. See [keep one list of MCP servers in Writer](2027-01-02-keep-one-list-of-mcp-servers-in-writer-give-it-to-both-agents-and-send-it-to-a-server.md).
