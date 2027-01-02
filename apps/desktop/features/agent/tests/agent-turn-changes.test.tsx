@@ -577,6 +577,18 @@ describe("TurnChangesCard", () => {
     expect(container.querySelector('[role="alert"]')!.textContent).toContain("ipc down");
   });
 
+  it("says why a file has no Undo when the answer helps", async () => {
+    const why = "Changed places with another file";
+    turnChanges.mockResolvedValue({
+      turnId: "t1",
+      files: [{ ...FILE_A, rows, undo: "unavailable", undoWhy: why }],
+    });
+    await mount(turn(summaryOf([FILE_A])));
+    expect(container.textContent).toContain(why);
+    const labels = $$("button").map((b) => b.getAttribute("aria-label") ?? "");
+    expect(labels.some((l) => l.startsWith("Undo"))).toBe(false);
+  });
+
   it("without a snapshot the counts stay and the diff says it is gone", async () => {
     turnChanges.mockResolvedValue(null);
     await mount(turn(summaryOf([FILE_A])));

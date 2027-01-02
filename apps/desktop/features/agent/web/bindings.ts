@@ -928,6 +928,8 @@ export type FileChange = {
 	/**  The note view of a Markdown file (spec "Diff"): the shared diff component's rendered mode. */
 	rendered?: NoteDiff | null,
 	undo: UndoState,
+	/**  Why there is no Undo, where the answer helps the user. */
+	undoWhy?: string | null,
 } & FileChangeSummary;
 
 /**  One changed file, as sent in `turn-changes` and stored in the chat note (paths and counts only). */

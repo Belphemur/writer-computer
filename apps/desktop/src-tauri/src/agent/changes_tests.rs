@@ -1450,26 +1450,35 @@ fn a_path_writer_wrote_itself_since_the_turn_began_is_never_asked_about() {
 
 #[test]
 fn a_file_the_user_made_in_writer_is_never_the_commands_to_undo() {
-    let (_d, root) = vault();
-    let store = ChangeStore::default();
-    store.begin_turn(CHAT, 1);
-    let t = one_command(&store, &root);
-    let answers = [
-        ("mine.base", Baseline::Absent),
-        ("made.md", Baseline::Absent),
-    ];
-    for (rel, _) in &answers {
-        std::fs::write(root.join(rel), "views: []\n").unwrap();
+    for users_too in [true, false] {
+        let (_d, root) = vault();
+        let store = ChangeStore::default();
+        store.begin_turn(CHAT, 1);
+        let t = one_command(&store, &root);
+        let mut answers = vec![("made.md", Baseline::Absent)];
+        if users_too {
+            answers.push(("mine.base", Baseline::Absent));
+            store.note_own_writes(CHAT, &root, &[root.join("mine.base")]);
+        }
+        let names: Vec<&str> = answers.iter().map(|(rel, _)| *rel).collect();
+        for rel in &names {
+            std::fs::write(root.join(rel), "views: []\n").unwrap();
+        }
+        seen_asking(&store, &root, &names, t, &answers);
+        end_command(&store, t);
+        let s = finish(&store).unwrap();
+        let undone = undo_every_row(&store, &root, &s);
+        // (beside a file nobody vouches for, what a command made may be that file's content)
+        for (path, result) in undone {
+            let expected = match users_too {
+                true => RevertResult::Unavailable,
+                false => RevertResult::Reverted,
+            };
+            assert_eq!(result, expected, "{path}");
+        }
+        assert_eq!(root.join("made.md").exists(), users_too);
+        assert_eq!(root.join("mine.base").exists(), users_too);
     }
-    store.note_own_writes(CHAT, &root, &[root.join("mine.base")]);
-    seen_asking(&store, &root, &["mine.base", "made.md"], t, &answers);
-    end_command(&store, t);
-    let s = finish(&store).unwrap();
-    let undo = ["mine.base".to_string(), "made.md".to_string()];
-    let out = store.revert(CHAT, &s.turn_id, &root, &undo).unwrap();
-    assert_eq!(out[0].result, RevertResult::Unavailable);
-    assert_eq!(out[1].result, RevertResult::Reverted);
-    assert!(root.join("mine.base").exists() && !root.join("made.md").exists());
 }
 
 #[test]
@@ -1992,4 +2001,225 @@ fn an_open_card_takes_the_calls_of_every_turn_it_spans() {
         assert!(store.keep(CHAT, turn, &root, looked).is_none());
     }
     assert_eq!(finish(&store).unwrap().files.len(), 2);
+}
+
+// ---- what Undo may not take (`restorable`) -------------------------------------------------------
+
+fn put(root: &Path, rel: &str, text: &str) {
+    std::fs::write(root.join(rel), text).unwrap();
+}
+
+fn read(root: &Path, rel: &str) -> String {
+    std::fs::read_to_string(root.join(rel)).unwrap()
+}
+
+/// A tool of Writer's moves a file.
+fn moved(store: &ChangeStore, root: &Path, from: &str, to: &str) {
+    let change = Change {
+        moves: vec![(from.into(), to.into())],
+        ..Change::default()
+    };
+    let (turn, looked) = (store.turn_of(CHAT), store.look(root, &change));
+    std::fs::rename(root.join(from), root.join(to)).unwrap();
+    assert!(store.keep(CHAT, turn, root, looked).is_none());
+}
+
+fn removed(store: &ChangeStore, root: &Path, rel: &str) {
+    tool(store, root, &[rel], || {
+        std::fs::remove_file(root.join(rel)).unwrap()
+    });
+}
+
+fn in_turn() -> (tempfile::TempDir, PathBuf, ChangeStore) {
+    let (dir, root) = vault();
+    let store = ChangeStore::default();
+    store.begin_turn(CHAT, 1);
+    (dir, root, store)
+}
+
+/// "Undo all", asked for every row whatever its state.
+fn undo_every_row(
+    store: &ChangeStore,
+    root: &Path,
+    s: &TurnChangesSummary,
+) -> Vec<(String, RevertResult)> {
+    let all: Vec<String> = s.files.iter().map(|f| f.path.clone()).collect();
+    let out = store.revert(CHAT, &s.turn_id, root, &all).unwrap();
+    out.into_iter().map(|o| (o.path, o.result)).collect()
+}
+
+/// The save is reported late: the file has moved since, once or twice.
+#[test]
+fn a_save_reported_for_a_path_the_file_has_left_takes_its_undo() {
+    for saved_at in ["a.md", "b.md"] {
+        for after_the_turn in [false, true] {
+            let (_d, root, store) = in_turn();
+            put(&root, "a.md", "one\n");
+            tool(&store, &root, &["a.md"], || put(&root, "a.md", "tool\n"));
+            if saved_at == "b.md" {
+                moved(&store, &root, "a.md", "b.md");
+            }
+            put(&root, saved_at, "tool\nUSER\n");
+            moved(&store, &root, saved_at, "c.md");
+            let report = || store.note_own_writes(CHAT, &root, &[root.join(saved_at)]);
+            if !after_the_turn {
+                report();
+            }
+            let s = finish(&store).unwrap();
+            if after_the_turn {
+                report();
+            }
+            let case = format!("{saved_at} {after_the_turn}");
+            assert_eq!(s.files.len(), 1, "{case}");
+            let undone = undo_every_row(&store, &root, &s);
+            assert_eq!(undone[0].1, RevertResult::Unavailable, "{case}");
+            assert_eq!(read(&root, "c.md"), "tool\nUSER\n", "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_users_save_under_the_other_spelling_is_kept_when_the_records_are_merged() {
+    for second_record in [true, false] {
+        let (_d, root, store) = in_turn();
+        put(&root, "plan.md", "one\n");
+        tool(&store, &root, &["plan.md"], || {
+            put(&root, "plan.md", "tool\n")
+        });
+        let t = one_command(&store, &root);
+        std::fs::rename(root.join("plan.md"), root.join("aside")).unwrap();
+        std::fs::rename(root.join("aside"), root.join("Plan.md")).unwrap();
+        if second_record {
+            let absent = [("Plan.md", Baseline::Absent)];
+            seen_asking(&store, &root, &["Plan.md"], t, &absent);
+        }
+        end_command(&store, t);
+        put(&root, "Plan.md", "tool\nUSER\n");
+        store.note_own_writes(CHAT, &root, &[root.join("Plan.md")]);
+        let s = finish(&store).unwrap();
+        for (path, result) in undo_every_row(&store, &root, &s) {
+            assert_ne!(result, RevertResult::Reverted, "{path}");
+        }
+        assert_eq!(read(&root, "Plan.md"), "tool\nUSER\n");
+    }
+}
+
+/// The deleted file's text was kept, but not the user's line in it: what the shell left is the only copy.
+#[test]
+fn a_note_the_user_saved_and_a_command_moved_is_never_deleted() {
+    for made_by_tool in [false, true] {
+        let (_d, root, store) = in_turn();
+        put(&root, "a.md", "one\n");
+        let at = if made_by_tool { "new.md" } else { "a.md" };
+        tool(&store, &root, &[at], || put(&root, at, "tool\n"));
+        put(&root, at, "tool\nUSER\n");
+        store.note_own_writes(CHAT, &root, &[root.join(at)]);
+        let t = one_command(&store, &root);
+        std::fs::rename(root.join(at), root.join("c.md")).unwrap();
+        let known = [(at, txt("one\n")), ("c.md", Baseline::Absent)];
+        seen_asking(&store, &root, &[at, "c.md"], t, &known);
+        end_command(&store, t);
+        let s = finish(&store).unwrap();
+        for (path, result) in undo_every_row(&store, &root, &s) {
+            assert_eq!(result, RevertResult::Unavailable, "{path}");
+        }
+        assert_eq!(read(&root, "c.md"), "tool\nUSER\n");
+    }
+}
+
+/// A rename in the app is no save, and nothing reports it: only that the turn's file had left tells
+/// that what is there is another one.
+#[test]
+fn a_file_put_where_the_turns_file_had_left_is_not_undone() {
+    // what the turn did with `n.md`; the user then gives their `x.md` that name
+    type Steps = fn(&ChangeStore, &Path);
+    let cases: [(&str, Steps); 6] = [
+        ("deleted", |s, r| removed(s, r, "n.md")),
+        ("made and deleted", |s, r| {
+            removed(s, r, "n.md");
+            tool(s, r, &["n.md"], || put(r, "n.md", "again\n"));
+            removed(s, r, "n.md");
+        }),
+        ("moved, then deleted", |s, r| {
+            moved(s, r, "n.md", "m.md");
+            removed(s, r, "m.md");
+        }),
+        ("moved onto a deleted one", |s, r| {
+            put(r, "m.md", "em\n");
+            removed(s, r, "m.md");
+            moved(s, r, "n.md", "m.md");
+        }),
+        ("deleted by a command", |s, r| {
+            let t = one_command(s, r);
+            std::fs::remove_file(r.join("n.md")).unwrap();
+            seen_asking(s, r, &["n.md"], t, &[("n.md", txt("old\n"))]);
+            end_command(s, t);
+        }),
+        ("edited, then deleted outside", |s, r| {
+            tool(s, r, &["n.md"], || put(r, "n.md", "tool\n"));
+            std::fs::remove_file(r.join("n.md")).unwrap();
+            seen(s, CHAT, r, &["n.md"], Instant::now());
+        }),
+    ];
+    for (case, steps) in cases {
+        for tool_edits_it in [false, true] {
+            let (_d, root, store) = in_turn();
+            put(&root, "n.md", "old\n");
+            put(&root, "x.md", "USER ONLY COPY\n");
+            steps(&store, &root);
+            std::fs::rename(root.join("x.md"), root.join("n.md")).unwrap();
+            if tool_edits_it {
+                tool(&store, &root, &["n.md"], || {
+                    put(&root, "n.md", "USER ONLY COPY\ntool\n")
+                });
+            }
+            let s = finish(&store).unwrap();
+            undo_every_row(&store, &root, &s);
+            let now = read(&root, "n.md");
+            assert!(
+                now.contains("USER ONLY COPY"),
+                "{case} {tool_edits_it}: {now}"
+            );
+        }
+    }
+}
+
+/// The turn's own file there is another matter: Undo writes the text from before it.
+#[test]
+fn a_file_a_tool_made_again_where_it_had_deleted_one_is_undone() {
+    let (_d, root, store) = in_turn();
+    put(&root, "n.md", "old\n");
+    removed(&store, &root, "n.md");
+    tool(&store, &root, &["n.md"], || put(&root, "n.md", "new\n"));
+    let s = finish(&store).unwrap();
+    let undone = undo_every_row(&store, &root, &s);
+    assert_eq!(undone, [("n.md".to_string(), RevertResult::Reverted)]);
+    assert_eq!(read(&root, "n.md"), "old\n");
+}
+
+#[test]
+fn files_that_changed_places_have_no_undo_and_say_why() {
+    for names in [&["a.md", "b.md"][..], &["a.md", "b.md", "c.md"]] {
+        let (_d, root, store) = in_turn();
+        for n in names {
+            put(&root, n, n);
+        }
+        moved(&store, &root, names[0], "t.md");
+        for pair in names.windows(2) {
+            moved(&store, &root, pair[1], pair[0]);
+        }
+        moved(&store, &root, "t.md", names[names.len() - 1]);
+        let s = finish(&store).unwrap();
+        assert_eq!(s.files.len(), names.len());
+        let d = store.detail(CHAT, &s.turn_id, &root).unwrap();
+        for f in &d.files {
+            assert_eq!(f.undo, UndoState::Unavailable);
+            let why = f.undo_why.as_deref().unwrap();
+            assert!(why.contains("Changed places"), "{why}");
+        }
+        for (_, result) in undo_every_row(&store, &root, &s) {
+            assert_eq!(result, RevertResult::Unavailable);
+        }
+        assert_eq!(read(&root, names[0]), names[1]);
+    }
 }

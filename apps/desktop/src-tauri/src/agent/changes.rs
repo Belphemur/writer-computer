@@ -40,11 +40,17 @@
 //! A move. The record follows its file ([`follow`]): one row, "Renamed", whatever the file holds, and
 //! Undo gives the file its old path back, which needs no kept text. Two records are made one when they
 //! are two spellings of one file. Where only the files are seen (a shell's `mv`), a deleted and a made
-//! file with equal text are read as a rename, and a made file has no Undo while the turn holds a deleted
-//! one whose text was not kept: it may be the only copy.
+//! file with equal text are read as a rename.
 //!
-//! The user's own edits. A file Writer's editor saved after the turn first touched it has no Undo: the
-//! end image holds both, and Undo would take the user's with the agent's.
+//! What Undo may not take. One rule, in doubt no Undo ([`restorable`]), on facts each record carries
+//! wherever its file goes and keeps when records are merged ([`FileRec::absorb`]):
+//! - the user's own edits: a save of Writer's editor on any path the file had in the turn
+//!   ([`FileRec::had`]), since the end image holds both;
+//! - another file: what is at the path once the turn's file left it ([`FileRec::gone`]), unless a tool
+//!   made it there;
+//! - the only copy: a made file, while the turn holds a deleted one that Undo would not bring back
+//!   ([`may_be_moved_here`]);
+//! - a part of a folder: a folder's move takes more along than is listed.
 //!
 //! Limits. Memory only: snapshots are never written to disk, never into the vault and never
 //! logged. A file over [`MAX_FILE_BYTES`], a binary one or one that no longer fits in
@@ -74,7 +80,7 @@ use crate::vault_ops;
 use crate::vault_writes::Change;
 use parking_lot::Mutex;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -143,6 +149,8 @@ struct Found {
     at: Place,
     snap: Snap,
     print: Snap,
+    /// Is a file there once the change was made ([`Looked::made`])?
+    left: bool,
 }
 
 impl Found {
@@ -150,6 +158,7 @@ impl Found {
         Found {
             snap: read_snap(&at.abs, true),
             print: read_snap(&at.abs, false),
+            left: false,
             at,
         }
     }
@@ -169,7 +178,18 @@ pub struct Looked {
     files: Vec<Found>,
     /// What moves, where to, and what was at that place.
     moves: Vec<(Found, Found)>,
+    folder_moved: bool,
     folders: Vec<PathBuf>,
+}
+
+impl Looked {
+    /// The change was made: what it left at each path.
+    fn made(mut self) -> Looked {
+        for found in &mut self.files {
+            found.left = vault_ops::taken(&found.at.abs);
+        }
+        self
+    }
 }
 
 /// Modified within [`RACE_WINDOW`] before now: the only files a tool can have just written.
@@ -229,8 +249,14 @@ struct FileRec {
     /// What the turn found: the file at `from`, or at `at`.
     pre: Snap,
     end: Snap,
+    /// The other paths the file had in the turn, folded ([`folded`]).
+    was: Vec<String>,
+    /// The file the turn knows is not at `at` any more, and no tool made one there since.
+    gone: bool,
     /// Another file took this one's path: what is there now is not an edit of `pre`.
     mixed: bool,
+    /// It moved with its whole folder.
+    with_folder: bool,
     /// Undo would take something that is not the agent's.
     no_undo: AtomicBool,
     reverted: AtomicBool,
@@ -245,7 +271,10 @@ impl FileRec {
             from: None,
             pre,
             end: Snap::Opaque(None),
+            was: Vec::new(),
+            gone: false,
             mixed: false,
+            with_folder: false,
             no_undo: AtomicBool::new(false),
             reverted: AtomicBool::new(false),
         }
@@ -256,7 +285,10 @@ impl FileRec {
         Self {
             command: self.command,
             from: self.from.clone(),
+            was: self.was.clone(),
+            gone: self.gone,
             mixed: self.mixed,
+            with_folder: self.with_folder,
             ..Self::new(self.by.clone(), &self.at, self.pre.clone())
         }
     }
@@ -268,6 +300,33 @@ impl FileRec {
             command: true,
             ..Self::new(by, at, pre)
         }
+    }
+
+    /// Gives the record another path, and remembers the one it had.
+    fn put_at(&mut self, at: Place) -> Place {
+        let left = std::mem::replace(&mut self.at, at);
+        self.was.push(folded(&left.rel));
+        left
+    }
+
+    /// Did the file have one of `paths` ([`folded`]) in the turn? A report comes late, and may name a
+    /// path the file has left since.
+    fn had(&self, paths: &HashSet<String>) -> bool {
+        paths.contains(&folded(&self.at.rel)) || self.was.iter().any(|p| paths.contains(p))
+    }
+
+    /// `other`, a record of what is at this one's path, is this record from now on: what keeps it from
+    /// being undone holds.
+    fn absorb(&mut self, other: FileRec) {
+        self.command |= other.command;
+        self.mixed |= other.mixed;
+        self.gone |= other.gone;
+        self.with_folder |= other.with_folder;
+        if other.no_undo.into_inner() {
+            self.no_undo.store(true, Ordering::SeqCst);
+        }
+        self.was.push(folded(&other.at.rel));
+        self.was.extend(other.was);
     }
 
     /// The file as it is now. One whose text from before was not kept is compared by its
@@ -298,19 +357,35 @@ fn tracks(files: &[FileRec], abs: &Path) -> bool {
     })
 }
 
-/// The file of record `i` is no longer where its move put it (deleted, or replaced by another): the
-/// record is again that of its first path. What was made there since becomes its end.
-fn send_home(files: &mut Vec<FileRec>, i: usize) {
+/// A path whatever the case of its letters: two spellings can be one file, and where they are not,
+/// taking them for one only costs an Undo.
+fn folded(rel: &str) -> String {
+    crate::index::resolve::lower(rel)
+}
+
+/// The file of record `i` is no longer where the turn left it (deleted, or replaced by another): the
+/// record is again that of its first path, where its file is not either. A file that is there by a tool
+/// moved there in turn: it is missed at its own first path. The places whose records came home.
+/// (Records are removed: no index from before holds after it.)
+fn send_home(files: &mut Vec<FileRec>, i: usize) -> Vec<Place> {
     let Some(home) = files[i].from.take() else {
-        return;
+        files[i].gone = true;
+        return vec![files[i].at.clone()];
     };
-    if let Some(j) = files.iter().position(|f| f.at == home) {
-        files[i].mixed = true;
-        files[i].at = home;
-        files.remove(j);
-    } else {
-        files[i].at = home;
+    let other = files.iter().position(|f| f.at == home);
+    files[i].put_at(home.clone());
+    files[i].gone = other.is_none();
+    files[i].mixed |= other.is_some();
+    let mut sent = vec![home];
+    match other {
+        Some(j) if files[j].from.is_some() => sent.extend(send_home(files, j)),
+        Some(j) => {
+            let other = files.remove(j);
+            files[i - usize::from(j < i)].absorb(other);
+        }
+        None => {}
     }
+    sent
 }
 
 /// A file moved: its record goes with it, so the turn knows where it came from. The one place that
@@ -318,22 +393,32 @@ fn send_home(files: &mut Vec<FileRec>, i: usize) {
 fn follow(files: &mut Vec<FileRec>, from: &Place, to: &Place) {
     let at = |files: &[FileRec], p: &Place| files.iter().position(|f| f.at == *p);
     // what the turn knows of the new path first: that file is gone, or is replaced now
+    let mut replaced = None;
     if let Some(j) = at(files, to) {
         if files[j].from.is_some() {
             send_home(files, j);
         } else if !files[j].pre.exists() {
-            files.remove(j);
+            replaced = Some(files.remove(j));
         }
     }
     let Some(i) = at(files, from) else { return };
+    if let Some(made) = replaced {
+        // (gone or not, it is not what is there now)
+        files[i].absorb(FileRec {
+            gone: false,
+            ..made
+        });
+    }
     if let Some(j) = at(files, to) {
         // the turn found another file there, whose text is the one to go back to
         files[j].mixed = true;
+        files[j].gone = false;
         send_home(files, i);
         return;
     }
     let rec = &mut files[i];
-    let came_from = std::mem::replace(&mut rec.at, to.clone());
+    let came_from = rec.put_at(to.clone());
+    rec.gone = false;
     if rec.pre.exists() {
         rec.from = rec.from.take().or(Some(came_from)).filter(|p| p != to);
     }
@@ -342,38 +427,56 @@ fn follow(files: &mut Vec<FileRec>, from: &Place, to: &Place) {
 /// What a change found joins `files`: the first thing known of a path wins, a move takes its record
 /// along. `kept` is what the caller's budget keeps of a file.
 fn join(files: &mut Vec<FileRec>, looked: &Looked, kept: &mut dyn FnMut(&Found) -> Snap) {
-    let mut add = |files: &mut Vec<FileRec>, found: &Found| {
-        if !files.iter().any(|f| f.at == found.at) {
+    let mut met = |files: &mut Vec<FileRec>, found: &Found| {
+        let known = files.iter().position(|f| f.at == found.at);
+        let i = known.unwrap_or_else(|| {
             files.push(FileRec::new(None, &found.at, kept(found)));
-        }
+            files.len() - 1
+        });
+        // the turn's file had left, and this one is no tool's
+        files[i].mixed |= files[i].gone && found.snap.exists();
+        i
     };
     for found in &looked.files {
-        add(files, found);
+        let i = met(files, found);
+        files[i].gone = !found.left || (files[i].gone && found.snap.exists());
     }
     for (from, to) in &looked.moves {
-        add(files, from);
+        met(files, from);
         if to.snap.exists() {
-            add(files, to);
+            met(files, to);
         }
         follow(files, &from.at, &to.at);
+        if looked.folder_moved {
+            for f in files.iter_mut().filter(|f| f.at == to.at) {
+                f.with_folder = true;
+            }
+        }
     }
 }
 
 /// The records as they are once their ends are read: a moved file that is gone is missed at its first
-/// path, and two spellings of one file are one record.
-fn settle_places(files: &mut Vec<FileRec>) {
+/// path, what is where the turn's file is gone from is another one, and two spellings of one file are
+/// one record. `read` reads the end of a record that got another place.
+fn settle_places(files: &mut Vec<FileRec>, read: &mut dyn FnMut(&FileRec) -> Snap) {
     while let Some(i) = files
         .iter()
         .position(|f| f.from.is_some() && !f.end.exists())
     {
-        send_home(files, i);
-        files[i].end = files[i].read_end(true);
+        for home in send_home(files, i) {
+            for f in files.iter_mut().filter(|f| f.at == home) {
+                f.end = read(f);
+            }
+        }
+    }
+    for f in files.iter_mut() {
+        f.mixed |= f.gone && f.end.exists();
     }
     let twins = |files: &[FileRec]| {
         let mut seen: HashMap<String, usize> = HashMap::new();
         let there = |f: &FileRec| f.from.is_none() && f.end.exists();
         for (j, f) in files.iter().enumerate().filter(|(_, f)| there(f)) {
-            let spelled = crate::index::resolve::lower(&f.at.rel);
+            let spelled = folded(&f.at.rel);
             let i = *seen.entry(spelled).or_insert(j);
             if i != j && relocate::same_entry(&files[i].at.abs, &f.at.abs) {
                 return Some((i, j));
@@ -388,16 +491,13 @@ fn settle_places(files: &mut Vec<FileRec>) {
         } else {
             (j, i)
         };
-        let other = files[new].at.clone();
-        let both = files[new].pre.exists();
-        let command = files[new].command;
-        let rec = &mut files[old];
-        rec.command |= command;
-        rec.mixed |= both;
-        if rec.pre.exists() && is_spelled(&other) {
-            rec.from = Some(std::mem::replace(&mut rec.at, other));
+        let other = files.remove(new);
+        let rec = &mut files[old - usize::from(new < old)];
+        rec.mixed |= other.pre.exists();
+        if rec.pre.exists() && is_spelled(&other.at) {
+            rec.from = Some(rec.put_at(other.at.clone()));
         }
-        files.remove(new);
+        rec.absorb(other);
     }
 }
 
@@ -480,7 +580,7 @@ struct Inner {
 /// that changes one of them did not start from the text the turn began with.
 #[derive(Default)]
 struct OwnWrites {
-    paths: std::collections::HashSet<PathBuf>,
+    paths: HashSet<PathBuf>,
     /// More than [`OWN_WRITES_MAX`] paths: nothing is vouched for in this turn any more.
     overflow: bool,
 }
@@ -624,6 +724,10 @@ fn plan(files: &[FileRec]) -> Vec<Entry> {
             (true, true) if f.pre == f.end => continue,
             (true, true) => ChangeStatus::Modified,
         };
+        // what left the trash again is not missed there
+        if status == ChangeStatus::Deleted && crate::vault_writes::in_trash(&f.at.rel) {
+            continue;
+        }
         entries.push(Entry {
             main: i,
             from: None,
@@ -717,24 +821,60 @@ fn shown(d: Option<TextDiff>) -> (Vec<DiffRow>, bool, Option<text_diff::note::No
 }
 
 /// Whether `f` could be reverted if the disk still matched the end image: what the turn found was
-/// kept, or the file was only moved and is still what it was.
+/// kept, or the file was only moved and is still what it was; and nothing says that Undo would take what
+/// is not the agent's.
 fn restorable(f: &FileRec) -> bool {
     let kept = match &f.pre {
         Snap::Text(_) => !matches!(f.end, Snap::Opaque(None)),
         Snap::Opaque(_) => f.from.is_some() && f.pre == f.end,
         Snap::Unknown(_) => false,
     };
-    kept && !f.mixed && !f.no_undo.load(Ordering::SeqCst)
+    kept && !f.mixed && !f.with_folder && !f.no_undo.load(Ordering::SeqCst)
 }
 
 /// Undo of a file the turn made deletes it. It may be the only copy of one the turn took from
-/// elsewhere, which only its text could tell: so not while a deleted file's text was not kept, nor for
-/// one a command left that has no text itself.
+/// elsewhere: so not while the turn holds a deleted file that Undo would not bring back. What a command
+/// made is only seen, so nor while any file it may come from has no Undo, nor when it has no text that
+/// could tell.
 fn may_be_moved_here(files: &[FileRec], e: &Entry) -> bool {
-    let lost = |f: &FileRec| f.pre.exists() && !f.end.exists() && !matches!(f.pre, Snap::Text(_));
     let made = &files[e.main];
+    let lost = |f: &FileRec| {
+        let deleted = f.pre.exists() && !f.end.exists();
+        let changed = f.pre != f.end || f.no_undo.load(Ordering::SeqCst);
+        !restorable(f) && (deleted || (made.command && changed))
+    };
     e.status == ChangeStatus::Added
         && (files.iter().any(lost) || (made.command && made.end.is_opaque()))
+}
+
+/// Why an entry has no Undo, where the user can do something with the answer.
+fn refusal(files: &[FileRec], e: &Entry) -> Option<&'static str> {
+    let f = &files[e.main];
+    if f.with_folder {
+        Some("Moved with its folder: project_archive or project_unarchive moves it back")
+    } else if changed_places(files, f) {
+        Some("Changed places with another file")
+    } else {
+        None
+    }
+}
+
+/// Is the old path of `f` taken by a file whose own old path is taken, and so on back to `f`? None of them
+/// can go first.
+fn changed_places(files: &[FileRec], f: &FileRec) -> bool {
+    let mut at = f;
+    for _ in files {
+        let holder = at
+            .from
+            .as_ref()
+            .and_then(|old| files.iter().find(|g| g.at == *old && g.end.exists()));
+        match holder {
+            Some(g) if std::ptr::eq(g, f) => return true,
+            Some(g) => at = g,
+            None => return false,
+        }
+    }
+    false
 }
 
 fn undo_state(files: &[FileRec], e: &Entry) -> UndoState {
@@ -745,7 +885,10 @@ fn undo_state(files: &[FileRec], e: &Entry) -> UndoState {
     if recs.iter().all(|f| f.reverted.load(Ordering::SeqCst)) {
         return UndoState::Reverted;
     }
-    if !recs.iter().all(|f| restorable(f)) || may_be_moved_here(files, e) {
+    if !recs.iter().all(|f| restorable(f))
+        || may_be_moved_here(files, e)
+        || refusal(files, e).is_some()
+    {
         return UndoState::Unavailable;
     }
     // each record is checked against the end image, a deleted one against "still absent"; the old path
@@ -931,6 +1074,7 @@ impl ChangeStore {
             return Looked {
                 files: Vec::new(),
                 moves: Vec::new(),
+                folder_moved: false,
                 folders: Vec::new(),
             };
         };
@@ -957,6 +1101,7 @@ impl ChangeStore {
                 .map(Found::read)
                 .collect(),
             moves: change.moves.iter().filter_map(pair).collect(),
+            folder_moved: change.folder_moved,
             folders: change.folders.iter().map(|rel| root.join(rel)).collect(),
         }
     }
@@ -975,6 +1120,7 @@ impl ChangeStore {
     /// it is the call's own then ([`Self::finish_late`]), never the next turn's. Asked under the lock
     /// that closes a turn.
     pub fn keep(&self, chat_id: &str, turn: u64, root: &Path, looked: Looked) -> Option<Looked> {
+        let looked = looked.made();
         let Ok(root) = root.canonicalize() else {
             return Some(looked);
         };
@@ -1083,31 +1229,32 @@ impl ChangeStore {
 
     /// Writer's own writes (the editor's saves) in the chat's vault, as the watcher reported them.
     /// The user's edit must not be undone with the agent's: a file the running turn holds already, or
-    /// that a turn which ended a moment ago left as it is now, has no Undo any more; and no baseline is
-    /// vouched for a file the running turn meets later, whatever its source says.
+    /// that a turn which ended a moment ago left as it is now, has no Undo any more, also when it had
+    /// another path when it was saved; and no baseline is vouched for a file the running turn meets
+    /// later, whatever its source says.
     pub fn note_own_writes(&self, chat_id: &str, root: &Path, paths: &[PathBuf]) {
         let Ok(root) = root.canonicalize() else {
             return;
         };
-        let wrote: std::collections::HashSet<PathBuf> = paths
+        let wrote: Vec<vault_ops::Confined> = paths
             .iter()
             .filter_map(|p| vault_ops::confine(&root, &p.to_string_lossy()).ok())
-            .map(|c| c.abs)
             .collect();
         if wrote.is_empty() {
             return;
         }
+        let saved: HashSet<String> = wrote.iter().map(|c| folded(&c.rel)).collect();
         let ended: Vec<Arc<TurnRec>> = {
             let mut g = self.inner.lock();
             let open = g.open.get(chat_id).into_iter().flat_map(|t| &t.files);
-            for f in open.filter(|f| wrote.contains(&f.at.abs)) {
+            for f in open.filter(|f| f.had(&saved)) {
                 f.no_undo.store(true, Ordering::SeqCst);
             }
             if let Some(turns) = g.turns.get_mut(chat_id).filter(|t| t.running) {
                 let own = &mut turns.own;
                 own.overflow |= own.paths.len() + wrote.len() > OWN_WRITES_MAX;
                 if !own.overflow {
-                    own.paths.extend(wrote.iter().cloned());
+                    own.paths.extend(wrote.iter().map(|c| c.abs.clone()));
                 }
             }
             let recent =
@@ -1116,7 +1263,7 @@ impl ChangeStore {
         };
         for f in ended.iter().flat_map(|t| &t.files) {
             // (one that differs was written after the turn's end: "changed since" says it)
-            if wrote.contains(&f.at.abs) && read_snap(&f.at.abs, f.keeps_text()) == f.end {
+            if f.had(&saved) && read_snap(&f.at.abs, f.keeps_text()) == f.end {
                 f.no_undo.store(true, Ordering::SeqCst);
             }
         }
@@ -1144,13 +1291,27 @@ impl ChangeStore {
         let Ok(root) = root.canonicalize() else {
             return false;
         };
-        let Some(by) = self.inner.lock().windows.explaining(chat_id, at) else {
-            return false;
-        };
         let found: Vec<Place> = paths
             .iter()
             .filter_map(|p| trackable_change(&root, p))
             .collect();
+        // whoever took it: the turn's file is not there, and what comes there next is another one
+        let absent: Vec<&Place> = found.iter().filter(|c| !vault_ops::taken(&c.abs)).collect();
+        let by = {
+            let mut g = self.inner.lock();
+            let open = g
+                .open
+                .get_mut(chat_id)
+                .into_iter()
+                .flat_map(|t| &mut t.files);
+            for f in open.filter(|f| absent.contains(&&f.at)) {
+                f.gone = true;
+            }
+            g.windows.explaining(chat_id, at)
+        };
+        let Some(by) = by else {
+            return false;
+        };
         if found.is_empty() {
             return false;
         }
@@ -1224,7 +1385,10 @@ impl ChangeStore {
             {
                 pre = None;
             }
-            let rec = FileRec::by_command(by.clone(), c, pre);
+            let rec = FileRec {
+                gone: absent.contains(&c),
+                ..FileRec::by_command(by.clone(), c, pre)
+            };
             let unknown = Snap::Unknown(Unknown::Command);
             g.track_in_session(chat_id, &root, rec.copy(), &unknown, self.max_total);
             let Some(turn) = g.open.get_mut(chat_id) else {
@@ -1271,25 +1435,28 @@ impl ChangeStore {
     /// denied edit, shows no card).
     pub fn finish(&self, closed: ClosedTurn) -> Option<TurnChangesSummary> {
         let ClosedTurn { chat_id, mut turn } = closed;
-        let mut end_bytes = 0usize;
+        let mut end_bytes;
         {
             let g = self.inner.lock();
             // what is still free after this turn's own pre-images
             let free = self.max_total.saturating_sub(g.used);
             drop(g);
             let mut budget = free;
-            for f in &mut turn.files {
-                // an unchanged-looking file needs no text: compare cheaply first
-                f.end = f.read_end(true);
-                let size = f.end.bytes();
-                if size > budget {
-                    f.end = f.read_end(false);
-                } else {
-                    budget -= size;
-                    end_bytes += size;
+            let mut read = |f: &FileRec| {
+                let end = f.read_end(true);
+                if end.bytes() > budget {
+                    return f.read_end(false);
                 }
+                budget -= end.bytes();
+                end
+            };
+            for f in &mut turn.files {
+                f.end = read(f);
             }
-            settle_places(&mut turn.files);
+            settle_places(&mut turn.files, &mut read);
+            // what is kept, once records got other ends or went
+            end_bytes = turn.files.iter().map(|f| f.end.bytes()).sum();
+            let mut budget = free.saturating_sub(end_bytes);
             // Writer stamps the notes the turn changed (a rename alone is not a change of the note),
             // and the end image of each is read again: the card, Undo and the Git history see the
             // stamped text (`vault_ops::stamp_turn_note`, spec `SPECs/note-timestamps-spec.md`)
@@ -1302,6 +1469,10 @@ impl ChangeStore {
                 .collect();
             for i in changed {
                 let f = &mut turn.files[i];
+                if f.gone {
+                    // no file of the turn's
+                    continue;
+                }
                 // the text the turn found; or, when the history of the file is lost (a shell command
                 // with no baseline, a pre-image that raced its tool), only that the turn changed it
                 let pre = match &f.pre {
@@ -1387,6 +1558,7 @@ impl ChangeStore {
                     truncated,
                     rendered,
                     undo: undo_state(&t.files, e),
+                    undo_why: refusal(&t.files, e).map(String::from),
                 }
             })
             .collect();
@@ -1410,7 +1582,7 @@ impl ChangeStore {
         for f in &mut recs {
             f.end = f.read_end(true);
         }
-        settle_places(&mut recs);
+        settle_places(&mut recs, &mut |f| f.read_end(true));
         Some(recs)
     }
 
@@ -1488,10 +1660,9 @@ impl ChangeStore {
         match undo_state(&t.files, e) {
             UndoState::Reverted => return (RevertResult::Reverted, None),
             UndoState::Unavailable => {
-                return (
-                    RevertResult::Unavailable,
-                    said("no copy from before the turn"),
-                )
+                let why = refusal(&t.files, e)
+                    .unwrap_or("no copy from before the turn, or not only the agent's changes");
+                return (RevertResult::Unavailable, said(why));
             }
             UndoState::ChangedSince => {
                 return (RevertResult::ChangedSince, said("file changed since"))

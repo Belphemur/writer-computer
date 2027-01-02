@@ -381,3 +381,121 @@ fn undo_takes_the_folders_the_turn_made_while_they_are_empty() {
         assert!(t.root.join("Kept/a.md").exists());
     }
 }
+
+/// A file put in the place of one that was set aside, and the set aside one deleted: one record takes
+/// the place of another when the turn ends, wherever they are among the others.
+#[test]
+fn a_turn_that_replaces_a_file_by_a_draft_ends() {
+    for drafted in [true, false] {
+        for more in [false, true] {
+            let draft: &[u8] = b"the user's draft\n";
+            let mut files = vec![("a.md", &b"old\n"[..]), ("z.md", b"zed\n")];
+            if !drafted {
+                files.push(("draft.md", draft));
+            }
+            let t = Turn::new(&files);
+            if drafted {
+                t.tool("create", json!({"path": "draft.md", "content": "new"}));
+            } else {
+                t.tool("append", json!({"path": "draft.md", "content": "new"}));
+            }
+            t.tool("move", json!({"path": "a.md", "to": "backup.md"}));
+            t.tool("move", json!({"path": "draft.md", "to": "a.md"}));
+            t.tool("delete", json!({"path": "backup.md", "permanent": true}));
+            if more {
+                t.tool("append", json!({"path": "z.md", "content": "more"}));
+            }
+            let session = t.store.session_summary(CHAT, &t.root).unwrap();
+            let s = t.end().unwrap();
+            let listed = |files: &[FileChangeSummary]| {
+                let mut rows: Vec<_> = files.iter().map(|f| (f.path.clone(), f.status)).collect();
+                rows.sort_by(|a, b| a.0.cmp(&b.0));
+                rows
+            };
+            let mut expected = vec![("a.md".to_string(), ChangeStatus::Modified)];
+            if !drafted {
+                // the user's own file is missed where it was
+                expected.push(("draft.md".into(), ChangeStatus::Deleted));
+            }
+            if more {
+                expected.push(("z.md".into(), ChangeStatus::Modified));
+            }
+            assert_eq!(listed(&s.files), expected);
+            assert_eq!(listed(&session.files), expected);
+            assert_eq!(t.state(&s, "a.md"), UndoState::Unavailable);
+            let a = t.text("a.md");
+            let all: Vec<&str> = s.files.iter().map(|f| f.path.as_str()).collect();
+            t.undo(&s, &all);
+            assert_eq!(t.text("a.md"), a);
+            if !drafted {
+                assert_eq!(t.text("draft.md").as_bytes(), draft);
+            }
+            if more {
+                assert_eq!(t.text("z.md"), "zed\n");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_note_the_user_made_where_a_file_was_moved_from_is_not_undone() {
+    for reported in [true, false] {
+        let t = Turn::new(&[("a.md", b"old\n")]);
+        t.tool("move", json!({"path": "a.md", "to": "b.md"}));
+        std::fs::write(t.root.join("a.md"), "USER NEW NOTE\n").unwrap();
+        if reported {
+            let saved = [t.root.join("a.md")];
+            t.store.note_own_writes(CHAT, &t.root, &saved);
+        }
+        t.tool("delete", json!({"path": "b.md", "permanent": true}));
+        let s = t.end().unwrap();
+        assert_eq!(rows(&s), [(ChangeStatus::Modified, "a.md", None)]);
+        assert_eq!(t.undo(&s, &["a.md"]), [RevertResult::Unavailable]);
+        // (nor stamped at the turn's end: it is no note of the turn's)
+        assert_eq!(t.text("a.md"), "USER NEW NOTE\n");
+    }
+}
+
+#[test]
+fn undo_puts_a_file_taken_out_of_the_trash_back_in_it() {
+    for (name, content) in [("n.md", &b"only copy\n"[..]), ("p.png", PNG)] {
+        let from = format!(".writer/trash/1-run/{name}");
+        let t = Turn::new(&[(&from, content)]);
+        let before = t.files();
+        t.tool("move", json!({"path": from, "to": name}));
+        let s = t.end().unwrap();
+        assert_eq!(rows(&s), [(ChangeStatus::Renamed, name, Some(&*from))]);
+        assert_eq!(t.undo(&s, &[name]), [RevertResult::Reverted]);
+        assert_eq!(t.files(), before);
+    }
+}
+
+/// A folder holds more than its rows (the chats, the memory): a part of it is not moved back.
+#[test]
+fn an_archived_project_has_no_undo_and_says_which_tool_takes_it_back() {
+    let project = b"---\ncopilot-project-id: p1\ncopilot-project-name: Demo\n---\nbody\n";
+    let t = Turn::new(&[
+        ("Projects/Demo/project.md", project),
+        ("Projects/Demo/a.md", b"a\n"),
+        ("Projects/Demo/in/b.png", PNG),
+        (
+            "Projects/Demo/.chats/2027-01-01-1000-c-00000000.md",
+            b"---\nid: x\n---\nchat\n",
+        ),
+        ("Projects/Demo/.memory/fact.md", b"fact\n"),
+    ]);
+    t.tool("project_archive", json!({"path": "Projects/Demo"}));
+    let archived = t.files();
+    assert!(archived.iter().all(|(p, _)| !p.starts_with("Projects/")));
+    let s = t.end().unwrap();
+    let d = t.store.detail(CHAT, &s.turn_id, &t.root).unwrap();
+    assert_eq!(d.files.len(), 3, "{:?}", rows(&s));
+    for f in &d.files {
+        assert_eq!(f.undo, UndoState::Unavailable);
+        let why = f.undo_why.as_deref().unwrap();
+        assert!(why.contains("project_unarchive"), "{why}");
+    }
+    let all: Vec<&str> = s.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(t.undo(&s, &all), [RevertResult::Unavailable; 3]);
+    assert_eq!(t.files(), archived);
+}

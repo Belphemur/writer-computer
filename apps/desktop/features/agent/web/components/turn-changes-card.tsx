@@ -103,6 +103,7 @@ export function TurnChangesCard({ chatId, turn }: { chatId: string; turn: Turn }
     if (d?.undo === "changed-since" || outcome?.result === "changed-since")
       return <span className="text-[11px] text-text-muted">File changed since</span>;
     if (d?.undo === "reverted") return <span className="text-[11px] text-text-muted">Undone</span>;
+    if (d?.undoWhy) return <span className="text-[11px] text-text-muted">{d.undoWhy}</span>;
     return null;
   };
 

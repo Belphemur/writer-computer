@@ -610,7 +610,16 @@ When a turn ends and the agent changed vault files, a card at the end of that tu
 - In the server process the backend starts (OpenCode: one `writer mcp` for all chats of a vault, which cannot say which chat called it): the call of a tool that writes opens a window like a shell command's (above), so the watcher's reports are the call's, `by command`, with the Git baseline as pre-image when there is one. The same limits hold: no hidden file, and a change reported after the turn ended is not its.
 - The tools of the version history (`git_restore`, `git_sync`, `git_resolve`) make versions of their own, so what they change is never the turn's.
 
-**When there is no Undo.** An Undo must never lose a file or the user's own work, so beside a file with no kept text these have none: a file the user saved in the app during the turn after the agent changed it (the watcher's own-write list); a file made in a turn that also deleted one whose text was not kept (a shell's or a backend's move is not known as one: what looks new can be the only copy); a file other than text that a command made; a file that took the place of one the turn moved or deleted.
+**When there is no Undo.** An Undo must never lose a file or the user's own work: in doubt the row is listed and has none. The facts are on the file's record in `agent/changes.rs`, which goes where the file goes and keeps them when two records turn out to be one file (`restorable`). Beside a file with no kept text these have no Undo:
+
+- a file the user saved in the app after the agent changed it (the watcher's own-write list), on any path it had in the turn: the report can come after the move, also a moment after the turn's end;
+- another file that is now where the turn's file was deleted or moved from (the user made it, or gave one of theirs that name), unless a tool of Writer's made it there; it is not stamped at the turn's end either;
+- a file that took the place of one the turn moved or deleted;
+- a file made in a turn that also deleted one Undo would not bring back (a shell's or a backend's move is not known as one: what looks new can be the only copy); one a command made, also beside any other changed file with no Undo, and when it is not text;
+- what moved with its whole folder (`project_archive`, `project_unarchive`): the chats and the memory in it are not listed, so a part would be moved back. The row names the two tools (`undoWhy`);
+- files that changed places with each other: none of them can go first. The row says so.
+
+A file taken out of a host's trash (`.writer/trash`) was moved: Undo puts it back there.
 
 Tests: `agent/tool_turn_tests.rs` (the real tools, to the card and its Undo), `runner_tests::what_a_tool_writes_after_a_stop_is_not_the_next_turns`, `serve/git_tests.rs::what_writers_tools_write_in_a_turn_is_the_agents_version`, `runner_tests::what_an_in_process_tool_writes_is_on_the_card_with_its_undo`, `features/opencode/rust/host_tests.rs::what_a_tool_of_its_writer_server_writes_is_a_change_of_the_turn`, `vault_writes.rs`.
 

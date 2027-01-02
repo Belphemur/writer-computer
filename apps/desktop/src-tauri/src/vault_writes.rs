@@ -26,6 +26,8 @@ pub struct Change {
     pub files: Vec<String>,
     /// Files given another path: from, to.
     pub moves: Vec<(String, String)>,
+    /// The moves are those of a whole folder, which holds more than what is told of it here.
+    pub folder_moved: bool,
     /// Folders made.
     pub folders: Vec<String>,
 }
@@ -125,19 +127,24 @@ pub(crate) fn moving<T, E>(
     work: impl FnOnce() -> Result<T, E>,
 ) -> Result<T, E> {
     let change = |root: &Path| {
-        let mut change = Change::default();
-        let listed = |p: &Path| in_vault(root, p).filter(|rel| !staged(rel));
+        let mut change = Change {
+            folder_moved: std::fs::symlink_metadata(from).is_ok_and(|m| m.is_dir()),
+            ..Change::default()
+        };
         for p in files_at(from) {
             let there = match p.strip_prefix(from) {
                 Ok(rest) if !rest.as_os_str().is_empty() => to.join(rest),
                 _ => to.to_path_buf(),
             };
-            match (listed(&p), listed(&there)) {
+            // what comes out of the trash was a file of the vault: only a temporary name is no source
+            let source = in_vault(root, &p).filter(|rel| !temporary(rel));
+            let target = in_vault(root, &there).filter(|rel| !staged(rel));
+            match (source, target) {
                 (Some(a), Some(b)) if !(kept_apart(&a) && kept_apart(&b)) => {
                     change.moves.push((a, b));
                 }
                 // a staged file is given its name, or a file is set aside on its way out
-                (Some(one), None) | (None, Some(one)) if !kept_apart(&one) => {
+                (Some(one), None) | (None, Some(one)) if !kept_apart(&one) && !staged(&one) => {
                     change.files.push(one);
                 }
                 _ => {}
@@ -205,8 +212,16 @@ fn in_vault(root: &Path, path: &Path) -> Option<String> {
 /// On its way: a temporary file (or what is in a temporary folder) that gets its name later, or the
 /// trash a removed file goes to.
 fn staged(rel: &str) -> bool {
+    temporary(rel) || in_trash(rel)
+}
+
+fn temporary(rel: &str) -> bool {
     rel.split('/').any(crate::vault_ops::is_temp_name)
-        || Path::new(rel).starts_with(crate::open_folder::OWN_TRASH)
+}
+
+/// In the trash a host keeps in the vault.
+pub(crate) fn in_trash(rel: &str) -> bool {
+    Path::new(rel).starts_with(crate::open_folder::OWN_TRASH)
 }
 
 /// A chat note, which the agent's core writes and versions itself.
