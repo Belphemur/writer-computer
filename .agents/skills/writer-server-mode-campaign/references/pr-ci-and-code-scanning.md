@@ -51,6 +51,11 @@ when the owner steers to look at CI/CodeQL comments.
   the value), or drop the field. Do not widen the log to avoid the rule and never add an allowlist comment
   to hide a real secret. Where a value is genuinely needed for diagnosis, log its existence and a short
   derived tag (a hash prefix), not the bytes.
+- **`rust/hard-coded-cryptographic-value` is one alert for each literal that reaches a password**, tests
+  included. All tests of the encrypted export take `secret_export::TEST_PASSWORD` and `WRONG_PASSWORD` and
+  make near misses from them, so a new test adds no alert. Code scanning is GitHub's default setup: it has
+  no config file, so a folder cannot be left out without changing how the repository is run (the owner's
+  call). What is left is dismissed as "used in tests".
 - A work item created by a steer ("make the CodeQL comment a task in the current run") is a normal board row:
   it takes the next `T<n>`, is verified like any other task (signed commit, clean tree, gates, per-alert
   grep of the changed line), and the closing summary names each alert id → what changed.

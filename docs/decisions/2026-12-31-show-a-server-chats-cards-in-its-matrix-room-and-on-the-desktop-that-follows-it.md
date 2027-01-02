@@ -123,8 +123,8 @@ The room's checks of the 2026-12-30 decision hold, with ♾️ for 🔁 and with
 - [ ] Both answer at the same time, 100 times: one action, one "Already answered", both copies closed with the same outcome.
 - [ ] No answer for longer than every old limit (a fake clock): the card is open, the agent was told that it waits, and an answer then does the action once.
 - [ ] Stop closes both copies and the call ends. A lost connection changes nothing, and the next snapshot has the card.
-- [ ] `skill_create` in `suggest` mode on a server writes the skill after ✅ and nothing after ❌.
-- [ ] ♾️ from the room and "Always allow" from the pane give the same entry in the store; the next run asks nothing, also after a restart. "Always allow" with a "no" in the native dialog sends nothing.
+- [x] `skill_create` in `suggest` mode on a server writes the skill after ✅ and nothing after ❌ (`serve::agent_host_tests::a_call_that_needs_the_user_waits_for_their_answer_on_a_host`).
+- [ ] ♾️ from the room and "Always allow" from the pane give the same entry in the store; the next run asks nothing, also after a restart. Shown so far: a lasting yes from either place, each for its own skill, holds after the agent feature was switched off and on (`serve::agent_host_tests::a_secret_is_never_shown_and_a_lasting_yes_from_either_place_outlives_a_restart`). Not shown: that both give the same entry, a real reaction in a room, a restart of the server. "Always allow" with a "no" in the native dialog sends nothing (`features::server::tests::a_followed_chats_card_is_answered_and_a_lasting_answer_is_confirmed_first`).
 - [ ] In auto mode, over a table of every tool: a card for the two kinds only.
 - [ ] With no desktop following and a gateway: one line for one card, with no text of the card in it. With no gateway: none, and nothing fails.
 - [ ] No message, edit or line in a room or log holds a secret's value (a marker value).

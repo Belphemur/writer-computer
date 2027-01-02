@@ -57,6 +57,7 @@ pub async fn send(request: &Request<'_>) -> Result<Reply, String> {
         false => "it could not be reached".to_string(),
     };
     let client = reqwest::Client::builder()
+        .https_only(true)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(TIMEOUT)
         .user_agent(format!("writer/{}", crate::version::build_version()))

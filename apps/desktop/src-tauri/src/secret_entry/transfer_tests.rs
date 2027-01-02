@@ -4,11 +4,11 @@
 use super::super::Request;
 use super::*;
 use crate::plugin_secrets::{Flaky, SecretValues};
+use crate::secret_export::{TEST_PASSWORD as PASSWORD, WRONG_PASSWORD};
 use parking_lot::Mutex;
 use std::sync::OnceLock;
 
 const SENTINEL: &str = "sentinel-Zq93-VALUE";
-const PASSWORD: &str = "correct horse battery";
 const HOST_TOKENS: &str = "features.server.host-tokens";
 const W: &str = "secret-entry-w";
 
@@ -215,20 +215,11 @@ fn an_export_goes_to_the_chosen_file_and_holds_what_was_chosen_only() {
 fn an_export_is_refused_before_the_person_is_asked_where() {
     let w = World::with_secrets();
     w.open(Purpose::Export);
+    let (none, eleven, longer) = (&PASSWORD[..0], &PASSWORD[..11], format!("{PASSWORD} "));
     for (names, password, again, why) in [
-        (&["JIRA_TOKEN"][..], "", "", "12 characters"),
-        (
-            &["JIRA_TOKEN"],
-            "elevenchars",
-            "elevenchars",
-            "12 characters",
-        ),
-        (
-            &["JIRA_TOKEN"],
-            PASSWORD,
-            "correct horse batterY",
-            "not the same",
-        ),
+        (&["JIRA_TOKEN"][..], none, none, "12 characters"),
+        (&["JIRA_TOKEN"], eleven, eleven, "12 characters"),
+        (&["JIRA_TOKEN"], PASSWORD, &longer, "not the same"),
         (&[], PASSWORD, PASSWORD, "at least one"),
         (&["JIRA_TOKEN", "GONE"], PASSWORD, PASSWORD, "GONE"),
         (&["JIRA_TOKEN", HOST_TOKENS], PASSWORD, PASSWORD, "reserved"),
@@ -479,7 +470,7 @@ fn a_wrong_password_or_file_is_refused_and_the_window_goes_on_asking() {
     *w.path.lock() = Some("mine.writer-secrets".into());
     w.entries.choose_file(W, &w).unwrap().unwrap();
     assert_eq!(
-        w.preview("another password").unwrap_err(),
+        w.preview(WRONG_PASSWORD).unwrap_err(),
         "Wrong password or damaged file"
     );
     // nothing was opened, so there is nothing to import
@@ -652,7 +643,7 @@ impl Destination for Paired {
     fn preview(&self, stand_ins: SecretValues) -> Result<ImportPlan, String> {
         match self.import(&Sealed::once(stand_ins)?, None)? {
             Import::Changed(plan) => Ok(plan),
-            other => panic!("{other:?}"),
+            Import::Done(_) | Import::Cancelled => panic!("a look is answered with a plan"),
         }
     }
 
@@ -1037,7 +1028,7 @@ fn a_file_goes_to_the_server_without_what_its_agent_cannot_use() {
     w.open(Purpose::ImportTo(to(&server)));
     assert_eq!(w.entries.info(W, &w.store).unwrap().task, Task::Import);
     w.entries.choose_file(W, &w).unwrap();
-    let wrong = w.preview("another password").unwrap_err();
+    let wrong = w.preview(WRONG_PASSWORD).unwrap_err();
     assert_eq!(wrong, "Wrong password or damaged file");
     let plan = w.preview(PASSWORD).unwrap();
     assert_eq!((plan.added.len(), plan.replaced.len()), (1, 0));
@@ -1177,7 +1168,7 @@ fn an_export_and_an_import_leave_no_value_in_the_log_or_beside_the_file() {
         w.export(&["JIRA_TOKEN"], PASSWORD, PASSWORD).unwrap();
         w.open(Purpose::Import);
         w.entries.choose_file(W, &w).unwrap();
-        assert!(w.preview("another password").is_err());
+        assert!(w.preview(WRONG_PASSWORD).is_err());
         w.preview(PASSWORD).unwrap();
         w.imported();
         assert_eq!(w.files(), [w.file()]);
@@ -1186,7 +1177,7 @@ fn an_export_and_an_import_leave_no_value_in_the_log_or_beside_the_file() {
     });
     let log = serde_json::to_string(&lines).unwrap();
     assert!(log.contains("this log is read"));
-    for hidden in [SENTINEL, PASSWORD, "another password", "JIRA_TOKEN"] {
+    for hidden in [SENTINEL, PASSWORD, WRONG_PASSWORD, "JIRA_TOKEN"] {
         assert!(!log.contains(hidden), "{hidden}");
     }
 }

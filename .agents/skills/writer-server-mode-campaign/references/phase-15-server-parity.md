@@ -21,12 +21,25 @@ was a stacked pull request with one blind review, squashed into the phase branch
 | 17    | the room's line for a desktop message                           | #146 | `c790d4a4` |
 | 18    | A the list of MCP servers                                       | #145 | `d0f8e38e` |
 | 18    | B the sign-in to them                                           | #148 | `0960cbe2` |
+| 17    | one download that Writer bounds, for a room's pictures and PDFs | #149 | `9e7ff987` |
+| 15    | a server's lasting tool approvals in Writer's own store         | #150 | `305f99c6` |
+| all   | the review threads of #134, the rulings, the container proof    | #151 | see the PR |
 
 **Not built:** syncing a mounted folder that is already a clone; "Key file" in the setup dialog; a list of the
 approvals a server keeps; free text from a followed pane; the room's line when an MCP server needs a sign-in;
 pictures the bot posts. **What differs from the plan below:** `/data/agents/shared` and the settings snapshot
 stay, and no `ssh-agent` runs ([decision](../../../../docs/decisions/2027-01-01-hand-a-servers-deploy-key-to-git-in-memory-with-no-ssh-agent.md)).
 The rest of what was decided on the way is in the dated notes of each ADR.
+
+**#150 was decided in auto mode, the maintainer has not reviewed it yet:** an "Always" for a tool that is no shell
+command is kept by project in the server's secret store, and the agent is told "once"; agents on a server cannot
+write Claude's settings files any more; rules saved there before stay in force
+([decision](../../../../docs/decisions/2027-01-01-keep-a-servers-lasting-tool-approvals-in-writers-store-never-in-the-agents-settings-file.md)).
+
+**Open beside it: #152** (`fix/p15-7-tool-writes-author`), what Writer's own tools write in a turn belongs to the turn.
+The container proof found the bug, and the desktop has it too. Its review refused the first fix: the Undo could
+delete a moved image, or a note renamed by case only. It lands on its own after #134, once a move is recorded as a
+move and undone by renaming back. Never merge it with #134 to save a round.
 
 **Lessons:**
 
@@ -35,13 +48,19 @@ The rest of what was decided on the way is in the dated notes of each ADR.
    and lands in one integration pass at the end.
 2. **The gates after every merge include the whole-tree scan tests** (`host_env::`, `path_inventory`, `every_`,
    `no_other`, `_is_listed`), not only the modules the lane touched: two lanes that are green alone break a scan
-   together.
+   together. **A lane's own gate runs every test that scans the sources too, and finds them by what they do, not by
+   a name filter:** CI failed three times on a scan that the filter had missed (`host_env`, `path_inventory`, and
+   `test_script::tests::no_fake_polls_with_sleep`). Search for the tests that reach `CARGO_MANIFEST_DIR` and read
+   `.rs` files, through their helpers as well, and check that those three are in the list.
 3. **Merge only on a "CI gate" check that exists and is green.** A head with no check yet is not a green one.
 4. **The blind review is not a formality:** it found a NO-LAND in three of the last five lanes (#144 an agent's own
    Python ran with the user's secrets, #145 a new key went to an old address, #148 a stored sign-in was erased
    without asking). A fix pass made after the review has been read by nobody: name it for the whole-branch review.
 5. **Two lanes that are each right can open a hole together** (one user and an `ssh-agent`: #138 and #136, closed by
    #147). Look at the security table of each ADR again once both are in.
+6. **A fix that gives Undo to a new kind of change gets its data-loss review first,** before its other tests, docs or
+   polish. Undo writes and deletes the user's files: for every operation it now covers (create, move, rename by case
+   only, a file that is no text) say what Undo does, and prove with a test that the content is still there (#152).
 
 # The lane plan of phase 15 (2026-12-31)
 
@@ -92,21 +111,24 @@ path rule for file tools; the move from today's image; the claims corrected (lis
 write, the read back and the removal), the tool table against the path rule, gate vectors. No test
 opens a real bus or keychain. Shell: `verify-container.sh` rewritten.
 
-**Proven in a real container.** One uid for everything; the secret of a paired desktop is there after a
+**To prove in a real container.** One uid for everything; the secret of a paired desktop is there after a
 restart and in no plain file; **a volume made by the last released image is updated, and the old image
 runs on it again when the update fails**; a failing start stops the container with its reason.
 
 **As built (2026-12-31).** The agents are confined, bubblewrap else Landlock
 ([decision](../../../../docs/decisions/2026-12-31-confine-a-servers-agents-so-they-cannot-reach-the-secret-store-or-the-protected-folders.md)),
-which answers the maintainer's question below on every kernel from 6.12. `/data/agents/shared`,
+which answers the maintainer's question below on every supported kernel (6.18 and newer). `/data/agents/shared`,
 `child_readable_dir` and the settings copy stay: a confined agent cannot read the data folder, so lane 2
-keeps the copy too. The container proof has not been run: only the services with a stand-in for `writer`.
+keeps the copy too. `verify-container.sh` passed on the arm64 image of `de3a2ce2` on
+2027-01-01, and the real agents used it with a scripted model. What that did not show is in `TODOS.md`:
+"Before a release with phase 15" and the "Needs you, not proven anywhere" lines.
 
-**Open.** Which of the six capabilities s6 can do without; whether `keyring` finds a restarted bridge in
-the same process; the `finish` script that stops the container; whether the Matrix store's passphrase
-can be changed; NFS and SMB vaults. For the maintainer: the vault owner as the default user. **To answer
-before the release**: the agent can write its own approvals into the store (ADR (b), section 5: the sealed
-document would close it), and reach the Git history, settings and paired devices (ADR (a), section 5).
+**Settled 2027-01-01.** `keyring` does not find a restarted bus or bridge in the same process, so the
+container stops when one ends under a running server (`writer-server/finish`).
+
+**Open.** Which of the six capabilities s6 can do without; whether the Matrix store's passphrase
+can be changed; NFS and SMB vaults. For the maintainer: the vault owner as the default user. What an
+agent can reach was answered by its confinement and the rulings of 2027-01-01 (`closed-phases.md`).
 
 ## Lane 2: every tool for every agent, Python on the image
 
@@ -119,7 +141,7 @@ sandbox is in force; shell commands in auto mode follow the gate alone.
 **Tests.** Tool lists of the desktop and the host compared as sets, for both backends; the plugin's shell
 hook in auto mode against a host; the desktop's arguments; the refusals of a caller outside the chat.
 
-**Proven in a real container.** `run_python` offline, online, with a secret and with a dependency;
+**To prove in a real container.** `run_python` offline, online, with a secret and with a dependency;
 `skill_run`; **OpenCode calls every Writer tool once**; the same image with a plain `docker run` runs
 Python offline and says why not online.
 
@@ -137,7 +159,7 @@ room's line; lasting approvals from both; skills created in `suggest` mode.
 **Tests.** Table-driven over `CARD_KINDS` × origin × place; the race of two answers; a fake clock past
 every old limit; Stop; a lost connection.
 
-**Proven in a real container.** A chat with a room: **its card is answered in the room, and another one of
+**To prove in a real container.** A chat with a room: **its card is answered in the room, and another one of
 it in a desktop that follows it**; a chat a desktop started: in the desktop. A real phone and a real
 window are the maintainer's.
 
@@ -159,7 +181,7 @@ descriptor.
 
 **Tests.** Those of the decision; `ssh-agent` gone after each call, a failed and a cut one included.
 
-**Proven in a real container.** **A server set up from the desktop syncs over SSH with a deploy key** (a
+**To prove in a real container.** **A server set up from the desktop syncs over SSH with a deploy key** (a
 local forge in a second container), and neither `/data` nor `/run` holds the private key in plain.
 
 **Open.** The forge items of the decision's own list. For the maintainer: a deploy key test on a real GitHub repository.

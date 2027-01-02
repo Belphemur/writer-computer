@@ -8833,6 +8833,7 @@ struct ImageStart(tempfile::TempDir);
 
 impl ImageStart {
     const SCRIPTS: &'static str = "usr/local/lib/writer-server";
+    const RESULTS: &'static str = "run/s6-linux-init-container-results";
 
     fn new() -> Self {
         let root = Self(tempfile::tempdir().unwrap());
@@ -8850,9 +8851,10 @@ impl ImageStart {
         let from = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../packaging/docker/rootfs")
             .join(Self::SCRIPTS);
-        for name in ["init", "common.sh", "environment"] {
+        for name in ["init", "finish", "common.sh", "environment"] {
             let mut text = std::fs::read_to_string(from.join(name)).unwrap();
             let moved = [
+                "/command",
                 "/run",
                 "/data",
                 "/etc/passwd",
@@ -8882,7 +8884,8 @@ impl ImageStart {
     /// What the kernel says is mounted: the device, the folder of it, and where in the container.
     fn mounts(&self, mounts: &[(&str, &str, &str)]) {
         let line = |(device, from, at): &(&str, &str, &str)| {
-            let at = self.at(at);
+            // with no slash at the end, also for the root
+            let at: std::path::PathBuf = self.at(at).components().collect();
             format!("1 1 {device} {from} {} rw - ext4 /dev/a rw\n", at.display())
         };
         let text: String = mounts.iter().map(line).collect();
@@ -9054,6 +9057,87 @@ fn a_start_refuses_secrets_that_are_also_in_the_vault_or_the_data_folder() {
         assert!(!start(data, vault, ("8:1", from)), "{from}");
     }
     assert!(ImageStart::new().run(Some(&[])).0, "no mount of their own");
+
+    // whatever is mounted below the vault or the data folder, with a mount of the secrets or without
+    let start = |mounts: &[(&str, &str, &str)]| {
+        let root = ImageStart::new();
+        root.mounts(mounts);
+        let (ok, said, _) = root.run(Some(&[]));
+        assert!(ok || said[0].contains("a volume of their own"), "{said:?}");
+        ok
+    };
+    let base = [
+        ("0:9", "/", ""),
+        ("8:1", data, "data"),
+        ("8:1", vault, "data/vault"),
+    ];
+    let own = ("8:1", "/srv/secrets", "data/pass");
+    let inner = ("8:3", "/keys", "data/pass/gnupg");
+    for more in [
+        vec![],
+        vec![own, ("8:1", "/srv/other", "data/vault/other")],
+        vec![own, ("8:2", "/srv/secrets", "data/vault/other")],
+        vec![own, inner],
+        vec![("8:1", "/srv/other", "data/agents/other")],
+    ] {
+        assert!(start(&[&base[..], &more].concat()), "{more:?}");
+    }
+    for more in [
+        vec![own, ("8:1", "/srv/secrets", "data/vault/deep/keys")],
+        vec![own, ("8:1", "/srv/secrets/store", "data/agents/home/x")],
+        vec![own, ("8:1", "/srv", "data/vault/all")],
+        vec![own, inner, ("8:3", "/", "data/vault/disk")],
+        // no mount of their own: they are in the data folder's
+        vec![("8:1", data, "data/vault/data")],
+        vec![("8:1", "/volumes/writer-data/_data/pass", "data/vault/p")],
+    ] {
+        assert!(!start(&[&base[..], &more].concat()), "{more:?}");
+    }
+    assert!(
+        !start(&[("0:9", "/", ""), ("0:9", "/", "data/vault")]),
+        "a container with no data volume"
+    );
+}
+
+/// The server keeps one connection to its secrets for its life. When the bus or the store behind it ends,
+/// the container stops and says so, and Docker starts it again; before the server is up, and after it
+/// ended, s6 does what it always did.
+#[test]
+fn a_secret_store_that_ends_under_a_running_server_stops_the_container() {
+    let finish = |up: bool, why: &[&str], refused: bool| {
+        let root = ImageStart::new();
+        for dir in ["command", "run/s6/basedir/bin", ImageStart::RESULTS] {
+            std::fs::create_dir_all(root.at(dir)).unwrap();
+        }
+        write_program(
+            &root.at("command/s6-svstat"),
+            &format!("#!/bin/sh\necho {up}\n"),
+        );
+        write_program(&root.at("run/s6/basedir/bin/halt"), "#!/bin/sh\n");
+        if refused {
+            std::fs::write(root.at("run/writer-server/refused"), "").unwrap();
+        }
+        let out = std::process::Command::new("/bin/sh")
+            .arg(root.at(ImageStart::SCRIPTS).join("finish"))
+            .args(why)
+            .env_clear()
+            .output()
+            .unwrap();
+        let code = std::fs::read_to_string(root.at(ImageStart::RESULTS).join("exitcode"));
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            code.ok().map(|c| c.trim().to_string()),
+        )
+    };
+    let (why, one) = (["the secret store ended"], Some("1".to_string()));
+    let said = format!("writer-server: {}", why[0]);
+    assert_eq!(finish(true, &why, false), (125, said, one.clone()));
+    assert_eq!(finish(false, &why, false), (0, String::new(), None));
+    // the key's agent: it is found again at its next start
+    assert_eq!(finish(true, &[], false), (0, String::new(), None));
+    // the reason was said already
+    assert_eq!(finish(true, &why, true), (125, String::new(), one));
 }
 
 /// The user, the variables and the passphrase a start leaves, and a second start that keeps them. On

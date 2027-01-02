@@ -2,19 +2,8 @@
 //! commands adapted by `ipc::registry::Adapted<T>` over the one `Call`/`Ctx` context, never the
 //! local IPC/CLI registry.
 //!
-//! Rows implemented here: `host.info`, `host.accept`, `vault.info`, `logs.tail`, `devices.list` /
-//! `devices.revoke`, `secrets.list` / `secrets.put` / `secrets.delete`,
-//! `secrets.import` (`secrets_import.rs`), `credentials.put` /
-//! `credentials.status` / `credentials.delete` (the Claude and OpenCode login rows: `CREDENTIAL_CLAUDE_KEY`,
-//! `CREDENTIAL_OPENCODE_KEY`, and the OpenCode import marker recorded by `serve::agents`),
-//! `agents.install` / `agents.update`, and the gateway rows (`gateway.config.get` /
-//! `gateway.config.set`, `gateway.login`, `gateway.pairing.code`, `gateway.status`,
-//! `gateway.verification.accept` / `.reject`) and the version history's (`git.status`, `git.setup`,
-//! `git.sync`, `git.remote.remove`), the chat rows (`follow.*`, `chat.*`, `ownership.*`; a message
-//! with its files is `chat.file.put`, `chat.file.drop`, `chat.send` and `chat.file.get`). Anything else is refused as
-//! `unknown_command`. The reply
-//! shapes shared with the desktop `server` feature are `HostInfo`, `GatewayStatus`, `HostAgent`,
-//! `CredentialsStatusReply` and `AgentsInstallReply` (no second copy).
+//! [`TABLE`] is the list of them; anything else is refused as `unknown_command`. The desktop's `server`
+//! feature reads the reply types of this module and keeps no copy of them.
 
 use super::devices;
 use super::identity;
@@ -515,6 +504,7 @@ impl Rpc for HostInfoCmd {
                 });
                 let mut warnings = host.warnings();
                 warnings.extend(crate::local_time::zone_warning());
+                warnings.extend(crate::platform::kernel_warning());
                 Ok(HostInfo {
                     version,
                     host_id: identity.host_id,

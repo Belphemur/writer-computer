@@ -17,7 +17,8 @@
 //!   runs Writer's own binary, the nonce matches (constant time), and the request passes the same
 //!   rules as before ([`credential::answer`]: `get` only, https only, the bound host or the
 //!   forge's accepted hosts). The token is read from the keychain or the forge CLI at that moment
-//!   and written to the connection, never kept;
+//!   and written to the connection, never kept (a token that is checked before it takes over is given
+//!   to the run instead, [`Ports::with_token`]);
 //! * the configuration files the check read (`guard::Watched`: device, inode, size, ctime of each,
 //!   absent ones too, includes included) are compared again before every answer, so a writer
 //!   racing the check (an atomic rename of `.git/config`, a reset mtime) is caught at answer time;
@@ -95,7 +96,7 @@ pub const MAX_CONNECTIONS: usize = 8;
 
 /// Where the secrets are read, at the moment of an answer.
 pub trait Secrets: Send + Sync {
-    /// The stored token ([`TOKEN`], or the one that is to take its place while it is checked).
+    /// The stored token ([`TOKEN`]), or the one that is checked before it takes its place.
     fn token(&self) -> Option<String>;
     /// The forge CLI's token for a host: [`Forge::token`].
     fn cli(&self, forge: &Forge, host: &str) -> Option<String>;
@@ -111,7 +112,8 @@ pub trait Secrets: Send + Sync {
 /// half done). A server's machine is nobody's login: no forge CLI is asked there.
 struct HostSecrets {
     host: Arc<dyn Host>,
-    token: &'static str,
+    /// The token of this run, in the place of the stored one.
+    given: Option<SecretValue>,
     exec: Exec,
 }
 
@@ -126,7 +128,10 @@ impl HostSecrets {
 
 impl Secrets for HostSecrets {
     fn token(&self) -> Option<String> {
-        self.stored(self.token).map(|v| v.expose().to_string())
+        match &self.given {
+            Some(given) => Some(given.expose().to_string()),
+            None => self.stored(TOKEN).map(|v| v.expose().to_string()),
+        }
     }
 
     fn deploy_key(&self, slot: ssh::Slot) -> Option<SecretValue> {
@@ -152,15 +157,20 @@ pub struct Ports {
 impl Ports {
     /// `host`'s store and the system process table.
     pub fn of(host: &dyn Host) -> Ports {
-        Ports::with_token(host, TOKEN)
+        Ports::over(host, None)
     }
 
-    /// The same with the secret `token` in the place of the token.
-    pub fn with_token(host: &dyn Host, token: &'static str) -> Ports {
+    /// The same with `token` in the place of the stored one: a run that is asked with this value, and
+    /// with no other that is stored while it goes on.
+    pub fn with_token(host: &dyn Host, token: SecretValue) -> Ports {
+        Ports::over(host, Some(token))
+    }
+
+    fn over(host: &dyn Host, given: Option<SecretValue>) -> Ports {
         Ports {
             secrets: Arc::new(HostSecrets {
                 host: host.clone_host(),
-                token,
+                given,
                 exec: Exec::new(Spawner::detached()),
             }),
             procs: Arc::new(peer::SystemProcesses),

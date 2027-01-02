@@ -2,7 +2,7 @@
 
 use super::feature_tests::Served;
 use crate::plugin_secrets::SecretValues;
-use crate::secret_export::{seal_cheaply, Password};
+use crate::secret_export::{seal_cheaply, Password, TEST_PASSWORD as PASSWORD};
 use serde_json::{json, Value};
 
 const SENTINEL: &str = "sentinel-Hv58-import";
@@ -16,12 +16,11 @@ fn a_host_imports_for_its_agent_and_only_from_the_channel() {
     store
         .feature_set("features.git.token", "own-token")
         .unwrap();
-    let password = "a password of twelve";
     let secrets = SecretValues([("API_KEY".to_string(), SENTINEL.to_string())].into());
-    let file = seal_cheaply(&secrets, &Password::typed(password));
+    let file = seal_cheaply(&secrets, &Password::typed(PASSWORD));
     // `s.control` is a call of this desktop
     crate::control::devices::add(&s.data, "desk-1", "Desk", "a-token", 1).unwrap();
-    let args = |apply: bool, agreed: &Value| json!({"file": file, "password": password, "apply": apply, "agreed": agreed});
+    let args = |apply: bool, agreed: &Value| json!({"file": file, "password": PASSWORD, "apply": apply, "agreed": agreed});
     let import = |apply, agreed: &Value| s.control("secrets.import", args(apply, agreed)).unwrap();
     let plan = import(false, &json!({}));
     assert_eq!(plan["added"], json!(["API_KEY"]));

@@ -1731,16 +1731,32 @@ fn a_new_token_takes_over_only_once_it_works() {
     assert_eq!(s["remote"], "forge.test/ada/vault");
     let got = r.answer();
     assert!(got.contains(NEW) && !got.contains(TOKEN), "{got}");
-    assert_eq!(kept(), (old.clone(), new.clone()), "and can be tried again");
+    assert_eq!(kept(), (old.clone(), None), "a refused login is not kept");
     // the one there is works as before, with its own
     r.play(&r.asks("forge.test", "return 0"));
     assert_eq!(r.sync()["error"], Value::Null);
     let got = r.answer();
     assert!(got.contains(TOKEN) && !got.contains(NEW), "{got}");
+    // the button again, with nothing entered: the token in use is not for that host
+    let line = r.try_setup(other.clone()).unwrap_err();
+    assert_eq!(line, "Enter a token for other.test");
+    assert_eq!(r.status()["remote"], "forge.test/ada/vault");
+    // another repository of its own host is asked with it, and never with the refused one
+    r.play(&r.asks("forge.test", REFUSED));
+    r.setup(json!({"url":"https://forge.test/ada/diary.git","tokenForUrl":true}));
+    let got = r.answer();
+    assert!(got.contains(TOKEN) && !got.contains(NEW), "{got}");
+    assert_eq!(r.status()["remote"], "forge.test/ada/vault");
     // the same when it is the same repository that refuses it
+    r.put("token-next", NEW);
     r.play(REFUSED);
     let s = r.setup(json!({"url":URL,"tokenForUrl":true}));
     assert_eq!(s["error"], "Authentication failed");
+    assert_eq!(kept(), (old.clone(), None));
+    // what is no refusal says nothing of it: it waits for another try
+    r.put("token-next", NEW);
+    r.play(AWAY);
+    r.setup(other.clone());
     assert_eq!(kept(), (old, new.clone()));
 
     r.play(&r.asks("other.test", "return 0"));
@@ -1758,6 +1774,77 @@ fn a_new_token_takes_over_only_once_it_works() {
     r.put("token-next", "x");
     r.ask("git.remote.remove", json!({})).unwrap();
     assert_eq!(kept(), (new, None));
+}
+
+/// A server whose remote works with [`TOKEN`], and nothing that syncs by itself.
+fn with_a_working_token() -> Rig {
+    let r = Rig::new(&[("Plan.md", "one\n")]);
+    r.only_when_asked();
+    r.put("token-next", TOKEN);
+    r.play(&r.asks("forge.test", "return 0"));
+    let s = r.setup(json!({"url":URL,"tokenForUrl":true}));
+    assert_eq!(s["error"], Value::Null, "{s}");
+    r.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    r
+}
+
+/// Only a refused login says that a token is no good. A 403 knows the login and refuses this request (an
+/// organization that wants it approved first, no right on the repository, a limit), and a helper that
+/// gave none was not refused: the token waits for another try, and the one in use is never touched.
+#[test]
+fn a_new_token_is_dropped_only_when_its_login_was_refused() {
+    const NEW: &str = "token-that-waits-for-approval";
+    let r = with_a_working_token();
+    let refused = |said: &str| {
+        let lines = said.replace('|', "\\n");
+        format!("printf \"{lines}\\n\" >&2; return 128")
+    };
+    let forbidden = "fatal: unable to access 'https://forge.test/ada/vault.git/': The requested URL returned error: 403";
+    let cases = [
+        (forbidden.to_string(), true),
+        (format!("remote: The organization has enabled SAML SSO.|{forbidden}"), true),
+        // (the remote's own words are no answer of git's)
+        (format!("remote: Authentication failed for this project.|{forbidden}"), true),
+        ("fatal: could not read Username for 'https://forge.test': terminal prompts disabled".into(), true),
+        ("remote: Write access to repository not granted.|fatal: unable to access 'https://forge.test/ada/vault.git/': The requested URL returned error: 403".into(), true),
+        ("remote: Invalid username or token.|fatal: Authentication failed for 'https://forge.test/ada/vault.git/'".into(), false),
+        ("error: RPC failed; HTTP 401 curl 22 The requested URL returned error: 401".into(), false),
+    ];
+    for (said, waits) in cases {
+        r.put("token-next", NEW);
+        r.play(&r.asks("forge.test", &refused(&said)));
+        let s = r.setup(json!({"url":URL,"tokenForUrl":true}));
+        assert!(s["error"].is_string(), "{said}: {s}");
+        let got = r.answer();
+        assert!(got.contains(NEW) && !got.contains(TOKEN), "{said}: {got}");
+        assert_eq!(r.stored("token").as_deref(), Some(TOKEN), "{said}");
+        let kept = waits.then_some(NEW);
+        assert_eq!(r.stored("token-next").as_deref(), kept, "{said}");
+    }
+}
+
+/// A token that is entered while another one is checked is neither dropped with it nor taken in its
+/// place: what the remote said was said of the one it was asked with.
+#[test]
+fn a_token_entered_during_the_check_of_another_waits_for_its_own() {
+    const FIRST: &str = "token-that-is-checked";
+    const SECOND: &str = "token-typed-meanwhile";
+    for (end, in_use) in [(REFUSED, TOKEN), ("return 0", FIRST)] {
+        let r = with_a_working_token();
+        let asked = r.s.dir.path().join("asked");
+        let gate = test_script::Gate::new(r.s.dir.path().join("go"));
+        let held = format!(": > '{}'; {}; {end}", asked.display(), gate.wait());
+        r.put("token-next", FIRST);
+        r.play(&r.asks("forge.test", &held));
+        r.hangs(json!({"url":URL,"tokenForUrl":true}), || asked.exists());
+        r.put("token-next", SECOND);
+        gate.open();
+        r.settled();
+        let got = r.answer();
+        assert!(got.contains(FIRST) && !got.contains(SECOND), "{got}");
+        assert_eq!(r.stored("token").as_deref(), Some(in_use), "{end}");
+        assert_eq!(r.stored("token-next").as_deref(), Some(SECOND), "{end}");
+    }
 }
 
 #[test]

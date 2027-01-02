@@ -12,6 +12,7 @@ Depth for a phase, fix round or review that touches `apps/desktop/features/gatew
 ## matrix-sdk 0.21 dependency facts
 
 - Pin `matrix-sdk = "=0.21.0"` with features `e2e-encryption`, `sqlite`, `bundled-sqlite`, `rustls-aws-lc-rs`, `markdown`. The `Cargo.toml` comment names the SDK features and that only `matrix/` imports it.
+- `matrix-sdk-base = "=0.21.0"` is a direct dependency since #149 (approved by the maintainer on 2027-01-01), for its `AttachmentDecryptor` only. It is named only in `rust/matrix/`, and a boundary test says so. Move both pins together.
 - `matrix-sdk-sqlite` 0.21 pins `rusqlite` 0.43: align the app's existing direct `rusqlite` pin to 0.43 (it was 0.44) so there is ONE bundled SQLite link; keep the comment naming the forcing crate.
 - Importing the SDK also pulls in a transitive trait that made existing `String + &String` sites ambiguous: the dep commit carries mechanical `.as_str()` fixes at those existing call sites. Verify they are behaviour-preserving and list the files in the report.
 
@@ -200,6 +201,14 @@ Classes the seventh pass found (fix round 7):
 - **A duplicate sibling that outlived a "one owner" claim:** the desktop `WindowWrites<R>` (`features/agent/rust/commands/chats.rs`) duplicated `chat_store::WindowWrites` — delegate (`DesktopWindowWrites` wrapping `chat_store::WindowWrites::for_state(label, Some(state))`, keeping only the Tauri `rename`). A commit message claiming "one X shared by …" is a claim to verify by grep.
 - **Per-call timeouts do not bound a per-pass loop.** `drive_verification` loops `incoming`/`requests` with a 4 s `verification_call` each, so one `sync_once` can stack 32 × 4 s over the 5 s scope stop-join — budget the pass (`min(4 s, remaining)`, stop further attempts once one times out).
 - **A card's help text and its parser disagree** on one multi-select question (`(1 2 or 1a 2b)` vs `1b`→option 1): card text `Reply with option numbers, e.g. 1 2. No free text.` and reject a trailing letter on the single-question branch.
+
+## A room's pictures and PDFs: one bounded download (phase 17, #149)
+
+Behaviour and limits: spec §6, "The fetch". Code: `rust/matrix/download.rs` and `own_http_client` in `matrix_transport.rs`.
+
+- **Writer asks for a file once and reads the answer itself**, never through the SDK's media call: that one asked a second time and its second answer had no size limit. The size is counted on the wire and the request has its own time limit; decryption and the hash check are done in memory.
+- **The client does not decompress.** The first version did, and its limit then counted bytes after gzip (found in review). It also wants TLS 1.2 or later, sends no `Referer` and follows at most 3 redirects. A new request of Writer's own to the homeserver uses this client.
+- **Not closed:** a file at a plain address has no key and no hash, so it is neither decrypted nor checked; a redirect to an internal address is followed.
 
 ## Onboarding (phase 13)
 

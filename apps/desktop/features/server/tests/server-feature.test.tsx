@@ -2180,9 +2180,11 @@ describe("server feature", () => {
 
   it("the row says how the server keeps its agents from its secrets", async () => {
     const reachable = "confined (Landlock, secret store reachable: kernel older than 6.12)";
+    const keyAgent = "confined (Landlock, the secret store's key agent is reachable)";
     for (const [confinement, text] of [
       ["confined (bubblewrap)", "Agents: confined (bubblewrap)"],
       [reachable, `Agents: ${reachable}`],
+      [keyAgent, `Agents: ${keyAgent}`],
       ["not confined", "Agents: not confined"],
       [undefined, undefined], // a server of before
     ]) {

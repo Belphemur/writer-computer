@@ -51,9 +51,10 @@ export interface FeatureManifest {
   /** Host-only (`hostOnly` implies `host`): the desktop never loads or lists it, and its settings
    *  fragment stays out of the desktop schema and UI (SPECs/server-mode-spec.md 2.2). */
   hostOnly?: boolean;
-  /** Host features state explicitly whether their children are agent CLIs/sandboxes and therefore
-   *  run with the host spawn identity (`writer-agent`); host-owned features set `false`
-   *  (SPECs/server-mode-spec.md 2.2, issue #120 D6). */
+  /** Every host feature says whether it starts an agent's program. Those children run in the host's
+   *  agent confinement, which keeps its secrets from them as far as the machine allows (`host.info`
+   *  says which one is in force); a feature that starts none, or whose children have a sandbox of
+   *  their own (`python`), says `false` (SPECs/server-mode-spec.md 2.2, 5.4). */
   spawnsAgentChildren?: boolean;
   /** Activation events: `onStartup`, `onWorkspaceOpen`, `onFileKind:<kind>`, ... */
   activation?: string[];
