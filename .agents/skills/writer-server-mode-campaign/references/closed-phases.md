@@ -1,7 +1,7 @@
 # Closed phases
 
 Moved word for word out of `SKILL.md` on 2026-12-31, to keep that file under its size limit. Phases 9 to
-13 are merged. Phase 14 was built as lane 4 of phase 15. Phases 15 to 18 are built and wait for the merge of PR #134.
+13 are merged. Phase 14 was built as lane 4 of phase 15. Phases 15 to 18 were merged on 2027-01-01 by PR #134 (`f2529ecc`).
 
 ## Phases 9 to 14
 
