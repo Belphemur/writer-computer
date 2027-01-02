@@ -2,7 +2,8 @@
 
 ## As built (2027-01-01)
 
-All four phases are on `feat/phase-15-server-parity`, one pull request (#134) to the default branch. Each lane
+All four phases were built on `feat/phase-15-server-parity` and merged into the default branch on 2027-01-01 by
+one pull request (#134, squash commit `f2529ecc`). Each lane
 was a stacked pull request with one blind review, squashed into the phase branch:
 
 | Phase | Lane                                                            | PR   | Commit     |
@@ -23,7 +24,7 @@ was a stacked pull request with one blind review, squashed into the phase branch
 | 18    | B the sign-in to them                                           | #148 | `0960cbe2` |
 | 17    | one download that Writer bounds, for a room's pictures and PDFs | #149 | `9e7ff987` |
 | 15    | a server's lasting tool approvals in Writer's own store         | #150 | `305f99c6` |
-| all   | the review threads of #134, the rulings, the container proof    | #151 | see the PR |
+| all   | the review threads of #134, the rulings, the container proof    | #151 | `8e6ef9e6` |
 
 **Not built:** syncing a mounted folder that is already a clone; "Key file" in the setup dialog; a list of the
 approvals a server keeps; free text from a followed pane; the room's line when an MCP server needs a sign-in;
@@ -36,10 +37,10 @@ command is kept by project in the server's secret store, and the agent is told "
 write Claude's settings files any more; rules saved there before stay in force
 ([decision](../../../../docs/decisions/2027-01-01-keep-a-servers-lasting-tool-approvals-in-writers-store-never-in-the-agents-settings-file.md)).
 
-**Open beside it: #152** (`fix/p15-7-tool-writes-author`), what Writer's own tools write in a turn belongs to the turn.
-The container proof found the bug, and the desktop has it too. Its review refused the first fix: the Undo could
-delete a moved image, or a note renamed by case only. It lands on its own after #134, once a move is recorded as a
-move and undone by renaming back. Never merge it with #134 to save a round.
+**Landed after it: #152** (`fix/p15-7-tool-writes-author`), what Writer's own tools write in a turn belongs to the turn.
+The container proof found the bug, and the desktop had it too. Three data-loss reviews refused its Undo; two fix
+passes closed what the first two found. The maintainer accepted the third review's cases on 2027-01-02 ("undo is a
+rarely used feature and anyway we have git repo under the vault for it"): they are listed in spec 6.5 and `TODOS.md`.
 
 **Lessons:**
 
