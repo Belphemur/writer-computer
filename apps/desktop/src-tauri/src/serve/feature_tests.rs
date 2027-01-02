@@ -54,7 +54,7 @@ impl Served {
         before: impl FnOnce(&Path),
         identity: impl FnOnce(SpawnIdentity) -> Option<SpawnIdentity>,
     ) -> Self {
-        let dir = crate::spawn_identity::tests_support::host_test_tempdir();
+        let dir = tempfile::tempdir().unwrap();
         let vault = dir.path().join("vault");
         std::fs::create_dir_all(vault.join("Projects")).unwrap();
         for (rel, text) in [
@@ -85,7 +85,7 @@ impl Served {
             std::fs::create_dir_all(folder).unwrap();
         }
         let root = vault.canonicalize().unwrap();
-        let own = crate::spawn_identity::tests_support::identity_for_current_user(&data);
+        let own = crate::spawn_identity::tests_support::host_identity(&data);
         crate::spawn_identity::tests_support::host_identity_dirs(&own).unwrap();
         let identity = identity(own);
         crate::control::identity::load_or_create(&data).unwrap();
@@ -95,11 +95,11 @@ impl Served {
         let secrets = crate::plugin_secrets::PluginSecrets::new(Box::new(
             crate::serve::secrets::FileBackend::new(data.join(crate::serve::secrets::SECRETS_FILE)),
         ));
-        let host = ServeHost::with_spawn_identity_for_tests(
+        let host = ServeHost::with_agents(
             data.clone(),
             root.clone(),
             settings,
-            Some(secrets),
+            Some(secrets.into()),
             identity,
         )
         .unwrap();
@@ -262,6 +262,7 @@ impl Drop for Served {
     fn drop(&mut self) {
         let until = Instant::now() + crate::close::CLOSE_TOTAL;
         let limit = crate::close::Limit::until(until);
+        self.host.close_socket();
         crate::workspace::close_host(&self.host, SERVE_LABEL, &self.root, limit);
         lifecycle::exit_until(&self.host, until);
         crate::icons::set_enabled(true);
@@ -513,6 +514,105 @@ fn a_copy_of_the_settings_that_cannot_be_read_refuses_every_command() {
     assert_eq!(crate::cli::execute(&line, &s.root, &env).code, EXIT_FAIL);
 }
 
+/// The socket of the agents' `writer` commands is the desktop's own, in the folder a child is told:
+/// one Writer on a data folder, no window behind it, no secret through it, and gone once it is closed.
+#[test]
+fn the_agents_socket_is_the_desktops_where_a_child_looks_for_it() {
+    use crate::ipc::{client, endpoint, protocol};
+    for container in [true, false] {
+        let s = Served::over(container, |_| {});
+        let dir = {
+            let (_env, _settings) = Env::for_child(&s.child_env());
+            crate::settings_snapshot::host_dir().unwrap()
+        };
+        let folder = match s.host.spawn_identity() {
+            Some(identity) => identity.shared_dir,
+            None => s.data.clone(),
+        };
+        assert_eq!(dir, folder);
+        assert!(endpoint::socket_path(&dir).exists() && endpoint::token_path(&dir).exists());
+        let out = s.shell(&["status"]);
+        assert_eq!(out.code, EXIT_OK, "{}", out.stderr);
+        assert!(out.stdout.contains("is running"), "{}", out.stdout);
+
+        let refused = |command: &str, args: Value| {
+            let answer = client::call(
+                &dir,
+                command,
+                s.root.to_str(),
+                &Default::default(),
+                protocol::to_wire(&args).unwrap(),
+                crate::test_script::PATIENCE,
+            );
+            match answer {
+                Err(client::ClientError::Remote(e)) => (e.code, e.message),
+                other => panic!("{command}: {other:?}"),
+            }
+        };
+        let (_, why) = refused("open", json!({"path": "Words.md"}));
+        assert!(why.contains("no window"), "{why}");
+        let put = json!({"key": "gateway.access-token", "value": "x"});
+        assert_eq!(refused("secrets.put", put).0, "unknown_command");
+
+        let second = s.host.open_socket().unwrap_err();
+        assert_eq!(second, "another Writer is running on this data folder");
+        assert_eq!(s.shell(&["status"]).code, EXIT_OK, "the first one's stays");
+        s.host.close_socket();
+        assert!(!endpoint::socket_path(&dir).exists() && !endpoint::token_path(&dir).exists());
+        let out = s.shell(&["status"]);
+        assert_eq!(out.code, crate::cli::EXIT_NOT_RUNNING, "{}", out.stdout);
+    }
+}
+
+/// What Python can do is said in one line, the same to the desktop and to the agents.
+#[test]
+fn the_host_says_what_python_can_do() {
+    let s = Served::new();
+    let said = s.info()["python"].as_str().unwrap().to_string();
+    let (_env, _settings) = Env::for_child(&s.child_env());
+    let told = crate::settings_snapshot::python().unwrap();
+    assert!(!said.is_empty());
+    let find = |name: &str| crate::plugin_env::which(name).ok().flatten();
+    if crate::pysandbox::runtime_found(&Default::default(), &find) {
+        // the setting `agent.python.network` is off here: no online run is promised
+        assert_eq!(said, told.with_network(false).label());
+        assert!(!said.starts_with("online"), "{said}");
+    }
+}
+
+/// The agents are told again once the machine can do something else than when the server started.
+#[test]
+fn the_agents_hear_of_a_python_that_changed() {
+    let s = Served::new();
+    let copy = s.published();
+    let now = std::fs::read_to_string(&copy).unwrap();
+    let mut old: Value = serde_json::from_str(&now).unwrap();
+    old["host"]["python"] = json!({"runs": "nothing", "why": "as it was at the start"});
+    std::fs::write(&copy, old.to_string()).unwrap();
+    s.info();
+    let again: Value = serde_json::from_str(&std::fs::read_to_string(&copy).unwrap()).unwrap();
+    let before: Value = serde_json::from_str(&now).unwrap();
+    assert_eq!(again["host"], before["host"]);
+}
+
+/// A server whose agents' folder is too deep for a socket runs, and says what they miss.
+#[test]
+fn a_server_with_no_socket_runs_and_says_so() {
+    let s = Served::as_identity(
+        |_| {},
+        |mut identity| {
+            identity.shared_dir = identity.shared_dir.join("x".repeat(100));
+            Some(identity)
+        },
+    );
+    let warning = s.info()["warning"].as_str().unwrap().to_string();
+    assert!(warning.contains("only part of Writer's tools"), "{warning}");
+    assert!(warning.contains("too long for a socket"), "{warning}");
+    assert_eq!(s.shell(&["read", "path=Words.md"]).code, EXIT_OK);
+    let out = s.shell(&["status"]);
+    assert_eq!(out.code, crate::cli::EXIT_NOT_RUNNING, "{}", out.stdout);
+}
+
 /// The agent may read the copy: settings both hosts know, no secret, and nothing of the gateway's.
 #[test]
 fn the_copy_of_the_settings_holds_settings_only() {
@@ -553,7 +653,7 @@ fn the_copy_of_the_settings_holds_settings_only() {
             .unwrap()
             .permissions()
             .mode();
-        assert_eq!(mode & 0o7777, 0o640);
+        assert_eq!(mode & 0o7777, 0o600);
     }
 }
 

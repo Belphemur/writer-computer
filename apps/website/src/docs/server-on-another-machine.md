@@ -24,6 +24,7 @@ On the other machine:
 - An SSH server.
 - A user who can run `docker` without `sudo`: a member of the `docker` group, or a user with rootless Docker. Members of the `docker` group have the same power as root on that machine.
 - An x86_64 (amd64) processor. The Writer server image is made for it.
+- Linux 6.18 or newer. `uname -r` shows the version. On an older one the server still runs, and its row in Settings > Server says what that changes.
 
 On this computer:
 
@@ -75,11 +76,30 @@ Open Settings > Server, click **Set up server** and pick the context under **Doc
 
 Once it runs, Writer connects to the server directly on its control port, not through SSH. The port is 8443 unless you change it in the setup. It must be open from this computer to the other machine: on your local network, or through a VPN. The connection is encrypted, and only paired computers are accepted.
 
+## Sync the server with Git
+
+After the server starts, the setup asks for its Git repository. For a server that runs, click **Git** in Settings > Server. Writer offers the repository your vault already uses. Leave it blank to keep the versions on the server only.
+
+With a **deploy key**, the server makes its own key, which opens that one repository:
+
+1. Click **Continue**. Writer shows the public half of the key.
+2. Add it to the repository with write access. **Open deploy keys** opens the page. If you are signed in with `gh` or `fj` on this computer, Writer can add it for you.
+3. Check the host keys. Writer lists each one and says whether your forge publishes it. If your forge publishes none, compare them yourself and click **Trust this key**. If one is not among the published keys, Writer asks you before it goes on.
+4. Click **Check and sync**.
+
+The private half stays on the server. With a **token**, use one that opens only this repository.
+
+**Remove remote** stops the sync and forgets the key. The notes and versions stay on the server.
+
 ## Where the data is
 
-The server's settings, logins and keys are in a Docker volume on the other machine, named `writer-data`. Your notes are in the vault folder or volume you chose, on that machine too.
+The server's settings and the agents' own files are in a Docker volume on the other machine, named `writer-data`. Your notes are in the vault folder or volume you chose, on that machine too. The server runs as the owner of that folder, so your notes stay yours.
 
-Writer does not encrypt this data. It is as protected as that machine's disk, so turn on disk encryption there: LUKS on Linux, FileVault on a Mac, or your provider's volume encryption.
+The logins, tokens and keys that Writer stores are encrypted. They are in that volume, or in the **Secrets folder** if you choose one in the setup. The passphrase is beside them, so a copy of the whole folder is enough to read them. Who has both has your secrets. That includes the deploy key, which opens the repository until you delete it on your forge.
+
+Your notes and settings are not encrypted, nor is what an agent keeps in its own folder. They are as protected as that machine's disk, so turn on disk encryption there: LUKS on Linux, FileVault on a Mac, or your provider's volume encryption.
+
+To choose the passphrase yourself, or to start the server without this computer, [use Docker Compose](/docs/server-with-docker-compose/).
 
 ## Update the server
 

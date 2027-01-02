@@ -19,7 +19,7 @@ use super::mcp_wiring::server_key;
 use crate::cli::mcp::SERVER_NAME;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -301,6 +301,16 @@ impl McpCache {
         let mut state = entry.state.lock();
         for s in seen {
             state.servers.insert(s.name.clone(), s.status);
+        }
+    }
+
+    /// Forgets what is known of the servers `keys` ([`server_key`]) of `backend`, in every vault: they
+    /// are others now.
+    pub fn forget(&self, backend: &str, keys: &BTreeSet<String>) {
+        let entries = self.entries.lock();
+        for (_, entry) in entries.iter().filter(|((id, _), _)| id == backend) {
+            let servers = &mut entry.state.lock().servers;
+            servers.retain(|name, _| !keys.contains(&server_key(name)));
         }
     }
 

@@ -259,10 +259,14 @@ impl Call {
             .route_of_key(key)
             .ok_or_else(|| refused("the key is not that chat's"))?;
         // the process: the same words as a wrong key, so the client learns nothing; the log says
-        if !peer
-            .allowed(chat.backend_pid(), chat.agent_levels())
-            .permits(route)
-        {
+        // a server's confinement stands between the backend and what it starts; a backend with no
+        // process of its own on this route (0) has none there either
+        let held = self.host.spawn_identity().map_or(0, |i| i.rule.by.levels());
+        let levels = match chat.agent_levels() {
+            0 => 0,
+            own => own + held,
+        };
+        if !peer.allowed(chat.backend_pid(), levels).permits(route) {
             return Err(refused("the call is not from the chat's process tree"));
         }
         if chat.root() != vault {
@@ -412,7 +416,7 @@ impl<T: Rpc> Endpoint for Adapted<T> {
         raw: rmpv::Value,
         origin: Origin,
     ) -> BoxFuture<'static, Result<rmpv::Value, IpcError>> {
-        let args: T::Args = match super::protocol::from_value(raw.clone()) {
+        let args: T::Args = match super::protocol::from_wire(raw.clone()) {
             Ok(a) => a,
             Err(e) => return boxed(async move { Err(IpcError::invalid_args(e)) }),
         };
@@ -430,7 +434,7 @@ impl<T: Rpc> Endpoint for Adapted<T> {
         for key in keys {
             let raw =
                 rmpv::Value::Map(vec![(rmpv::Value::String((*key).into()), rmpv::Value::Nil)]);
-            if let Err(message) = super::protocol::from_value::<T::Args>(raw) {
+            if let Err(message) = super::protocol::from_wire::<T::Args>(raw) {
                 if message.contains(&format!("unknown field `{key}`")) {
                     return Err(format!(
                         "{}: ToolBinding key `{key}` is not a field of Args",
@@ -444,7 +448,7 @@ impl<T: Rpc> Endpoint for Adapted<T> {
             rmpv::Value::String(sentinel.into()),
             rmpv::Value::Nil,
         )]);
-        match super::protocol::from_value::<T::Args>(raw) {
+        match super::protocol::from_wire::<T::Args>(raw) {
             Err(message) if message.contains(&format!("unknown field `{sentinel}`")) => Ok(()),
             _ => Err(format!(
                 "{}: Args does not deny unknown fields",

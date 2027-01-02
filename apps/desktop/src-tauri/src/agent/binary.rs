@@ -10,7 +10,7 @@
 //! Claude's own `claude auth status --json` (local, prints JSON, exit 1 when signed out, never
 //! starts a login or opens a browser), same env and timeout; no other backend has one.
 
-use super::program_file::{self, ProgramFile};
+use super::program_file::ProgramFile;
 use crate::features::scope::Spawner;
 use crate::plugin_env;
 use crate::process_run::{self, RunOptions};
@@ -18,6 +18,7 @@ use crate::spawn_identity::SpawnIdentity;
 use parking_lot::Mutex;
 use serde::Serialize;
 use std::collections::HashMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -145,8 +146,7 @@ pub fn locate_program(
     locate_program_as(None, program, override_path, app, login, home)
 }
 
-/// [`locate_program`] as `identity` sees the folders (`program_file`), with its extra directories
-/// (the host's `/data/agents/bin`, SPECs/server-mode-spec.md §5.3) searched before the known
+/// [`locate_program`] with the extra directories of `identity` (the host's `/data/agents/bin`, SPECs/server-mode-spec.md §5.3) searched before the known
 /// install folders.
 fn locate_program_as(
     identity: Option<&SpawnIdentity>,
@@ -160,7 +160,7 @@ fn locate_program_as(
     if let Some(o) = override_path.map(str::trim).filter(|o| !o.is_empty()) {
         let found = Path::new(o)
             .is_absolute()
-            .then(|| program_file::which_in(identity, o, &[]))
+            .then(|| plugin_env::which_in(o, &[]).ok().flatten())
             .flatten();
         let searched = if found.is_some() {
             vec![]
@@ -204,7 +204,7 @@ fn locate_program_as(
                 || !d.exists()
         });
     }
-    let hit = program_file::which_in(identity, program.name, &dirs);
+    let hit = plugin_env::which_in(program.name, &dirs).ok().flatten();
     let Some(hit) = hit else {
         return (
             None,
@@ -301,8 +301,7 @@ fn probe_version_within(
     retry_after: Duration,
     injected: &[(String, String)],
 ) -> Option<String> {
-    let key = ProgramFile::of(spawner.identity().as_deref(), program)
-        .map(|file| (program.to_path_buf(), file));
+    let key = ProgramFile::of(program).map(|file| (program.to_path_buf(), file));
     if let Some(k) = &key {
         match PROBES.lock().as_ref().and_then(|m| m.get(k)) {
             Some(Probed::Answered(v)) => return v.clone(),
@@ -396,23 +395,34 @@ fn capture_command(
     max_out: u64,
     injected: &[(String, String)],
 ) -> (Command, RunOptions) {
-    let mut cmd = Command::new(program);
-    cmd.args(args)
-        .env_clear()
-        .envs(super::env::current_with(
-            spawner.identity().as_deref(),
-            injected,
-            None,
-        ))
-        .current_dir(cwd)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+    let env = super::env::current_with(spawner.identity().as_deref(), injected, None);
+    let cmd = helper_command(spawner, program, args, cwd, env);
     let mut opts = RunOptions::new(timeout).max_out(max_out);
     if let Some(text) = stdin_text {
         opts = opts.stdin(text);
     }
     (cmd, opts)
+}
+
+/// A `claude` Writer runs outside a chat, held as an agent's child ([`Spawner::command`]) and with
+/// `env` alone, which `agent::env` made. Its stdout is read, its stderr goes nowhere, and it has no
+/// stdin unless the caller gives it one.
+pub(super) fn helper_command(
+    spawner: &Spawner,
+    program: &Path,
+    args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    cwd: &Path,
+    env: Vec<(String, String)>,
+) -> Command {
+    let mut cmd = spawner.command(program);
+    cmd.args(args)
+        .env_clear()
+        .envs(env)
+        .current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    cmd
 }
 
 /// [`run_capture`] for a probe: no stdin, in the temp dir, the first 16 KiB.
@@ -622,12 +632,10 @@ fn detect_located(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn exe(path: &Path, body: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, body).unwrap();
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        crate::test_script::write_program(path, body);
     }
 
     #[test]

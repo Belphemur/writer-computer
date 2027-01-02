@@ -171,8 +171,8 @@ fn validate_host_record(record: &HostRecord) -> Result<(), String> {
     if let Some(volume) = &record.data_volume {
         validate_volume_name(volume)?;
     }
-    if let Some(volume) = record.vault_volume() {
-        validate_volume_name(volume)?;
+    for volume in [record.vault_volume(), record.secrets_volume()] {
+        volume.map(validate_volume_name).transpose()?;
     }
     Ok(())
 }
@@ -254,6 +254,8 @@ pub struct HostCheck {
     #[serde(default)]
     pub gateway: GatewayStatus,
     /// As [`HostInfo`] has them.
+    pub confinement: Option<String>,
+    pub python: Option<String>,
     pub safe_mode: bool,
     pub crash_disabled: Vec<String>,
 }
@@ -268,6 +270,8 @@ impl HostCheck {
             error: Some(error),
             agents: Vec::new(),
             gateway: GatewayStatus::default(),
+            confinement: None,
+            python: None,
             safe_mode: false,
             crash_disabled: Vec::new(),
         }
@@ -309,6 +313,8 @@ pub struct StartServerInput {
     pub vault_path: Option<String>,
     pub vault_volume: Option<String>,
     pub data_volume: Option<String>,
+    /// A folder on the Docker machine or a volume; blank: in the data volume.
+    pub secrets_source: Option<String>,
     pub port: u16,
     pub bind: String,
     pub address: Option<String>,
@@ -360,7 +366,7 @@ pub async fn server_setups<R: Runtime>(app: tauri::AppHandle<R>) -> Result<Vec<S
 }
 
 /// The one dialog about `host`, while it is held. `None`: another one about it is open already.
-fn question_about<R: Runtime>(
+pub(super) fn question_about<R: Runtime>(
     app: &tauri::AppHandle<R>,
     host: &HostRecord,
 ) -> Result<Option<super::connections::Operating>, AppError> {
@@ -371,7 +377,7 @@ fn question_about<R: Runtime>(
 /// The user's answer to `question` in the native dialog; `held` is what keeps another one about the
 /// same server away. One that `stop` or the end of the feature ends is a no: what the dialog still
 /// on the screen answers is not read.
-fn ask_user<R: Runtime>(
+pub(super) fn ask_user<R: Runtime>(
     app: &tauri::AppHandle<R>,
     _held: &super::connections::Operating,
     question: Question,
@@ -484,7 +490,12 @@ pub async fn server_host_update<R: Runtime>(
 #[derive(Debug, Serialize, specta::Type)]
 #[serde(tag = "end", rename_all = "lowercase")]
 pub enum RemovalEnd {
-    Removed,
+    #[serde(rename_all = "camelCase")]
+    Removed {
+        /// The server's deploy keys that are still on their forge.
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        keys_left: Vec<super::git_setup::KeyLeft>,
+    },
     /// The user said no.
     Kept,
     /// It began and failed: the entry is still there, and what it names may be half gone.
@@ -551,12 +562,22 @@ pub(crate) fn maybe_stored() -> &'static str {
     &codes.maybe_stored
 }
 
+/// Why a write to a server failed, for the person. A write the server may have done begins with
+/// [`maybe_stored`], so nobody is told that it was not.
+pub(super) fn write_failed(error: ControlError) -> String {
+    if error.may_be_done() {
+        format!("{}: {}", maybe_stored(), error.message)
+    } else {
+        error.message
+    }
+}
+
 /// A server as it was when something for it began: a value typed, printed or exported later goes to
 /// this address, with this certificate, or nowhere. The record can be rewritten meanwhile by
 /// anything that runs in the main window, so it is never resolved again by its id alone.
 #[derive(Clone)]
 pub(crate) struct Target {
-    host: HostRecord,
+    pub(super) host: HostRecord,
     token: String,
     pin: String,
     device_id: String,
@@ -564,7 +585,7 @@ pub(crate) struct Target {
 }
 
 impl Target {
-    fn of<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) -> Result<Self, AppError> {
+    pub(super) fn of<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) -> Result<Self, AppError> {
         let (host, token, pin, device_id, device_name) = stored_connection(app, id)?;
         Ok(Self {
             host,
@@ -589,7 +610,35 @@ impl Target {
         )
     }
 
-    fn call_typed<T: serde::de::DeserializeOwned, A: Serialize>(
+    /// The same server as it is recorded now, with the token of now: pairing it again changes only
+    /// that. Refused when the record names another address or certificate, or none.
+    pub(super) fn unchanged<R: Runtime>(
+        &self,
+        app: &tauri::AppHandle<R>,
+    ) -> Result<Target, AppError> {
+        let now = Target::of(app, &self.host.id)?;
+        if !now.is_same_server(self) {
+            return Err(AppError::Refused(
+                "This server was changed meanwhile. Nothing was sent: start again.".into(),
+            ));
+        }
+        Ok(now)
+    }
+
+    /// What the persistent connection to it is made of.
+    pub(super) fn persistent(self) -> super::connection::PersistentConfig {
+        super::connection::PersistentConfig::production(
+            self.host.id,
+            self.host.device_id,
+            self.host.address,
+            self.pin,
+            self.device_id,
+            self.device_name,
+            self.token,
+        )
+    }
+
+    pub(super) fn call_typed<T: serde::de::DeserializeOwned, A: Serialize>(
         &self,
         limit: Duration,
         cmd: &str,
@@ -607,7 +656,7 @@ impl Target {
         )
     }
 
-    fn call<T: serde::de::DeserializeOwned, A: Serialize>(
+    pub(super) fn call<T: serde::de::DeserializeOwned, A: Serialize>(
         &self,
         limit: Duration,
         cmd: &str,
@@ -618,8 +667,7 @@ impl Target {
     }
 
     /// Send a value that was given for this server: refused when the record names another one now.
-    /// A server that did not answer in time may have stored it: that error begins with
-    /// [`maybe_stored`], so nobody is told that it was not.
+    /// The error is [`write_failed`]'s.
     fn send_value<R: Runtime, A: Serialize>(
         &self,
         app: &tauri::AppHandle<R>,
@@ -627,22 +675,10 @@ impl Target {
         cmd: &str,
         args: &A,
     ) -> Result<(), AppError> {
-        // the same address and certificate, with the token of now: pairing the same server again
-        // changes only that
-        let now = Target::of(app, &self.host.id)?;
-        if !now.is_same_server(self) {
-            return Err(AppError::Refused(
-                "This server was changed meanwhile. Nothing was sent: start again.".into(),
-            ));
-        }
-        now.call_typed::<serde_json::Value, _>(limit, cmd, Some(args))
+        self.unchanged(app)?
+            .call_typed::<serde_json::Value, _>(limit, cmd, Some(args))
             .map(|_| ())
-            .map_err(|e| {
-                AppError::Refused(match e.code {
-                    ControlErrorCode::Timeout => format!("{}: {}", maybe_stored(), e.message),
-                    _ => e.message,
-                })
-            })
+            .map_err(|e| AppError::Refused(write_failed(e)))
     }
 }
 
@@ -707,6 +743,8 @@ pub async fn server_test_connection<R: Runtime>(
                     error: info.warning,
                     agents: info.agents,
                     gateway: info.gateway,
+                    confinement: info.confinement,
+                    python: info.python,
                     safe_mode: info.safe_mode,
                     crash_disabled: info.crash_disabled,
                 })
@@ -1517,73 +1555,126 @@ fn docker_timeout(timeout: Duration) -> Duration {
 /// The label of a container Writer made: the id of the setup it was made in.
 pub(crate) const SETUP_LABEL: &str = "computer.writer.setup";
 
-/// The `docker run` argv for one server container: named `writer-server`, labelled with its setup's
-/// id, restart unless stopped, pinned hostname, the published control port, the data volume, the
-/// vault bind and this computer's time zone (`TZ`), so "today" is the same day on both.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn docker_run_args(
-    container: &str,
-    setup: &str,
-    data_volume: &str,
-    vault_source: &str,
-    bind: &str,
-    port: u16,
-    zone: Option<&str>,
-    image: &str,
-) -> Vec<String> {
-    let published = if bind.parse::<std::net::Ipv6Addr>().is_ok() {
-        format!("[{bind}]:{port}:8443")
-    } else {
-        format!("{bind}:{port}:8443")
-    };
-    // Docker's default stop timeout is 10 s, shorter than the host's own shutdown budget
-    // (`close::CLOSE_TOTAL`): give the container more than the host budget to drain.
-    let stop_timeout = docker_stop_timeout_secs().to_string();
-    let mut args: Vec<String> = [
-        "run",
-        "-d",
-        "--name",
-        container,
-        "--label",
-        &format!("{SETUP_LABEL}={setup}"),
-        "--restart",
-        "unless-stopped",
-        "--hostname",
-        "writer-server",
-        "--stop-timeout",
-        &stop_timeout,
-        "-p",
-        &published,
-        "-v",
-        &format!("{data_volume}:/data"),
-    ]
-    .into_iter()
-    .map(str::to_string)
-    .collect();
-    if vault_source.starts_with('/') {
-        // a bind mount errors on a missing source folder instead of creating it (B5)
-        args.push("--mount".into());
-        args.push(format!(
-            "type=bind,source={vault_source},target=/data/vault"
-        ));
-    } else {
-        args.push("-v".into());
-        args.push(format!("{vault_source}:/data/vault"));
-    }
-    if let Some(zone) = zone {
-        args.push("-e".into());
-        args.push(format!("TZ={zone}"));
-    }
-    args.push(image.to_string());
-    args
+/// One server container as `docker run` makes it. `packaging/docker/compose.yaml` is the same shape
+/// for a user who starts it by hand; a test compares the two.
+pub(crate) struct ContainerRun<'a> {
+    pub container: &'a str,
+    /// The id its setup labelled it with.
+    pub setup: &'a str,
+    pub data_volume: &'a str,
+    pub shape: &'a store::RunShape,
+    /// The image to run, which an update takes from this app and not from the shape.
+    pub image: &'a str,
+    /// This computer's time zone, so "today" is the same day on both.
+    pub zone: Option<&'a str>,
 }
 
-/// A `docker exec` argv naming `--user writer-host:writer-agent` (a bare exec would run as root).
+/// Where the encrypted secrets and their key are in the container.
+pub(crate) const SECRETS_TARGET: &str = "/data/pass";
+/// `/run` in memory: the passphrase of the secrets is there while the server runs, and would
+/// otherwise be on the machine's disk. The programs of s6 start from it.
+pub(crate) const RUN_TMPFS: &str = "/run:exec";
+/// Where a mounted deploy key is. The image closes that folder to the server's user, opens the file
+/// as root and hands `writer serve` the descriptor (`--git-key-fd`).
+pub(crate) const GIT_KEY_TARGET: &str = "/run/writer-mounts/git-key";
+
+/// What lets an agent's sandbox start in the container (bubblewrap, for its Python and around the
+/// agent itself): Docker's own rules forbid an unprivileged user to make one. The seven system calls it
+/// needs; all of `/proc`, which the sandbox then hides from what runs in it; and no AppArmor profile,
+/// since Docker's refuses every mount (Debian, Ubuntu; elsewhere the option changes nothing).
+pub(crate) const SANDBOX_OPTIONS: [&str; 3] = [
+    "seccomp=/dev/stdin",
+    "systempaths=unconfined",
+    "apparmor=unconfined",
+];
+/// The first of [`SANDBOX_OPTIONS`]: Docker's own profile with those calls. The `docker` program reads
+/// it where it runs, so it is given on its input ([`Docker::run_server`]): a file would have to be
+/// where a `docker` in a sandbox of its own (snap) can read it.
+const SECCOMP_PROFILE: &str = include_str!("../../../../../packaging/docker/seccomp.json");
+
+impl ContainerRun<'_> {
+    pub fn args(&self) -> Vec<String> {
+        let store::RunShape {
+            vault_source,
+            secrets_source,
+            git_key,
+            bind,
+            port,
+            image: _,
+        } = self.shape;
+        let published = if bind.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("[{bind}]:{port}:8443")
+        } else {
+            format!("{bind}:{port}:8443")
+        };
+        // Docker's default stop timeout is 10 s, shorter than the host's own shutdown budget
+        // (`close::CLOSE_TOTAL`): give the container more than the host budget to drain.
+        let stop_timeout = docker_stop_timeout_secs().to_string();
+        let mut args: Vec<String> = [
+            "run",
+            "-d",
+            "--name",
+            self.container,
+            "--label",
+            &format!("{SETUP_LABEL}={}", self.setup),
+            "--restart",
+            "unless-stopped",
+            "--hostname",
+            "writer-server",
+            "--stop-timeout",
+            &stop_timeout,
+            "--tmpfs",
+            RUN_TMPFS,
+            "-p",
+            &published,
+            "-v",
+            &format!("{}:/data", self.data_volume),
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        for option in SANDBOX_OPTIONS {
+            args.extend(["--security-opt".into(), option.into()]);
+        }
+        args.extend(mount(vault_source, "/data/vault"));
+        if let Some(source) = secrets_source {
+            args.extend(mount(source, SECRETS_TARGET));
+        }
+        if let Some(key) = git_key {
+            let [option, bind] = mount(key, GIT_KEY_TARGET);
+            args.extend([option, format!("{bind},readonly")]);
+        }
+        if let Some(zone) = self.zone {
+            args.extend(["-e".into(), format!("TZ={zone}")]);
+        }
+        args.push(self.image.to_string());
+        args
+    }
+}
+
+/// The options that put the folder or volume `source` at `target`.
+fn mount(source: &str, target: &str) -> [String; 2] {
+    if source.starts_with('/') {
+        // a bind mount errors on a missing source folder instead of creating it (B5)
+        let bind = format!("type=bind,source={source},target={target}");
+        return ["--mount".into(), bind];
+    }
+    ["-v".into(), format!("{source}:{target}")]
+}
+
+/// The name of the variable a user may give the passphrase of the secrets in.
+pub(crate) const PASSPHRASE_VARIABLE: &str = "WRITER_PASS_PASSPHRASE";
+
+/// A `docker exec` argv naming `--user writer-host:writer-agent` (a bare exec would run as root; the
+/// two names are of the server's one user). Docker gives such a process every `-e` of the container
+/// again, and an agent can read it there: the passphrase is emptied.
 pub(crate) fn docker_exec_args(container: &str, command: &[&str]) -> Vec<String> {
     let mut args = vec![
         "exec".to_string(),
         "--user".to_string(),
         "writer-host:writer-agent".to_string(),
+        "-e".to_string(),
+        format!("{PASSPHRASE_VARIABLE}="),
         container.to_string(),
     ];
     args.extend(command.iter().map(|s| s.to_string()));
@@ -2069,6 +2160,16 @@ impl Docker {
         pinned.extend_from_slice(args);
         docker_run_until(&pinned, limit, &self.stop)
     }
+
+    /// The one `docker run` of a server.
+    pub(super) fn run_server(
+        &self,
+        server: &ContainerRun<'_>,
+        limit: Duration,
+    ) -> Result<crate::process_run::Output, AppError> {
+        let limit = crate::process_run::RunOptions::new(limit).stdin(SECCOMP_PROFILE);
+        self.run(&server.args(), limit)
+    }
 }
 
 /// [`docker_run_until`] with nothing to stop it.
@@ -2283,16 +2384,7 @@ pub(crate) fn vault_target(
         .filter(|s| !s.is_empty());
     match path {
         Some(path) => {
-            if !path.starts_with('/') {
-                return Err("Use a full path such as /home/me/Notes".into());
-            }
-            // `docker run --mount` reads its value as one CSV line
-            if path.contains([',', '"']) {
-                return Err("Docker cannot use a path with a comma or a quote".into());
-            }
-            if path.len() > 1024 || path.chars().any(char::is_control) {
-                return Err("the vault path is invalid".into());
-            }
+            check_mounted_folder(&path)?;
             if protected_vault_path(&path) {
                 return Err(PROTECTED_VAULT.into());
             }
@@ -2308,6 +2400,72 @@ pub(crate) fn vault_target(
         }
     }
 }
+
+/// A folder of the Docker machine that is mounted in the container.
+fn check_mounted_folder(path: &str) -> Result<(), String> {
+    if !path.starts_with('/') {
+        return Err("Use a full path such as /home/me/Notes".into());
+    }
+    // `docker run --mount` reads its value as one CSV line
+    if path.contains([',', '"']) {
+        return Err("Docker cannot use a path with a comma or a quote".into());
+    }
+    if path.len() > 1024 || path.chars().any(char::is_control) {
+        return Err("the folder path is invalid".into());
+    }
+    Ok(())
+}
+
+/// Where the user wants the secrets: a folder of the Docker machine, a volume, or `None` for the
+/// data volume. Never in the vault, which is synced and which the agents read, and never the data
+/// volume by its name: the agents see all of that but the folder the secrets are mounted on. (The
+/// image looks at what is really mounted: `init`.)
+pub(crate) fn secrets_target(
+    source: Option<String>,
+    vault_source: &str,
+    data_volume: &str,
+) -> Result<Option<String>, String> {
+    let source = source.map(|s| s.trim().to_string());
+    let Some(source) = source.filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    if !source.starts_with('/') {
+        validate_volume_name(&source)?;
+        if source == vault_source {
+            return Err(SECRETS_IN_THE_VAULT.into());
+        }
+        if source == data_volume {
+            return Err("Leave the secrets folder blank to keep them in the data volume".into());
+        }
+        return Ok(Some(source));
+    }
+    check_mounted_folder(&source)?;
+    let (folder, vault) = (Path::new(&source), Path::new(vault_source));
+    if vault.is_absolute() && (folder.starts_with(vault) || vault.starts_with(folder)) {
+        return Err(SECRETS_IN_THE_VAULT.into());
+    }
+    if protected_vault_path(&source) {
+        return Err("Choose a folder of its own for the secrets".into());
+    }
+    Ok(Some(source))
+}
+
+/// A deploy key the user mounts: one file of the Docker machine, and not in the vault.
+pub(crate) fn check_git_key(key: &str, vault_source: &str) -> Result<(), String> {
+    check_mounted_folder(key)?;
+    let (key, vault) = (Path::new(key), Path::new(vault_source));
+    if vault.is_absolute() && key.starts_with(vault) {
+        return Err("Keep the deploy key out of the vault".into());
+    }
+    let plain = key
+        .components()
+        .all(|c| !matches!(c, std::path::Component::ParentDir));
+    (plain && key.file_name().is_some())
+        .then_some(())
+        .ok_or_else(|| "the path of the deploy key is invalid".into())
+}
+
+const SECRETS_IN_THE_VAULT: &str = "Keep the secrets folder apart from the vault";
 
 pub(crate) fn parse_pair_output(stdout: &str) -> Result<(String, String, String), String> {
     let line = stdout
@@ -2924,6 +3082,8 @@ pub async fn server_start_and_pair<R: Runtime>(
         validate_volume_name(&data_volume).map_err(AppError::Refused)?;
         let (vault_source, vault_volume) =
             vault_target(input.vault_path, input.vault_volume).map_err(AppError::Refused)?;
+        let secrets_source = secrets_target(input.secrets_source, &vault_source, &data_volume)
+            .map_err(AppError::Refused)?;
         if input.port == 0 {
             return Err(AppError::Refused(
                 "the port must be between 1 and 65535".into(),
@@ -2965,18 +3125,25 @@ pub async fn server_start_and_pair<R: Runtime>(
         }
         let setup = uuid::Uuid::new_v4().to_string();
         store::setup_began(&data, &setup).map_err(io_err)?;
-        let run_args = docker_run_args(
-            &container,
-            &setup,
-            &data_volume,
-            &vault_source,
-            &bind,
+        let shape = store::RunShape {
+            vault_source,
+            secrets_source,
+            git_key: None,
+            bind,
             port,
-            this_zone().as_deref(),
-            &image,
-        );
+            image,
+        };
+        let zone = this_zone();
+        let server = ContainerRun {
+            container: &container,
+            setup: &setup,
+            data_volume: &data_volume,
+            shape: &shape,
+            image: &shape.image,
+            zone: zone.as_deref(),
+        };
         start.progress.at(StartPhase::Start);
-        let started = match start.docker.run(&run_args, Duration::from_secs(60)) {
+        let started = match start.docker.run_server(&server, Duration::from_secs(60)) {
             Ok(out) => out,
             Err(e) => {
                 start.clean_up(&data, &setup, &e, Made::Cut, store_failed_reason);
@@ -3008,12 +3175,7 @@ pub async fn server_start_and_pair<R: Runtime>(
             data_volume: Some(data_volume),
             setup: Some(setup.clone()),
             // in the same write as the record: a server without it is the user's to update
-            run_shape: Some(store::RunShape {
-                vault_source,
-                bind,
-                port,
-                image,
-            }),
+            run_shape: Some(shape),
         };
         let agreed = Agreed::default();
         let outcome = start.wait(StartPhase::OpenVault, 0, move || {
@@ -3232,19 +3394,30 @@ fn remove_on_yes<R: Runtime>(
 ) -> Result<Option<RemovalEnd>, AppError> {
     let (data, registry) = (app_data(app)?, connections_of(app)?);
     let id = id.trim();
-    let stored = || store::find_with_waiting(&data, id).map_err(io_err);
+    let stored = || {
+        let Some((host, chats)) = store::find_with_waiting(&data, id)? else {
+            return Ok(None);
+        };
+        let keys = store::deploy_keys(&data, &host.host_id)?;
+        Ok(Some((host, chats, keys)))
+    };
+    let stored = || stored().map_err(io_err);
     // what the user is asked about, and what the removal then works on
-    let subject = |host: &HostRecord, chats: &store::WaitingChats, behind: &Behind| {
+    let subject = |host: &HostRecord,
+                   chats: &store::WaitingChats,
+                   keys: &[store::DeployKey],
+                   behind: &Behind| {
         (
-            (removal.question)(host, chats, behind),
+            (removal.question)(host, chats, behind).with_keys(keys),
             host.host_id.clone(),
             operation_keys(host),
             behind.clone(),
         )
     };
     // gone already: there is nothing to ask about
-    let Some((host, chats)) = stored()? else {
-        return Ok(Some(RemovalEnd::Removed));
+    let gone = || RemovalEnd::Removed { keys_left: vec![] };
+    let Some((host, chats, deploy_keys)) = stored()? else {
+        return Ok(Some(gone()));
     };
     let keys = operation_keys(&host);
     // nothing a yes could not act on is asked
@@ -3254,16 +3427,17 @@ fn remove_on_yes<R: Runtime>(
     };
     // Docker did not answer: nothing is asked about a removal that cannot happen
     let told = (removal.behind)(&host)?;
-    let asked = subject(&host, &chats, &told);
+    let asked = subject(&host, &chats, &deploy_keys, &told);
     if !ask_user(app, &held, asked.0.clone(), &StopSignal::default())? {
         return Ok(Some(RemovalEnd::Kept));
     }
     let _only = registry.operate(removal.what, keys)?;
-    let Some((now, chats)) = stored()? else {
-        return Ok(Some(RemovalEnd::Removed));
+    let Some((now, chats, deploy_keys)) = stored()? else {
+        return Ok(Some(gone()));
     };
     let behind = (removal.behind)(&now);
-    if subject(&now, &chats, behind.as_ref().unwrap_or(&told)) != asked {
+    let is_now = behind.as_ref().unwrap_or(&told);
+    if subject(&now, &chats, &deploy_keys, is_now) != asked {
         return Err(AppError::Refused(
             "This server changed meanwhile. Nothing was removed: try again.".into(),
         ));
@@ -3283,7 +3457,10 @@ fn remove_on_yes<R: Runtime>(
         restart_host_connection(app, id);
     }
     Ok(Some(match done? {
-        Ok(()) => RemovalEnd::Removed,
+        // last: a key that goes first would cut off a server that stays
+        Ok(()) => RemovalEnd::Removed {
+            keys_left: super::git_setup::retire(app, &data, &now.host_id, &deploy_keys),
+        },
         Err(error) => RemovalEnd::Failed {
             error,
             container_gone: answers && matches!((removal.behind)(&now), Ok(Behind::Gone)),
@@ -3314,7 +3491,7 @@ pub(crate) fn connect_configured_hosts<R: Runtime>(
     }
 }
 
-fn ensure_connection<R: Runtime>(
+pub(super) fn ensure_connection<R: Runtime>(
     app: &tauri::AppHandle<R>,
     id: &str,
 ) -> Result<Arc<PersistentClient>, AppError> {
@@ -3327,18 +3504,7 @@ fn connect_host<R: Runtime>(
     registry: &Arc<ConnectionRegistry>,
     id: &str,
 ) -> Result<Arc<PersistentClient>, AppError> {
-    registry.get_or_start(app, id, || {
-        let (host, token, pin, device_id, device_name) = stored_connection(app, id)?;
-        Ok(super::connection::PersistentConfig::production(
-            host.id,
-            host.device_id,
-            host.address,
-            pin,
-            device_id,
-            device_name,
-            token,
-        ))
-    })
+    registry.get_or_start(app, id, || Ok(Target::of(app, id)?.persistent()))
 }
 
 pub(super) fn control_err(error: crate::control::protocol::ControlError) -> AppError {

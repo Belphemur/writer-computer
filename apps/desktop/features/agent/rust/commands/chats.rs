@@ -863,7 +863,7 @@ pub async fn agent_save_chat_file<R: Runtime>(
     blocking(move || {
         files::save_bytes(&root, project_path.as_deref(), &name, &bytes)
             .map(|saved| served(&app, saved))
-            .map_err(AppError::InvalidPath)
+            .map_err(|e| AppError::Refused(e.to_string()))
     })
     .await
 }
@@ -1047,6 +1047,10 @@ mod tests {
     struct Recorder(Arc<Mutex<Vec<String>>>);
 
     impl BackendOps for Recorder {
+        fn label(&self) -> &'static str {
+            "A test"
+        }
+
         fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
             crate::agent::backend::SettingKeys::of_a_test()
         }

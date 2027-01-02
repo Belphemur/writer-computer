@@ -194,6 +194,9 @@ pub struct LaunchConfig {
     /// Global skills the backend would load by itself and Writer does not hand over (switched off
     /// or invalid): names, for a backend that can refuse them (OpenCode's `skill` deny rules).
     pub denied_skills: Vec<String>,
+    /// How the chat is handed the MCP servers a desktop gave this server (`McpServersPort`); `None` on
+    /// the desktop. Set at each start, with their values in `injected_env` of that start alone.
+    pub mcp_servers: Option<super::mcp_wiring::Launch>,
     /// The decision about every shell call (`shell_gate`), asked by the backend's own pre-run seam
     /// (Claude's `PreToolUse` hook, OpenCode's plugin). `None` in tests with no gate.
     pub shell_gate: Option<super::shell_gate::ShellGate>,
@@ -383,6 +386,10 @@ pub trait Transport: Send + Sync {
         true
     }
 
+    /// Someone signed in to the MCP server `server`: a process that started without it connects to it
+    /// now. Nothing by default: where the chats share the process that signed in, it has it already.
+    fn reconnect_mcp(&self, _server: &str) {}
+
     /// Writer's server is the chat's but was not offered to the live process, because the hook
     /// that approves its tools cannot run there (ADR 2026-12-15, the lead's decision on review F2):
     /// the route is the shell. A backend that never withholds it says no.
@@ -418,4 +425,7 @@ pub struct TransportInit {
     /// How a tool Writer serves in-process on the backend's channel asks the app (ADR 2026-12-15;
     /// `AgentPorts::app_link`). A backend with no in-process server ignores it.
     pub app_link: std::sync::Arc<dyn super::ports::AppLinkPort>,
+    /// The rules Writer keeps (`kept_rules`), for a backend that asks before its permission mode
+    /// decides. One that asks nothing so ignores it: the chat answers its requests.
+    pub approvals: std::sync::Arc<dyn super::ports::ApprovalsPort>,
 }

@@ -54,7 +54,7 @@
       "git:resolve"
     ],
     "skills": ["writer-git"],
-    "ipcCommands": ["git:sync", "git:resolve"]
+    "ipcCommands": ["git:tool", "git:sync", "git:resolve"]
   },
   "extends": ["agent.turn-started", "agent.turn-finished", "agent.turn-baseline"],
   "offNotes": {
@@ -98,6 +98,24 @@
       "editor-tab": ["git.editor-tab"]
     },
     "secrets": [
+      {
+        "key": "features.git.deploy-key",
+        "label": "Deploy key",
+        "description": "Made by a server for its remote.",
+        "hostMade": true
+      },
+      {
+        "key": "features.git.deploy-key-next",
+        "label": "New deploy key",
+        "description": "Made by a server; takes over once it was checked.",
+        "hostMade": true
+      },
+      {
+        "key": "features.git.token-next",
+        "label": "New Git token",
+        "description": "Replaces a server's Git token once it was checked.",
+        "serverOnly": true
+      },
       {
         "key": "features.git.token",
         "label": "Git token",

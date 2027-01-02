@@ -124,6 +124,7 @@ Options 2 and 3 are not rejected for ever. A server that starts alone must find 
 
 ## More Information
 
+- **2026-12-31.** The run shape gets a third mount and an update moves the secrets once: [secrets in `pass`](2026-12-31-keep-a-servers-secrets-in-pass-behind-the-secret-service.md), section 6. On the image the secrets are encrypted at rest; the rest of the data is not.
 - Campaign phase 10 of server mode (tracking issue #117); built on the round-3 review fixes of PR #122.
 - Amends section 7 of ADR [2026-12-22](2026-12-22-run-writer-headless-as-a-self-hosted-server-with-a-matrix-gateway-and-a-desktop-control-channel.md) (desktop-driven setup); that ADR is not edited.
 - Decided in auto mode, for review: Writer creates the Docker context through Docker's CLI; a user-managed server shows a version line and no button.

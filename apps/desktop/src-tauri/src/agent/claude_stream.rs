@@ -28,7 +28,7 @@ use super::sub_tracker::subagent_step;
 use super::tool_table::Role;
 use serde_json::{json, Map, Value};
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Tool output carried by `tool-call-finished` is cut here (on a char boundary). The full output
 /// stays in the CLI's own transcript.
@@ -51,6 +51,9 @@ pub const TOOL_GATE_CALLBACK: &str = "writer-tool-gate";
 /// The callback id of the hook on the edit tools of an unattended chat (`ShellGate::decide_edit`):
 /// no permission mode lets such a chat change the vault's configuration.
 pub const EDIT_GATE_CALLBACK: &str = "writer-edit-gate";
+/// The callback id of the hook on every tool where Writer keeps the lasting answers (a server,
+/// `kept_rules`): the CLI does not know them, and a mode that asks nothing would refuse the call.
+pub const KEPT_GATE_CALLBACK: &str = "writer-kept-gate";
 
 /// A `hook_callback` the CLI sent (shape pinned by `fixtures/claude-hook-pretooluse.json`).
 #[derive(Debug, Clone, PartialEq)]
@@ -64,6 +67,8 @@ pub struct HookCall {
     /// The sub-agent's own type when the CLI says it (`agent_type` of the hook input), `None` for
     /// the main agent or a CLI that does not.
     pub agent_type: Option<String>,
+    /// The CLI says it is in plan mode (it can go there by itself).
+    pub plan: bool,
 }
 
 /// An `mcp_message` control request: the CLI carries a JSON-RPC message for an in-process MCP server
@@ -871,6 +876,7 @@ impl ClaudeStreamMapper {
                     .and_then(|i| str_of(i, "agent_type"))
                     .filter(|t| !t.is_empty())
                     .map(str::to_string),
+                plan: input.and_then(|i| str_of(i, "permission_mode")) == Some("plan"),
             });
             return;
         }
@@ -1099,7 +1105,7 @@ fn user_value(text: &str, files: &[FilePart]) -> Value {
                 FileKind::Image => "image",
                 FileKind::Document => "document",
             };
-            json!({"type":block,"source":{"type":"base64","media_type":f.media_type,"data":f.data}})
+            json!({"type":block,"source":{"type":"base64","media_type":f.media_type,"data":&*f.data}})
         })
         .collect();
     content.push(json!({"type":"text","text":text}));
@@ -1115,6 +1121,77 @@ pub fn encode_set_permission_mode(request_id: &str, mode: AgentPermissionMode) -
     json!({"type":"control_request","request_id":request_id,
            "request":{"subtype":"set_permission_mode","mode":mode.as_cli_arg()}})
     .to_string()
+}
+
+/// What Claude is asked about the MCP servers it has (`fixtures/k-k11-mcp-sign-in.json`).
+pub enum McpRequest<'a> {
+    Status,
+    /// Answers `authUrl`; the browser comes back to `redirect`. Claude listens nowhere for it.
+    Authenticate {
+        server: &'a str,
+        redirect: &'a str,
+    },
+    /// `url`: the whole address the browser came back to.
+    Callback {
+        server: &'a str,
+        url: &'a str,
+    },
+    Reconnect {
+        server: &'a str,
+    },
+}
+
+pub fn encode_mcp_request(request_id: &str, request: &McpRequest<'_>) -> String {
+    let request = match request {
+        McpRequest::Status => json!({"subtype":"mcp_status"}),
+        McpRequest::Authenticate { server, redirect } => {
+            json!({"subtype":"mcp_authenticate","serverName":server,"redirectUri":redirect})
+        }
+        McpRequest::Callback { server, url } => {
+            json!({"subtype":"mcp_oauth_callback_url","serverName":server,"callbackUrl":url})
+        }
+        McpRequest::Reconnect { server } => json!({"subtype":"mcp_reconnect","serverName":server}),
+    };
+    json!({"type":"control_request","request_id":request_id,"request":request}).to_string()
+}
+
+/// The answer to a control request. An error is its code, empty without one: its text can hold an
+/// address and is dropped here.
+#[derive(Clone, PartialEq)]
+pub struct ControlAnswer {
+    pub request_id: String,
+    pub result: Result<Value, String>,
+}
+
+/// `None` for any other line.
+pub fn parse_control_answer(line: &str) -> Option<ControlAnswer> {
+    let mut v: Value = serde_json::from_str(line).ok()?;
+    if v["type"] != "control_response" {
+        return None;
+    }
+    let answer = &mut v["response"];
+    let result = if answer["subtype"] == "success" {
+        Ok(answer["response"].take())
+    } else {
+        Err(str_of(answer, "error_code").unwrap_or_default().to_string())
+    };
+    Some(ControlAnswer {
+        request_id: str_of(answer, "request_id")?.to_string(),
+        result,
+    })
+}
+
+/// The servers of a [`McpRequest::Status`] answer: names and states only.
+pub fn parse_mcp_status(answer: &Value) -> Vec<McpServerStatus> {
+    let servers = answer["mcpServers"].as_array().into_iter().flatten();
+    let status = |s: &Value| {
+        Some(McpServerStatus {
+            name: str_of(s, "name")?.to_string(),
+            status: McpState::parse(str_of(s, "status")?),
+            in_process: false,
+        })
+    };
+    servers.filter_map(status).collect()
 }
 
 /// `set_model` control request. `None` asks for the CLI's default (verified: the CLI answers
@@ -1216,7 +1293,8 @@ pub fn encode_permission_deny(request_id: &str, message: &str) -> String {
 
 /// The `initialize` control request: Writer's own `PreToolUse` hooks (`gates`: which tools, named by
 /// the tool table, and the callback they are answered as over this channel, ADR 2026-12-02,
-/// decision 2): the shell gate, and in an unattended chat the edit gate; and the in-process MCP servers the host serves on this channel (`sdkMcpServers`, ADR
+/// decision 2): the shell gate, in an unattended chat the edit gate, and on a server the gate of the
+/// kept rules; and the in-process MCP servers the host serves on this channel (`sdkMcpServers`, ADR
 /// 2026-12-15: the CLI then sends their messages as `mcp_message` requests, the server's
 /// `initialize` before it answers this one), each with the hook on its tools that approves them
 /// ([`TOOL_GATE_CALLBACK`]): a server is never named without it.
@@ -1300,8 +1378,9 @@ pub fn encode_hook_answer_with(
     .to_string()
 }
 
-/// The answer of the hook on Writer's own tools: `allow` (no question, in every permission mode,
-/// `fixtures/k-k03f-hook-allows.json`) or nothing decided (the CLI's own rules and cards apply).
+/// The answer of the hook on Writer's own tools and of the one on the kept rules: `allow` (no
+/// question, in every permission mode, `fixtures/k-k03f-hook-allows.json`) or nothing decided (the
+/// CLI's own rules and cards apply).
 pub fn encode_tool_hook_answer(request_id: &str, allow: bool) -> String {
     let output = if allow {
         json!({"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}})
@@ -1352,6 +1431,9 @@ pub struct ClaudeSpawn<'a> {
     /// Skills to refuse by name (`SkillsAdapter::refusals`): `--disallowedTools Skill(<name>)`,
     /// with the other deny rules.
     pub denied_skills: &'a [String],
+    /// A server's own folders, which its agents' file tools may not open (`ShellGate::protected`,
+    /// `ClaudeAdapter::deny_files`). Empty on the desktop.
+    pub protected: &'a [PathBuf],
     /// The `PreToolUse` hook gates the shell (`initialize` is sent at start): the deny patterns of
     /// the commands the gate itself handles (Python and its installers, which it rewrites or
     /// refuses with their own reasons) are left out; without the hook they stay as the backstop.
@@ -1389,8 +1471,8 @@ pub(super) fn is_safe_value(s: &str) -> bool {
     !s.is_empty() && !s.starts_with('-') && !s.contains('\0') && !s.contains('\n')
 }
 
-/// The flags of every one-shot `claude -p` call (the chat title, the model list): nothing saved to
-/// the CLI's session history, no tools, no setting files, no skills and no MCP servers loaded. One
+/// The flags of every `claude -p` call that is no chat (the title, the model list, the MCP servers of a
+/// Writer server): nothing saved to the CLI's session history, no tools, no setting files, no skills and no MCP servers loaded. One
 /// list so a call can never be missing one.
 const ONE_SHOT_HYGIENE: [&str; 7] = [
     "--no-session-persistence",
@@ -1430,11 +1512,12 @@ pub fn build_title_args(model: Option<&str>, system_prompt: &str) -> Result<Vec<
 /// The request id of the one-shot model list ([`encode_models_request`], [`parse_models`]).
 const MODELS_REQUEST_ID: &str = "models";
 
-/// The argv of the one-shot model list: a session in stream-json that is only asked
-/// [`encode_models_request`] and ends at the end of its stdin, with nothing saved to the CLI's
-/// session history and no setting files, skills or MCP servers loaded. No user message is ever
+/// The argv of a process that is only asked control requests: the one-shot model list
+/// ([`encode_models_request`]) and the sign-in to an MCP server (`claude_signin`). It ends at the end of
+/// its stdin, with nothing saved to the CLI's session history and no setting files or skills loaded. The
+/// MCP servers it is given after these arguments are the only ones it has. No user message is ever
 /// written, so there is no turn and no token spent. Verified against claude 2.1.353.
-pub fn build_models_args() -> Vec<String> {
+pub fn build_control_args() -> Vec<String> {
     [
         "-p",
         "--input-format",
@@ -1507,6 +1590,9 @@ fn model_row(row: &Value) -> Option<AgentModel> {
         description: text("description"),
         supports_effort: row["supportsEffort"].as_bool().unwrap_or(false),
         effort_levels,
+        // the list does not say
+        images: None,
+        pdfs: None,
         id,
     })
 }
@@ -1626,6 +1712,7 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
                 .iter()
                 .map(|n| ClaudeAdapter::deny_skill(n)),
         )
+        .chain(ClaudeAdapter::deny_files(spawn.protected))
         .collect();
     for (flag, rules) in [("--allowedTools", allowed), ("--disallowedTools", &denied)] {
         if rules.is_empty() {
@@ -1656,7 +1743,6 @@ pub fn build_args(spawn: &ClaudeSpawn) -> Result<Vec<String>, String> {
 mod tests {
     use super::*;
     use crate::agent::permission_update::updated_permissions;
-    use std::path::{Path, PathBuf};
 
     #[test]
     fn the_turn_model_follows_the_main_agents_messages_never_the_usage_totals() {
@@ -3528,6 +3614,7 @@ mod tests {
                 mcp: None,
                 skills,
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
         };
@@ -3582,6 +3669,7 @@ mod tests {
             mcp: None,
             skills: &[],
             denied_skills: &[],
+            protected: &[],
             gated: false,
         })
         .unwrap();
@@ -3617,6 +3705,7 @@ mod tests {
             mcp: None,
             skills: &[],
             denied_skills: &[],
+            protected: &[],
             gated: false,
         })
         .unwrap();
@@ -3647,6 +3736,7 @@ mod tests {
                 mcp: None,
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
             .unwrap();
@@ -3674,6 +3764,7 @@ mod tests {
             mcp: None,
             skills: &[],
             denied_skills: &[],
+            protected: &[],
             gated: false,
         })
         .unwrap();
@@ -3702,6 +3793,7 @@ mod tests {
                 mcp: None,
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
         };
@@ -3789,6 +3881,7 @@ mod tests {
                 mcp: None,
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
             .unwrap()
@@ -3833,6 +3926,7 @@ mod tests {
             mcp: Some(&wiring),
             skills: &[],
             denied_skills: &[],
+            protected: &[],
             gated: false,
         })
         .unwrap();
@@ -3875,6 +3969,7 @@ mod tests {
                 mcp,
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
             .unwrap()
@@ -3936,6 +4031,7 @@ mod tests {
                 mcp: Some(&wiring),
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             });
             assert_eq!(
@@ -4083,7 +4179,7 @@ mod tests {
             sent,
             json!({"type":"control_request","request_id":"models","request":{"subtype":"initialize"}})
         );
-        let args = build_models_args();
+        let args = build_control_args();
         let at = |flag: &str| args.iter().position(|a| a == flag).unwrap();
         assert_eq!(args[at("--setting-sources") + 1], "");
         assert_eq!(args[at("--tools") + 1], "");
@@ -4103,7 +4199,7 @@ mod tests {
         ] {
             assert!(hygiene.iter().any(|h| h == flag), "{flag}");
         }
-        for args in [build_models_args(), build_title_args(None, "sys").unwrap()] {
+        for args in [build_control_args(), build_title_args(None, "sys").unwrap()] {
             assert!(
                 args.windows(hygiene.len()).any(|w| w == hygiene.as_slice()),
                 "{args:?}"
@@ -4236,6 +4332,7 @@ mod tests {
                 mcp: Some(&wired),
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated,
             })
             .unwrap();
@@ -4289,6 +4386,7 @@ mod tests {
                 mcp: wired.as_ref(),
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
             .unwrap()
@@ -4351,6 +4449,47 @@ mod tests {
         }
     }
 
+    /// A server's own folders are denied to every file tool by the CLI's own rules, in every mode.
+    #[test]
+    fn a_servers_own_folders_are_denied_to_the_file_tools() {
+        let mut s = settings();
+        let kept = [PathBuf::from("/data/writer"), PathBuf::from("/data/pass/")];
+        for mode in [
+            AgentPermissionMode::Manual,
+            AgentPermissionMode::AcceptEdits,
+            AgentPermissionMode::Plan,
+            AgentPermissionMode::Auto,
+            AgentPermissionMode::DontAsk,
+        ] {
+            s.permission_mode = mode;
+            let argv = build_args(&ClaudeSpawn {
+                session: SessionRef::New(UUID.into()),
+                settings: &s,
+                append_system_prompt: None,
+                add_dirs: &[],
+                agents: None,
+                memory_dir: None,
+                mcp: None,
+                skills: &[],
+                denied_skills: &[],
+                protected: &kept,
+                gated: true,
+            })
+            .unwrap();
+            let at = argv.iter().position(|a| a == "--disallowedTools").unwrap();
+            for rule in [
+                "Read(//data/writer)",
+                "Read(//data/writer/**)",
+                "Edit(//data/writer)",
+                "Edit(//data/writer/**)",
+                "Read(//data/pass/**)",
+                "Edit(//data/pass/**)",
+            ] {
+                assert!(argv[at..].iter().any(|a| a == rule), "{mode:?}: {rule}");
+            }
+        }
+    }
+
     /// The memory flag: `--settings` carries `autoMemoryDirectory` only when a memory folder is
     /// given (`agent.memory` = `vault`); without one the argv is exactly what it was before, and
     /// the title call never has it.
@@ -4368,6 +4507,7 @@ mod tests {
                 mcp: None,
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
             .unwrap()

@@ -1,0 +1,14 @@
+#!/bin/sh
+# After a service that keeps the secrets ended: s6 starts it again, unless it said why it cannot run.
+# The server keeps one connection to its secrets for its life, and a new bus or store does not know it:
+# when `$1` says what ended under a running server, the container stops, and Docker starts it again.
+. /usr/local/lib/writer-server/common.sh
+if [ "$#" -gt 0 ] && [ ! -e "$STATE/refused" ] &&
+  [ "$(/command/s6-svstat -o up /run/service/writer 2>/dev/null)" = true ]; then
+  ( refuse "$1" ) || true
+fi
+if [ -e "$STATE/refused" ]; then
+  stop_container 1
+  # never again: a start that waits for this service fails now
+  exit 125
+fi

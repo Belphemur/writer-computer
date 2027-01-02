@@ -8,10 +8,10 @@
 
 use super::commands::{
     self, app_data, connections_of, container_step, container_stopped, docker_failure,
-    docker_remove_args, docker_run_args, docker_step_ok, docker_stop_args, has_context,
-    image_ready, inspect_state, io_err, is_not_anothers, keep_failed_reason,
-    output_is_name_conflict, restart_host_connection, stored_connection, stored_host, AskFailed,
-    Docker, Made, Start, StartPhase, CLEAN_UP, LOOK, NO_CONTAINER, NO_VOLUME, STEP,
+    docker_remove_args, docker_step_ok, docker_stop_args, has_context, image_ready, inspect_state,
+    io_err, is_not_anothers, keep_failed_reason, output_is_name_conflict, restart_host_connection,
+    stored_connection, stored_host, AskFailed, ContainerRun, Docker, Made, Start, StartPhase,
+    CLEAN_UP, LOOK, NO_CONTAINER, NO_VOLUME, STEP,
 };
 use super::connections::Operation;
 use super::control::{self, HostInfo, HOST_INFO};
@@ -132,7 +132,13 @@ impl Recipe<'_> {
             (None, Some(source))
         };
         let (checked, _) = commands::vault_target(path, volume)?;
+        let source = shape.secrets_source.clone();
+        let secrets = commands::secrets_target(source, &checked, self.data_volume)?;
+        if let Some(key) = &shape.git_key {
+            commands::check_git_key(key, &checked)?;
+        }
         if checked != shape.vault_source
+            || secrets != shape.secrets_source
             || shape.port == 0
             || shape.bind.parse::<std::net::IpAddr>().is_err()
         {
@@ -153,18 +159,17 @@ impl Recipe<'_> {
     /// Runs the container of `image`. Never cut by a Stop: until it answers there may be no
     /// container at all.
     fn run(&self, image: &str) -> Result<(), RunFailed> {
-        let args = docker_run_args(
-            self.container,
-            self.setup,
-            self.data_volume,
-            &self.shape.vault_source,
-            &self.shape.bind,
-            self.shape.port,
-            commands::this_zone().as_deref(),
+        let zone = commands::this_zone();
+        let server = ContainerRun {
+            container: self.container,
+            setup: self.setup,
+            data_volume: self.data_volume,
+            shape: self.shape,
             image,
-        );
+            zone: zone.as_deref(),
+        };
         let out = Docker::of(self.host)
-            .run(&args, STEP)
+            .run_server(&server, STEP)
             .map_err(|why| RunFailed {
                 why,
                 made: Made::Cut,
@@ -279,6 +284,28 @@ fn ask_host<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) -> Result<HostInfo,
         return Err(AskFailed::Refused(commands::control_err(error)));
     }
     Ok(info)
+}
+
+/// Tells the new server that it stays: it may remove what only the version before needs. Asked for
+/// once the record names the new version, after which nothing goes back. A server that did not hear it
+/// removes that by itself a day later.
+fn accept<R: Runtime>(app: &tauri::AppHandle<R>, id: &str) {
+    let said = stored_connection(app, id).and_then(|(host, token, pin, device_id, device_name)| {
+        control::call_typed::<serde_json::Value, ()>(
+            &host.address,
+            &pin,
+            &token,
+            &device_id,
+            &device_name,
+            control::SHORT,
+            "host.accept",
+            None,
+        )
+        .map_err(commands::control_err)
+    });
+    if let Err(e) = said {
+        log::warn!(target: "server", "the updated server was not told that it stays: {e}");
+    }
 }
 
 /// The longest an update runs on with no Stop to cut it: the old container is looked at and stopped,
@@ -620,6 +647,7 @@ pub async fn server_update_host<R: Runtime>(
                 h.last_seen = Some(crate::features::recovery::now_ms() as f64);
             })
             .map_err(io_err)
+            .inspect(|_| accept(&app, &host.id))
             .map(|host| host.filter(|_| start.only.stop.keep())),
             Err(failed) => update.roll_back(failed, &image).map_or(Ok(None), Err),
         };

@@ -243,6 +243,7 @@ fn refused(e: String) -> IpcError {
 fn with_env<T>(
     app: &App,
     layer: crate::pysandbox::Layer,
+    mode: crate::pysandbox::Mode,
     chat: &str,
     project: &Path,
     handle: &dyn ChatHandle,
@@ -267,6 +268,7 @@ fn with_env<T>(
         owner,
         auto,
         layered: layer != crate::pysandbox::Layer::Mounts,
+        mode,
         data_writes: layer.writes_skill_data(),
         chat_temp: handle.temp_root().is_some(),
         now: Instant::now(),
@@ -337,13 +339,7 @@ pub(super) async fn wait_on_card(
     // (`finish_later`) holds it, so the card is never without a waiter between the two
     match waiter.wait_keeping(limit).await {
         Ok(CardAnswer::Approved) => Reviewed::Approved,
-        Ok(CardAnswer::Said { text, ok }) => {
-            if text == crate::ipc::NO_CARDS_TEXT {
-                // no answer can come: nothing is left open for one
-                review::global().withdraw(review_id);
-            }
-            Reviewed::Said { text, ok }
-        }
+        Ok(CardAnswer::Said { text, ok }) => Reviewed::Said { text, ok },
         Err(waiter) => Reviewed::Pending(waiter),
     }
 }
@@ -420,19 +416,13 @@ async fn write_waiting(call: Call, write_args: WriteArgs) -> Result<Reply, IpcEr
             let (tool, name) = (first.tool.clone(), first.name.clone());
             let (call, handle_for_write) = (Arc::clone(&call), Arc::clone(&handle));
             let review_id = id.clone();
-            crate::ipc::finish_later(
-                &handle,
-                Some((waiter, review::PENDING_TTL)),
-                || {},
-                move || async move {
-                    let wrote =
-                        off_thread(move || write(&call, &handle_for_write, true, &asked)).await;
-                    if wrote.is_err() {
-                        review::global().spend(&review_id);
-                    }
-                    Some(late_write_text(&tool, &name, wrote))
-                },
-            );
+            crate::ipc::finish_later(&handle, Some(waiter), move || async move {
+                let wrote = off_thread(move || write(&call, &handle_for_write, true, &asked)).await;
+                if wrote.is_err() {
+                    review::global().spend(&review_id);
+                }
+                Some(late_write_text(&tool, &name, wrote))
+            });
             Ok(Reply::Outcome(Box::new(first)))
         }
     }
@@ -713,6 +703,7 @@ fn write(
     with_env(
         &app,
         layer,
+        crate::pysandbox::app_run::mode_of(call.host.as_ref()),
         &chat,
         &project,
         handle.as_ref(),
@@ -803,23 +794,18 @@ pub(crate) async fn run_checked(
                                     let (host, root, project) =
                                         (host.clone(), root.clone(), project.clone());
                                     let chat = Arc::clone(&handle);
-                                    crate::ipc::finish_later(
-                                        &handle,
-                                        None,
-                                        || {},
-                                        move || async move {
-                                            let ran = execute(
-                                                &host,
-                                                root,
-                                                project,
-                                                *approved,
-                                                Some(chat),
-                                                None,
-                                            )
-                                            .await;
-                                            late_ran_text(&skill, ran)
-                                        },
-                                    );
+                                    crate::ipc::finish_later(&handle, None, move || async move {
+                                        let ran = execute(
+                                            &host,
+                                            root,
+                                            project,
+                                            *approved,
+                                            Some(chat),
+                                            None,
+                                        )
+                                        .await;
+                                        late_ran_text(&skill, ran)
+                                    });
                                     return Ok(said(
                                         true,
                                         &crate::ipc::LateWhy::ApprovedTooLong.answer(),
@@ -837,12 +823,9 @@ pub(crate) async fn run_checked(
                         let (host, root, project, run) =
                             (host.clone(), root.clone(), project.clone(), run.clone());
                         let (app, chat) = (Arc::clone(&app), Arc::clone(&handle));
-                        crate::ipc::finish_later(
-                            &handle,
-                            Some((waiter, review::PENDING_TTL)),
-                            || {},
-                            move || late_run_text(host, app, root, project, run, chat, true),
-                        );
+                        crate::ipc::finish_later(&handle, Some(waiter), move || {
+                            late_run_text(host, app, root, project, run, chat, true)
+                        });
                     }
                 }
             }
@@ -863,12 +846,9 @@ pub(crate) async fn run_checked(
                     let (host, root, project, run) =
                         (host.clone(), root.clone(), project.clone(), run.clone());
                     let (app, chat) = (Arc::clone(&app), Arc::clone(&handle));
-                    crate::ipc::finish_later(
-                        &handle,
-                        None,
-                        || {},
-                        move || late_run_text(host, app, root, project, run, chat, false),
-                    );
+                    crate::ipc::finish_later(&handle, None, move || {
+                        late_run_text(host, app, root, project, run, chat, false)
+                    });
                     return Ok(said(
                         true,
                         &why_it_goes_on(budget.left(), &approved).answer(),
@@ -946,6 +926,7 @@ async fn decide_run(
         with_env(
             &app,
             layer,
+            crate::pysandbox::app_run::mode_of(host.as_ref()),
             &handle.id(),
             &project,
             handle.as_ref(),
@@ -2263,7 +2244,7 @@ pub(crate) mod tests {
             assert_eq!(python_route(&*h), write::PythonRoute::Code);
             let (d2, h2, _) = script_host(true);
             let py = d2.path().join("engine/tools/bin/python3");
-            std::fs::write(&py, "#!/bin/sh\nexit 1\n").unwrap();
+            crate::test_script::write_program(&py, "#!/bin/sh\nexit 1\n");
             assert_eq!(python_route(&*h2), write::PythonRoute::Edits);
         }
 
@@ -2515,22 +2496,6 @@ pub(crate) mod tests {
                 call.join().unwrap(),
                 KeepData::Discarded(crate::features::skills::keep::CHAT_ENDED.into())
             );
-            // the chat has nobody to ask: refused, and no card is left to answer
-            h.chat.waited.lock().unwrap().clear();
-            let call = keep_in_thread(&h, keep_ask(&h, false));
-            let id = waiting_id(&h);
-            for tx in h.chat.signals.lock().unwrap().drain(..) {
-                let _ = tx.send(CardAnswer::Said {
-                    text: crate::ipc::NO_CARDS_TEXT.into(),
-                    ok: false,
-                });
-            }
-            assert_eq!(
-                call.join().unwrap(),
-                KeepData::Discarded(crate::features::skills::keep::NO_CARD.into())
-            );
-            let left = review::global().get(&id, &h.vault, Some("chat-w"), Instant::now());
-            assert!(left.is_err());
         }
 
         /// A Keep recorded in the instant before a Stop released the wait: the run still keeps
@@ -2945,15 +2910,10 @@ pub(crate) mod tests {
             let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let d = Arc::clone(&done);
             tauri::async_runtime::block_on(async {
-                crate::ipc::finish_later(
-                    &handle,
-                    None,
-                    || {},
-                    move || async move {
-                        d.store(true, std::sync::atomic::Ordering::SeqCst);
-                        None
-                    },
-                );
+                crate::ipc::finish_later(&handle, None, move || async move {
+                    d.store(true, std::sync::atomic::Ordering::SeqCst);
+                    None
+                });
             });
             let start = Instant::now();
             while !done.load(std::sync::atomic::Ordering::SeqCst) {
@@ -2964,27 +2924,45 @@ pub(crate) mod tests {
             assert!(h.chat.late.lock().unwrap().is_empty());
         }
 
-        /// A review nobody answers: the continuation tells the agent it expired and writes nothing.
+        /// A review nobody answers keeps its card, whatever time has passed: the work is done once,
+        /// when the answer comes.
         #[test]
-        fn a_review_that_expires_unanswered_is_told_and_writes_nothing() {
+        fn a_review_waits_for_its_answer_and_is_then_done_once() {
             let (_d, h) = fixture(30);
             let handle: Arc<dyn ChatHandle> = h.chat.clone();
-            let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            let r = Arc::clone(&ran);
-            let waiter = handle.wait_card("r-expire", "skill_update", None);
+            let waiter = handle.wait_card("r-late", "skill_update", None);
             tauri::async_runtime::block_on(async {
-                crate::ipc::finish_later(
-                    &handle,
-                    Some((waiter, Duration::from_millis(30))),
-                    || {},
-                    move || async move {
-                        r.store(true, std::sync::atomic::Ordering::SeqCst);
-                        Some(String::new())
-                    },
-                );
+                crate::ipc::finish_later(&handle, Some(waiter), move || async move {
+                    Some("done".to_string())
+                });
             });
-            assert_eq!(until_told(&h, 1), [crate::ipc::CARD_EXPIRED_TEXT]);
-            assert!(!ran.load(std::sync::atomic::Ordering::SeqCst));
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(h.chat.late.lock().unwrap().is_empty(), "nothing is said");
+            for tx in h.chat.signals.lock().unwrap().drain(..) {
+                let _ = tx.send(CardAnswer::Approved);
+            }
+            assert_eq!(until_told(&h, 1), ["done"]);
+        }
+
+        /// The user stopped the turn whose call had gone on without them: nothing is told.
+        #[test]
+        fn a_stopped_review_says_nothing_later() {
+            let (_d, h) = fixture(30);
+            let handle: Arc<dyn ChatHandle> = h.chat.clone();
+            let waiter = handle.wait_card("r-stopped", "skill_update", None);
+            tauri::async_runtime::block_on(async {
+                crate::ipc::finish_later(&handle, Some(waiter), move || async move {
+                    panic!("nothing is done")
+                });
+            });
+            for tx in h.chat.signals.lock().unwrap().drain(..) {
+                let _ = tx.send(CardAnswer::Said {
+                    text: crate::ipc::STOPPED_TEXT.into(),
+                    ok: false,
+                });
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            assert!(h.chat.late.lock().unwrap().is_empty());
         }
 
         /// The agent repeating the call while its card is open opens no second card.
@@ -3535,7 +3513,7 @@ pub(crate) mod tests {
         assert_eq!(frame.len() - 4, target);
         let decoded_request: Request =
             protocol::from_wire(protocol::decode_frame_bytes(&frame).unwrap()).unwrap();
-        let decoded: WriteArgs = protocol::from_value(decoded_request.args).unwrap();
+        let decoded: WriteArgs = protocol::from_wire(decoded_request.args).unwrap();
         assert_eq!(decoded.body.map(|b| b.len()), Some(body_len));
     }
 
@@ -3578,7 +3556,7 @@ pub(crate) mod tests {
         let frame = protocol::encode_frame(&request).unwrap();
         let decoded_request: Request =
             protocol::from_wire(protocol::decode_frame_bytes(&frame).unwrap()).unwrap();
-        let decoded: WriteArgs = protocol::from_value(decoded_request.args).unwrap();
+        let decoded: WriteArgs = protocol::from_wire(decoded_request.args).unwrap();
         assert_eq!(decoded.files, Some(files.clone()));
         let needle = b"line with \"quotes\" and \n newlines";
         assert!(frame.windows(needle.len()).any(|w| w == needle));

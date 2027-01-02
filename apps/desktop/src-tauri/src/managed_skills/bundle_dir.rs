@@ -736,7 +736,7 @@ mod tests {
     }
 
     /// The agent-readable bundle is 0755 dirs / 0644 files regardless of the process umask
-    /// (SPECs/server-mode-spec.md §5.1): the image runs writer serve with umask 0002.
+    /// (SPECs/server-mode-spec.md §5.1).
     #[cfg(unix)]
     #[test]
     fn the_bundle_is_0755_dirs_and_0644_files_under_a_0002_umask() {

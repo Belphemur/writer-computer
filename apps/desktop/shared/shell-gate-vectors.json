@@ -4062,7 +4062,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4074,7 +4074,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4086,7 +4086,89 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a write of Claude's settings is denied",
+      "input": "printf x > P/.claude/settings.local.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a program argument that names Claude's settings is denied",
+      "input": "python3 -c \"open('.claude/settings.json','w')\"",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: Claude's settings with a dot between are denied",
+      "input": "printf x > .claude/./settings.local.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: Claude's settings by way of another folder are denied",
+      "input": "printf x > .claude/skills/../settings.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a link that leads to Claude's settings is denied",
+      "input": "ln -s .claude/settings.json safe",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
+      }
+    },
+    {
+      "name": "gateway: a skill beside Claude's settings asks",
+      "input": "cp a.md .claude/skills/a.md",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
+      }
+    },
+    {
+      "name": "gateway: reading Claude's settings asks",
+      "input": "cat .claude/settings.json",
+      "policy": {
+        "kind": "gateway",
+        "commandApprovals": true
+      },
+      "expect": {
+        "kind": "ask"
       }
     },
     {
@@ -4098,7 +4180,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4110,7 +4192,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4216,7 +4298,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4228,7 +4310,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4262,7 +4344,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4274,7 +4356,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4286,7 +4368,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4298,7 +4380,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4310,7 +4392,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4322,7 +4404,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4334,7 +4416,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     },
     {
@@ -4346,7 +4428,7 @@
       },
       "expect": {
         "kind": "deny",
-        "reason": "Writer's vault configuration (.obsidian, .git) cannot be changed from an unattended chat; run it on the desktop"
+        "reason": "Writer's vault configuration (.obsidian, .git, .claude settings) cannot be changed from an unattended chat; run it on the desktop"
       }
     }
   ],
@@ -4355,6 +4437,7 @@
     "cwd": "/data/vault",
     "home": "/data/agents/home",
     "dataDir": "/data/writer",
+    "protected": ["/data/writer", "/data/pass", "/run/writer"],
     "launcherDir": "/data/agents/shared/bin",
     "skills": [],
     "networkOn": false,
@@ -4363,6 +4446,302 @@
     "scripts": {}
   },
   "hostCases": [
+    {
+      "name": "host: the secret store is not reached: secret-tool lookup service writer",
+      "input": "secret-tool lookup service writer",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: busctl --user list",
+      "input": "busctl --user list",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: /usr/bin/busctl list",
+      "input": "/usr/bin/busctl list",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: env A=1 dbus-send --session x",
+      "input": "env A=1 dbus-send --session x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: gdbus call --session -d x",
+      "input": "gdbus call --session -d x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: pass show writer/x",
+      "input": "pass show writer/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: PASSWORD_STORE_DIR=/x pass",
+      "input": "PASSWORD_STORE_DIR=/x pass",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: sh -c 'pass show x'",
+      "input": "sh -c 'pass show x'",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: ls | xargs gpg -d",
+      "input": "ls | xargs gpg -d",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: echo \"$(pass show x)\"",
+      "input": "echo \"$(pass show x)\"",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: ssh-add -l",
+      "input": "ssh-add -l",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: ssh-agent sh",
+      "input": "ssh-agent sh",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: echo `gpgconf --list-dirs`",
+      "input": "echo `gpgconf --list-dirs`",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: timeout 5 gpg2 -d x.gpg",
+      "input": "timeout 5 gpg2 -d x.gpg",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: gpg-connect-agent 'keyinfo --list' /bye",
+      "input": "gpg-connect-agent 'keyinfo --list' /bye",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: true && command gpg -K",
+      "input": "true && command gpg -K",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: find . -exec gpg -d {} \\;",
+      "input": "find . -exec gpg -d {} \\;",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: ls /data/pass",
+      "input": "ls /data/pass",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: cat ../pass/store/a.gpg",
+      "input": "cat ../pass/store/a.gpg",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: cat /run/writer/bus-address",
+      "input": "cat /run/writer/bus-address",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: ls /data/agents/../pass",
+      "input": "ls /data/agents/../pass",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: another name for every path: cat /proc/self/root/data/writer/device-id",
+      "input": "cat /proc/self/root/data/writer/device-id",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: another name for every path: ls /proc/1/cwd",
+      "input": "ls /proc/1/cwd",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: another name for every path: cat /proc/self/task/7/root/data/pass/x",
+      "input": "cat /proc/self/task/7/root/data/pass/x",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: another name for every path: cat /proc/self/fd/9",
+      "input": "cat /proc/self/fd/9",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: another name for every path: cd /proc/self/root && cat data/writer/device-id",
+      "input": "cd /proc/self/root && cat data/writer/device-id",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: another name for every path: cat /proc/*/ro*t/data/writer/device-id",
+      "input": "cat /proc/*/ro*t/data/writer/device-id",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: another name for every path: cat /proc/self/{root,x}/data/writer/device-id",
+      "input": "cat /proc/self/{root,x}/data/writer/device-id",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: a folder of the vault called proc: cat proc/self/root/a.md",
+      "input": "cat proc/self/root/a.md",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: a word that is only an argument: find . -name pass",
+      "input": "find . -name pass",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: the secret store is not reached: find . -name pass -execdir pass show x \\;",
+      "input": "find . -name pass -execdir pass show x \\;",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's secrets and its IPC token are not read from the shell; use the Writer tools (list_secrets, run_python secrets=)"
+      }
+    },
+    {
+      "name": "host: a glob that can match the store's folder",
+      "input": "cat /data/pa*/passphrase",
+      "expect": {
+        "kind": "deny",
+        "reason": "Writer's data folder cannot be reached through a variable or glob; call the Writer CLI as plain `writer ...`"
+      }
+    },
+    {
+      "name": "host: a word that is only an argument: grep -r password notes/",
+      "input": "grep -r password notes/",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: a word that is only an argument: grep pass notes/a.md",
+      "input": "grep pass notes/a.md",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: a word that is only an argument: grep -E 'user|pass' notes/a.md",
+      "input": "grep -E 'user|pass' notes/a.md",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: a word that is only an argument: cat pass.md",
+      "input": "cat pass.md",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: a word that is only an argument: git log --grep=gpg",
+      "input": "git log --grep=gpg",
+      "expect": {
+        "kind": "allow"
+      }
+    },
+    {
+      "name": "host: a word that is only an argument: ls notes/pass",
+      "input": "ls notes/pass",
+      "expect": {
+        "kind": "allow"
+      }
+    },
     {
       "name": "host: the data dir secrets are denied even for a read-only cat",
       "input": "cat /data/writer/secrets.json",

@@ -27,8 +27,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-/// How long a card waits for an answer, and how long an approval waits for the agent's retry.
-pub const PENDING_TTL: Duration = Duration::from_secs(30 * 60);
+/// How long an approval waits for the agent's retry. A card has no such end: it waits until it is
+/// answered, the user stops the chat, or the chat ends (ADR 2026-12-31).
 pub const TICKET_TTL: Duration = Duration::from_secs(10 * 60);
 /// The most cards one chat has waiting.
 const MAX_PENDING: usize = 32;
@@ -232,7 +232,7 @@ pub enum Withdrawn {
     Pending,
     /// Already answered (its ticket is there): the answer stands.
     Answered,
-    /// Neither (closed with its chat, or expired).
+    /// Neither: closed with its chat.
     Gone,
 }
 
@@ -315,7 +315,7 @@ struct State {
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReviewError {
-    /// No such card (answered, expired, or never made).
+    /// No such card (answered, stopped, or never made).
     Gone,
     /// The card belongs to another vault than the window that answered.
     OtherVault,
@@ -350,8 +350,6 @@ impl Reviews {
     }
 
     fn expire(st: &mut State, now: Instant) {
-        st.pending
-            .retain(|_, p| now.duration_since(p.at) < PENDING_TTL);
         st.tickets.retain(|t| now.duration_since(t.at) < TICKET_TTL);
     }
 
@@ -365,7 +363,7 @@ impl Reviews {
             .any(|p| p.vault == vault && p.chat == chat && p.digest == digest)
     }
 
-    /// The chat ended: its cards can never be answered, so they go.
+    /// The chat ended, or the user stopped it: its cards go.
     pub fn close_chat(&self, vault: &Path, chat: &str) {
         self.lock()
             .pending
@@ -396,7 +394,7 @@ impl Reviews {
         self.lock().pending.get(id).and_then(|p| p.keep.clone())
     }
 
-    /// Does a card of this chat wait for the user (not answered, not expired)?
+    /// Does a card of this chat wait for the user?
     pub fn has_open(&self, vault: &Path, chat: &str, now: Instant) -> bool {
         let mut st = self.lock();
         Self::expire(&mut st, now);
@@ -992,8 +990,8 @@ mod tests {
         assert!(!r.has_open(v, "chat-1", now));
         assert!(r.has_open(v, "chat-2", now));
         assert!(!r.has_open(Path::new("/w"), "chat-2", now), "another vault");
-        // an expired card is not open
-        assert!(!r.has_open(v, "chat-2", now + PENDING_TTL + Duration::from_secs(1)));
+        // and it waits for as long as nobody answers
+        assert!(r.has_open(v, "chat-2", now + Duration::from_secs(30 * 24 * 60 * 60)));
     }
 
     #[test]
@@ -1089,13 +1087,13 @@ mod tests {
     }
 
     #[test]
-    fn cards_and_tickets_expire_and_the_list_is_bounded() {
+    fn a_card_waits_a_ticket_expires_and_the_list_is_bounded() {
         let r = Reviews::default();
         let v = Path::new("/v");
         let t0 = Instant::now();
         let id = r.submit(v, "chat-1", "ffff0000", preview("old"), None, t0);
-        let later = t0 + PENDING_TTL + Duration::from_secs(1);
-        assert_eq!(r.get(&id, v, Some("chat-1"), later), Err(ReviewError::Gone));
+        let later = t0 + Duration::from_secs(30 * 24 * 60 * 60);
+        assert!(r.get(&id, v, Some("chat-1"), later).is_ok());
         let id = r.submit(v, "chat-1", "ffff1111", preview("t"), None, t0);
         r.answer(&id, v, Some("chat-1".into()), true, false, t0, &[])
             .unwrap();

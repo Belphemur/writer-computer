@@ -1,8 +1,7 @@
-import { useCallback, useEffect } from "react";
+import { useEffect } from "react";
 import { detectPlatform } from "@/lib/platform";
 import { confirmAction } from "@/lib/tauri";
 import { secretStoreLabelForPlatform } from "@/lib/platform-labels";
-import { useSecretEntryDone } from "@/hooks/use-secret-entry-done";
 import { useSecretsStore } from "@/stores/secrets-store";
 import { isValidSettingsSecretName } from "@/lib/secrets-client";
 import { AddSecret } from "./add-secret";
@@ -28,7 +27,8 @@ export function SecretsSection() {
   const setAccess = useSecretsStore((s) => s.setAccess);
   const refresh = useSecretsStore((s) => s.refresh);
   const enter = useSecretsStore((s) => s.enter);
-  const entered = useSecretsStore((s) => s.entered);
+  const openExport = useSecretsStore((s) => s.openExport);
+  const openImport = useSecretsStore((s) => s.openImport);
   const widenAgent = useSecretsStore((s) => s.widenAgent);
   const remove = useSecretsStore((s) => s.remove);
   const store = secretStoreLabelForPlatform(detectPlatform());
@@ -36,9 +36,6 @@ export function SecretsSection() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
-
-  // the entry window stored a value: read the list again (the window told only a name and a flag)
-  useSecretEntryDone(useCallback(() => void entered(), [entered]));
 
   async function onDelete(id: string) {
     const ok = await confirmAction(
@@ -152,6 +149,24 @@ export function SecretsSection() {
           )}
         </div>
       )}
+      <div className="mb-6 flex gap-2">
+        <button
+          type="button"
+          className={BUTTON}
+          disabled={status !== "ready" || entries.length === 0}
+          onClick={() => void openExport()}
+        >
+          Export…
+        </button>
+        <button
+          type="button"
+          className={BUTTON}
+          disabled={status !== "ready"}
+          onClick={() => void openImport()}
+        >
+          Import…
+        </button>
+      </div>
       <h2 className="mb-3 text-[13px] font-medium text-[var(--text-muted)]">Add a secret</h2>
       <AddSecret busy={busy} placeholder="secret-name" problemOf={nameProblem} onEnter={enter} />
     </section>

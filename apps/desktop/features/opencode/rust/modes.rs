@@ -28,7 +28,8 @@
 //!   decided with the user; it kept some cards before). What stands in `auto` is not a mode's: the
 //!   shell gate's refusals (secrets, pip, offline curl), the denies of the config file, and the cards
 //!   the app itself shows (a skill it is asked to write or that changed, a run with secrets). In a
-//!   chat of the gateway three requests are left to the gateway, which asks or refuses ([`ModePolicy::left_to_the_gateway`]);
+//!   chat of the gateway one request is left to the gateway, which refuses it: an edit of the vault's
+//!   configuration ([`ModePolicy::left_to_the_gateway`]);
 //! - creating a **worktree** is a card outside `auto` whatever was saved: OpenCode files it under
 //!   `edit`, and it runs the project's start command ([`creates_worktree`]).
 //!
@@ -42,6 +43,7 @@ use super::transport::{Ask, Asker, Policy, ShellCall};
 use crate::agent::events::AgentPermissionMode;
 use crate::agent::mcp_wiring::ToolsAdapter;
 use crate::agent::roles::{backend_name, registry};
+use crate::agent::shell_gate::ShellGate;
 use crate::agent::shell_readonly;
 use crate::agent::tool_table::{is_plan_tool, Kind, Role, ToolTable};
 use crate::agent::transport::LaunchConfig;
@@ -350,18 +352,16 @@ impl ModePolicy {
         }
     }
 
-    /// In a chat of the gateway nobody is at the app, and three requests are the gateway's to ask or
-    /// refuse whatever the mode: an edit of the vault's own configuration (`.obsidian`, `.git`), as
-    /// Claude's gate decides it (`ShellGate::decide_edit`), and what would run a shell command without
-    /// the approval the gateway asks for every one: a worktree (the project's start command), and a
-    /// call of OpenCode's own API that changes something (a session with rules of its own).
+    /// In a chat of the gateway nobody is at the app, and one request is asked whatever the mode: an
+    /// edit of the vault's own configuration (`vault_ops::writes_protected`), which Claude's gate
+    /// refuses (`ShellGate::decide_edit`). Everything else is answered in auto as it is on the desktop.
     fn left_to_the_gateway(&self, ask: &Ask<'_>) -> bool {
-        let any = |f: &dyn Fn(&String) -> bool| ask.resources.iter().any(f);
         ask.unattended
-            && ((self.edit_action.as_deref() == Some(ask.action)
-                && any(&|r| vault_ops::writes_protected(ask.root, ask.cwd, r)))
-                || creates_worktree(self.edit_action.as_deref(), ask)
-                || (ask.action == API_ACTION && any(&|r| !r.starts_with("GET "))))
+            && self.edit_action.as_deref() == Some(ask.action)
+            && ask
+                .resources
+                .iter()
+                .any(|r| vault_ops::writes_protected(ask.root, ask.cwd, r))
     }
 }
 
@@ -411,8 +411,8 @@ impl Policy for ModePolicy {
         .collect()
     }
 
-    /// The one place the rule lives. In `auto` every request is answered (but for the gateway's own,
-    /// [`Self::left_to_the_gateway`]). In the other modes, in this order:
+    /// The one place the rule lives. The gateway's own ([`Self::left_to_the_gateway`]) is answered in
+    /// no mode. In `auto` every other request is. In the other modes, in this order:
     ///
     /// 1. a **read-only shell command** (every mode but Plan, the chat and its sub-agents);
     /// 2. a call of **Writer's own reading or editing MCP tools**, direct or inside a codemode
@@ -427,14 +427,19 @@ impl Policy for ModePolicy {
     /// A shell request still passes the shell gate first (the transport): what it refuses is
     /// refused, whatever this answer says.
     fn auto_allow(&self, ask: &Ask<'_>) -> bool {
-        if ask.mode == AgentPermissionMode::Auto {
-            return !self.left_to_the_gateway(ask);
-        }
-        self.reads_only(ask) || self.writer_tool_call(ask) || self.edit_allowed(ask)
+        !self.left_to_the_gateway(ask)
+            && (ask.mode == AgentPermissionMode::Auto
+                || self.reads_only(ask)
+                || self.writer_tool_call(ask)
+                || self.edit_allowed(ask))
     }
 
-    fn asks_every_time(&self, ask: &Ask<'_>) -> Option<&'static str> {
-        creates_worktree(self.edit_action.as_deref(), ask).then_some(WORKTREE_CREATE)
+    fn asks_every_time<'a>(&self, ask: &Ask<'a>) -> Option<&'a str> {
+        if creates_worktree(self.edit_action.as_deref(), ask) {
+            return Some(WORKTREE_CREATE);
+        }
+        // no rule kept for edits is asked about one the gateway refuses
+        self.left_to_the_gateway(ask).then_some(ask.action)
     }
 
     fn shell_call(&self, ask: &Ask<'_>) -> ShellCall {
@@ -483,6 +488,10 @@ impl Policy for ModePolicy {
         self.shell_action.as_deref() == Some(action)
     }
 
+    fn opens_files(&self, action: &str) -> bool {
+        self.table.opens_files(action)
+    }
+
     fn config(&self, launch: &LaunchConfig) -> Result<Option<String>, String> {
         // without the config the server runs OpenCode's own agents: no chat may start on that
         let root = self
@@ -495,6 +504,11 @@ impl Policy for ModePolicy {
             mcp: launch.mcp.as_ref(),
             skills: &launch.skills,
             skills_denied: &launch.denied_skills,
+            protected: &launch
+                .shell_gate
+                .as_ref()
+                .map(ShellGate::protected)
+                .unwrap_or_default(),
             found: &config::discover(root),
         })))
     }
@@ -1091,7 +1105,12 @@ mod tests {
     #[test]
     fn only_auto_answers_an_edit_of_the_vault_configuration_and_not_for_the_gateway() {
         let p = ModePolicy::new(table());
-        for path in [".obsidian/app.json", ".git/config", "/vault/.obsidian./x"] {
+        for path in [
+            ".obsidian/app.json",
+            ".git/config",
+            "/vault/.obsidian./x",
+            "P/.claude/settings.local.json",
+        ] {
             assert!(
                 allows(&p, AgentPermissionMode::Auto, "edit", path),
                 "{path}"
@@ -1100,8 +1119,11 @@ mod tests {
             let root = Path::new("/vault");
             for mode in MODES {
                 let mut a = ask(root, Asker::Own, mode, "edit", &r, root, None);
+                assert_eq!(p.asks_every_time(&a), None, "{mode:?} {path}");
                 a.unattended = true;
                 assert!(!p.auto_allow(&a), "{mode:?} {path}");
+                // nor does a rule kept for edits, which would cover it
+                assert_eq!(p.asks_every_time(&a), Some("edit"), "{mode:?} {path}");
             }
         }
         for mode in MODES
@@ -1712,10 +1734,10 @@ mod tests {
             ("edit", ".obsidian/app.json", false),
             ("edit", ".git/config", false),
             // a worktree, by its tool and by the API
-            ("edit", ".", false),
-            (API_ACTION, "POST /api/worktree", false),
+            ("edit", ".", true),
+            (API_ACTION, "POST /api/worktree", true),
             (API_ACTION, "GET /api/session", true),
-            (API_ACTION, "POST /api/session", false),
+            (API_ACTION, "POST /api/session", true),
             ("external_directory", "/elsewhere/*", true),
             ("webfetch", "https://example.com/a", true),
             ("opencode_session_move", "/vault/notes", true),
@@ -1734,10 +1756,7 @@ mod tests {
         let writers = mcp::tools()
             .into_iter()
             .map(|t| OpencodeAdapter.tool_name(&t));
-        requests.extend(rows.chain(writers).map(|name| {
-            let gateway = name != API_ACTION; // no route named: not known to be a read
-            (name, "*", gateway)
-        }));
+        requests.extend(rows.chain(writers).map(|name| (name, "*", true)));
         let overwrite = json!({"overwrite": true, "online": true, "secrets": "A_KEY"});
         for (action, resource, gateway) in &requests {
             let r = [resource.to_string()];

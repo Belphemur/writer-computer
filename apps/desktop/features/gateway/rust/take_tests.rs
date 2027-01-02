@@ -1,7 +1,7 @@
 //! Take over of a chat the host still works on (`SPECs/server-mode-spec.md` §3.3): the real
 //! `ownership.take` command over the gateway's agent and the fake `claude`.
 
-use super::core::agent::{AgentNotification, AgentOpen, AgentPort, AgentSink};
+use super::core::agent::{AgentNotification, AgentOpen, AgentPort, AgentSink, HostMessage};
 use super::core::test_support::bare_host_with;
 use super::host_agent::HostAgent;
 use super::tests::{fake_claude_test_wrapper, host_owned_fixture_note};
@@ -169,11 +169,15 @@ impl TakingHost {
 #[test]
 fn taking_a_chat_mid_turn_keeps_the_partial_answer_and_the_waiting_message() {
     let Some(t) = taking_host() else { return };
-    t.agent.send(&t.chat, "[fake:slow] half an answer").unwrap();
+    t.agent
+        .send(&t.chat, HostMessage::text("[fake:slow] half an answer"))
+        .unwrap();
     t.hears("the streamed answer", |n| {
         matches!(n, AgentNotification::Text { .. })
     });
-    t.agent.send(&t.chat, "sent while you worked").unwrap();
+    t.agent
+        .send(&t.chat, HostMessage::text("sent while you worked"))
+        .unwrap();
     assert!(!t.note().contains("FAKE-CLAUDE-REPLY"));
 
     let taken = t.take().unwrap().markdown;
@@ -200,18 +204,22 @@ fn taking_a_chat_mid_turn_keeps_the_partial_answer_and_the_waiting_message() {
 #[test]
 fn a_message_given_back_by_a_take_over_is_remembered_until_the_next_one() {
     let Some(t) = taking_host() else { return };
-    t.agent.send(&t.chat, "[fake:slow] half an answer").unwrap();
+    t.agent
+        .send(&t.chat, HostMessage::text("[fake:slow] half an answer"))
+        .unwrap();
     t.hears("the streamed answer", |n| {
         matches!(n, AgentNotification::Text { .. })
     });
-    t.agent.send(&t.chat, "sent while you worked").unwrap();
+    t.agent
+        .send(&t.chat, HostMessage::text("sent while you worked"))
+        .unwrap();
     let state = || t.agent.turn_state(&t.chat);
     assert!(state().waiting && !state().unsent);
     let agent = t.agent.running().unwrap();
     let sessions = agent.sessions();
     assert!(sessions.quiesce(crate::serve::SERVE_LABEL, &t.chat));
     assert!(!state().waiting && state().unsent);
-    t.agent.send(&t.chat, "again").unwrap();
+    t.agent.send(&t.chat, HostMessage::text("again")).unwrap();
     assert!(!state().unsent);
     t.close();
 }
@@ -238,7 +246,9 @@ fn a_chat_the_host_cannot_save_is_not_handed_over() {
             Some(t.device.clone()),
         )),
     );
-    t.agent.send(&t.chat, "the last message").unwrap();
+    t.agent
+        .send(&t.chat, HostMessage::text("the last message"))
+        .unwrap();
     t.hears("the turn's end", |n| {
         matches!(n, AgentNotification::TurnFinished { .. })
     });
@@ -268,7 +278,7 @@ fn a_chat_whose_note_cannot_be_read_tells_its_room_once() {
     let before = std::fs::read(&path).unwrap();
     std::fs::remove_file(&path).unwrap();
     for text in ["hello", "again"] {
-        let _ = t.agent.send(&t.chat, text);
+        let _ = t.agent.send(&t.chat, HostMessage::text(text));
     }
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(t.saving(), [true]);

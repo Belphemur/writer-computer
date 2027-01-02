@@ -1,0 +1,107 @@
+{
+ "question": "K8: --mcp-config with ${NAME} references",
+ "claude_version": "2.1.358 (Claude Code)",
+ "exit": 0,
+ "http": [
+  {
+   "path": "/usr",
+   "method": "server/discover",
+   "x_key": null,
+   "x_gone": null
+  },
+  {
+   "path": "/remote?key=value-one",
+   "method": "server/discover",
+   "x_key": "value-zero",
+   "x_gone": null
+  },
+  {
+   "path": "/gone",
+   "method": "server/discover",
+   "x_key": null,
+   "x_gone": "${WRITER_MCP_99}"
+  },
+  {
+   "path": "/usr",
+   "method": "initialize",
+   "x_key": null,
+   "x_gone": null
+  },
+  {
+   "path": "/remote?key=value-one",
+   "method": "initialize",
+   "x_key": "value-zero",
+   "x_gone": null
+  },
+  {
+   "path": "/gone",
+   "method": "initialize",
+   "x_key": null,
+   "x_gone": "${WRITER_MCP_99}"
+  },
+  {
+   "path": "/usr",
+   "method": "notifications/initialized",
+   "x_key": null,
+   "x_gone": null
+  },
+  {
+   "path": "/remote?key=value-one",
+   "method": "notifications/initialized",
+   "x_key": "value-zero",
+   "x_gone": null
+  },
+  {
+   "path": "/gone",
+   "method": "notifications/initialized",
+   "x_key": null,
+   "x_gone": "${WRITER_MCP_99}"
+  },
+  {
+   "path": "/usr",
+   "method": "tools/list",
+   "x_key": null,
+   "x_gone": null
+  },
+  {
+   "path": "/remote?key=value-one",
+   "method": "tools/list",
+   "x_key": "value-zero",
+   "x_gone": null
+  },
+  {
+   "path": "/gone",
+   "method": "tools/list",
+   "x_key": null,
+   "x_gone": "${WRITER_MCP_99}"
+  }
+ ],
+ "local": {
+  "arg": "value two",
+  "env": "value-three",
+  "inherited": "value-zero"
+ },
+ "init_servers": [
+  {
+   "name": "usr",
+   "status": "connected",
+   "source": "user"
+  },
+  {
+   "name": "remote",
+   "status": "connected",
+   "source": "dynamic"
+  },
+  {
+   "name": "gone",
+   "status": "connected",
+   "source": "dynamic"
+  },
+  {
+   "name": "local",
+   "status": "failed",
+   "source": "dynamic"
+  }
+ ],
+ "stderr": ""
+}

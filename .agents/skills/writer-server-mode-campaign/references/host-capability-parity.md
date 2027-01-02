@@ -1,5 +1,7 @@
 # Host capability parity (Phase 12, issue #124)
 
+> Phase 12's reference. Its two users (uid 1001 and 1000), the group of the vault and `entrypoint.sh` went in phase 15: `phase-15-server-parity.md`, spec §5.1 and §5.4.
+
 Evidence for the phase that makes `writer serve` run the features the desktop runs. The decisions
 and the lanes are in the ADR
 `docs/decisions/2026-12-30-make-the-host-feature-plan-complete-opencode-agent-skills-git-and-the-data-features-on-a-server.md`;
@@ -24,23 +26,24 @@ list is the state of the phase branch at its merge.
   takes the host's label, so `agent/` does not import `serve` (two imports remain in
   `agent/handoff.rs`, in TODOS).
 - **Ports on a host:** `F/agent/rust/host_ports.rs` is the one place for the host's `Gate` (built
-  through `DiskGateSource::of_the_host`), credentials port, `Approvals` and `Cards`; they are
-  installed when the agent starts, not at a first chat. `Cards` refuses every card except a gateway
-  chat's secret request until the cards lane (G).
+  through `DiskGateSource::of_the_host`), credentials port and `Approvals`; they are
+  installed when the agent starts, not at a first chat. A card is opened as on the desktop and
+  answered in the room or on a desktop that follows the chat (phase 15).
 - **Launcher:** `ST/agent/cli_launcher.rs` (`folder`, `dir_for`, `given`); on the image it is
   `/data/agents/shared/bin/writer`, host-owned, made when the agent feature starts, checked by
   `packaging/docker/verify-container.sh` `assert_launcher`.
-- **Python:** `ST/pysandbox/on_host.rs` is the one fact; every run on the image is refused until the
-  copy-back is safe for two users. bubblewrap cannot create a namespace as the agent under Docker's
-  default settings (seen in a container run), Landlock ABI 7 is there.
+- **Python:** `ST/pysandbox/mode.rs` is the one answer to what a script's sandbox can do on a machine and
+  why. bubblewrap needs the Docker options Writer passes (online and offline); with Docker's default
+  settings Landlock is there and runs offline only (phase 15).
 - **OpenCode:** one `opencode serve` for the vault, on Writer's own empty config home
-  (`GlobalConfig::SkippedOnServer`); chat-bound tools are cut by `cli::mcp::cut_off` until lane H;
-  setting names in `F/opencode/setting-keys.json`.
+  (`GlobalConfig::SkippedOnServer`); every Writer tool over the desktop's own
+  socket, `ServeHost::open_socket` (phase 15); setting names in `F/opencode/setting-keys.json`.
 - **Git:** `ST/git/location.rs` spells the git dir (`<data dir>/git/<vault id>/.git` on a server),
   `ST/git/host.rs` setup/clone/rollback/empty-vault guard, `ST/git/served.rs` reads a served vault
   with no link followed, `Exec::host_git` the hardened child; control commands `git.status`,
   `git.setup`, `git.sync`, `git.remote.remove` and the agent's `git_sync` / `git_resolve` in
-  `F/git/rust/host.rs`. `https://` remotes with a token only; no desktop page yet (lane E).
+  `F/git/rust/host.rs`. `https://` with a token or SSH with a deploy key, set up from the
+  desktop (`F/server/web/components/git-step.tsx`, phase 15).
   Shutdown order: git's last commit comes before the agent finishes its chat notes (TODOS).
 - **Image:** uv, a uv-managed Python and the OpenSSH client; CI job "Server image programs".
 - **Tests:** fakes go through `ST/test_script.rs` (`write_program`, `Gate`, `HANG`), waits use
@@ -232,7 +235,7 @@ Tick with the commit that proves it.
 - [ ] One `AgentSessions` in a host process: the gateway's and `features::agent_sessions` are the same `Arc`.
 - [ ] Gateway off and on again: a chat the gateway did not open keeps running.
 - [ ] A host chat gets the skill bundle, the vault's skills and the guidance.
-- [ ] A skill call or a Python run that needs a card is refused at once.
+- [ ] A skill call or a Python run that needs a card waits for the user's answer (phase 15; refused at once until then).
 - [ ] OpenCode: no process before the first chat or model list; its files are readable and not writable by uid 1000.
 - [ ] `run_python` runs in the image as uid 1000.
 - [ ] Nothing is written in the vault's own `.git`, and a link planted there or in `.writer/git` changes no file outside the vault.

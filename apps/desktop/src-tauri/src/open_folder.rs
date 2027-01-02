@@ -2,8 +2,8 @@
 //! Tauri-free.
 //!
 //! A path that was checked (`vault_ops::confine`) can be another file by the time it is opened: on a
-//! host the agent runs as its own user, writes in the vault, and can swap a file or a folder above
-//! it for a link into what only Writer may read. So the file operations of the vault name a file by
+//! host the agent is kept from the server's own folders, but writes in the vault, and can swap a file
+//! or a folder above it for a link into what only Writer may read. So the file operations of the vault name a file by
 //! the folder that holds it, reached one step at a time from `/` with no link followed
 //! ([`pysandbox::nofollow`](crate::pysandbox)), and everything after that happens in that very
 //! folder, wherever its path leads by then. A path must therefore come with its links resolved, as
@@ -54,10 +54,23 @@ pub fn read(path: &Path) -> Result<Vec<u8>> {
 /// The first `cap + 1` bytes of the regular file at `path` (one byte over the cap says "it was
 /// longer"), the one capped read of a skill's `SKILL.md`. Each caller decodes them its own way.
 pub fn read_capped(path: &Path, cap: u64) -> Result<Vec<u8>> {
+    capped(open(path)?, cap)
+}
+
+/// [`read_capped`] of a file the person picked in the system's dialog, anywhere on their computer:
+/// their own links are followed, and no folder on the way is opened (macOS can allow the picked file
+/// alone). A pipe is refused, not waited on, as everywhere here.
+pub fn read_picked(path: &Path, cap: u64) -> Result<Vec<u8>> {
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, libc::O_NONBLOCK);
+    capped(regular(options.open(path)?)?, cap)
+}
+
+fn capped(file: File, cap: u64) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    open(path)?
-        .take(cap.saturating_add(1))
-        .read_to_end(&mut bytes)?;
+    file.take(cap.saturating_add(1)).read_to_end(&mut bytes)?;
     Ok(bytes)
 }
 
@@ -388,7 +401,7 @@ mod imp {
     }
 }
 
-/// Off Unix a folder is its path: Writer runs no agent under another user there.
+/// Off Unix a folder is its path: there is no server there, so nothing Writer reads is closed to its agent.
 #[cfg(not(unix))]
 mod imp {
     use super::*;

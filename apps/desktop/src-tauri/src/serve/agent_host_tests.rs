@@ -4,9 +4,10 @@
 
 use super::feature_tests::{wait_for, Served};
 use super::*;
+use crate::agent::cards::{CardChoice, CardEnd, CardKind, CardPlace, CardReply, OpenCard};
 use crate::agent::chat_store::{self, ExpectedWriter, Quiet};
 use crate::agent::events::AgentEvent;
-use crate::agent::host_chats::{ChatNews, ChatSink, HostChat, HostChats};
+use crate::agent::host_chats::{ChatNews, ChatSink, HostChat, HostChats, HostMessage, SendRefused};
 use crate::agent::session::SessionOrigin;
 use crate::config::ConfigValue;
 use crate::features::host::Host as FeatureHost;
@@ -21,10 +22,8 @@ const DESK: &str = "desk-1";
 /// The host with the fake `claude` as its agent program, which notes how it was started.
 pub(crate) struct AgentHost {
     pub(crate) served: Served,
-    log: PathBuf,
+    pub(super) log: PathBuf,
     child_env: PathBuf,
-    /// The cards its chats showed ([`AgentHost::send`]).
-    cards: Arc<parking_lot::Mutex<Vec<String>>>,
 }
 
 /// This machine lacks what a test needs. CI has it all: there it is a failure, never a silent pass.
@@ -77,7 +76,6 @@ fn agent_host_in(container: bool, before: impl FnOnce(&Path)) -> Option<AgentHos
         served,
         log,
         child_env,
-        cards: Arc::default(),
     })
 }
 
@@ -87,48 +85,26 @@ impl AgentHost {
     }
 
     fn device(&self) -> String {
-        crate::device::existing_id(&self.served.data).unwrap()
+        device(&self.served)
     }
 
-    /// A chat this host owns, with its note and no message.
     pub(crate) fn chat(&self) -> HostChat {
-        let root = &self.served.root;
-        let chat_id = uuid::Uuid::new_v4().to_string();
-        let note =
-            format!("---\nwriter-chat-id: \"{chat_id}\"\nwriter-chat-title: \"Plans\"\n---\n");
-        chat_store::save_with(
-            root,
-            &chat_id,
-            &note,
-            Some("Plans"),
-            &ExpectedWriter::none(),
-            &Quiet,
-        )
-        .unwrap();
-        chat_store::claim_if_unowned(root, &chat_id, &self.device(), 1_000, &Quiet).unwrap();
-        HostChat {
-            root: root.clone(),
-            label: SERVE_LABEL.into(),
-            chat_id,
-            project_path: None,
-            backend: None,
-            model: None,
-        }
+        chat_of(&self.served)
     }
 
     /// Send `text` to the chat; what the chat says from then on is the answer, an error in it too.
     pub(crate) fn send(&self, chat: &HostChat, text: &str) -> Arc<parking_lot::Mutex<String>> {
+        self.send_message(chat, HostMessage::text(text))
+    }
+
+    pub(crate) fn send_message(
+        &self,
+        chat: &HostChat,
+        message: HostMessage,
+    ) -> Arc<parking_lot::Mutex<String>> {
         let said = Arc::new(parking_lot::Mutex::new(String::new()));
-        let (into, cards) = (Arc::clone(&said), Arc::clone(&self.cards));
+        let into = Arc::clone(&said);
         let sink: ChatSink = Arc::new(move |news| match news {
-            ChatNews::Event {
-                event:
-                    event @ (AgentEvent::PermissionRequest { .. }
-                    | AgentEvent::SecretRequest { .. }
-                    | AgentEvent::SecretRunRequest { .. }
-                    | AgentEvent::CardWaiting { .. }),
-                ..
-            } => cards.lock().push(format!("{event:?}")),
             ChatNews::Event {
                 event: AgentEvent::Error { kind, message, .. },
                 ..
@@ -139,11 +115,8 @@ impl AgentHost {
             } => into.lock().push_str(text),
             _ => {}
         });
-        if let Err(e) = self
-            .chats()
-            .send(chat, SessionOrigin::HostControl, Some(sink), text)
-        {
-            panic!("{text}: {e}: {}", said.lock());
+        if let Err(e) = send_to(&self.chats(), chat, Some(sink), message) {
+            panic!("{e}: {}", said.lock());
         }
         said
     }
@@ -171,21 +144,58 @@ impl AgentHost {
     fn tool(&self, chat: &HostChat, name: &str, arguments: Value) -> (String, Duration) {
         let call = json!({"name": name, "arguments": arguments});
         let began = std::time::Instant::now();
-        let before = self.note(chat).matches("IN-PROCESS:").count();
-        self.send(chat, &format!("[fake:in-process-call] {call}"));
+        let answer = self.answer_to(chat, || {
+            self.send(chat, &format!("[fake:in-process-call] {call}"));
+        });
+        (answer, began.elapsed())
+    }
+
+    /// What the tool call of the chat answers once `act` was done, at the end of its turn.
+    fn answer_to(&self, chat: &HostChat, act: impl FnOnce()) -> String {
         let answers = || self.note(chat).matches("IN-PROCESS:").count();
-        wait_for(&format!("{name} answered"), || answers() > before);
-        let took = began.elapsed();
+        let before = answers();
+        act();
+        wait_for("the call answered", || answers() > before);
         wait_for("the turn ended", || {
             !self.chats().turn(&chat.chat_id).running
         });
         let note = self.note(chat);
-        let answer = note.rsplit("IN-PROCESS:").next().unwrap();
-        (answer.to_string(), took)
+        note.rsplit("IN-PROCESS:").next().unwrap().to_string()
+    }
+
+    fn open_cards(&self, chat: &HostChat) -> Vec<OpenCard> {
+        let chats = self.chats();
+        let open = chats.sessions().open_cards(SERVE_LABEL, &chat.chat_id);
+        open.into_iter().map(|(_, card)| card).collect()
+    }
+
+    /// Call a tool that waits for the user: the one card it opened.
+    fn asks(&self, chat: &HostChat, name: &str, arguments: &Value) -> OpenCard {
+        let call = json!({"name": name, "arguments": arguments});
+        let answers = || self.note(chat).matches("IN-PROCESS:").count();
+        let before = answers();
+        self.send(chat, &format!("[fake:in-process-call] {call}"));
+        wait_for(&format!("the card of {name}"), || {
+            // an answer with no card says why there is none
+            assert_eq!(answers(), before, "{name}: {}", self.note(chat));
+            !self.open_cards(chat).is_empty()
+        });
+        let mut cards = self.open_cards(chat);
+        assert_eq!(cards.len(), 1, "{name}");
+        assert!(self.chats().turn(&chat.chat_id).running, "{name} waits");
+        cards.remove(0)
+    }
+
+    /// The answer of a desktop that follows the chat.
+    fn choose(&self, chat: &HostChat, card: &OpenCard, c: CardChoice) -> Result<CardEnd, IpcError> {
+        let reply = CardReply::Chose(c);
+        let args = json!({"chatId": chat.chat_id, "cardId": card.id, "reply": reply});
+        let given = self.control("chat.card.answer", args)?;
+        Ok(serde_json::from_value(given["end"].clone()).unwrap())
     }
 
     /// How the agent's process was started, the last time: its arguments and its environment.
-    fn launch(&self) -> (Vec<String>, String) {
+    pub(super) fn launch(&self) -> (Vec<String>, String) {
         let log = std::fs::read_to_string(&self.log).unwrap();
         let argv = log
             .lines()
@@ -200,6 +210,45 @@ impl AgentHost {
     fn control(&self, command: &str, args: Value) -> Result<Value, IpcError> {
         self.served.control(command, args)
     }
+}
+
+fn device(served: &Served) -> String {
+    crate::device::existing_id(&served.data).unwrap()
+}
+
+/// A chat this host owns, with its note and no message.
+pub(crate) fn chat_of(served: &Served) -> HostChat {
+    let root = &served.root;
+    let chat_id = uuid::Uuid::new_v4().to_string();
+    let note = format!("---\nwriter-chat-id: \"{chat_id}\"\nwriter-chat-title: \"Plans\"\n---\n");
+    chat_store::save_with(
+        root,
+        &chat_id,
+        &note,
+        Some("Plans"),
+        &ExpectedWriter::none(),
+        &Quiet,
+    )
+    .unwrap();
+    chat_store::claim_if_unowned(root, &chat_id, &device(served), 1_000, &Quiet).unwrap();
+    HostChat {
+        root: root.clone(),
+        label: SERVE_LABEL.into(),
+        chat_id,
+        project_path: None,
+        backend: None,
+        model: None,
+    }
+}
+
+/// A message as a paired desktop's: no caller but this names whose session it starts.
+pub(crate) fn send_to(
+    chats: &HostChats,
+    chat: &HostChat,
+    sink: Option<ChatSink>,
+    message: HostMessage,
+) -> Result<(), SendRefused> {
+    chats.send(chat, SessionOrigin::HostControl, sink, message)
 }
 
 fn values_of<'a>(argv: &'a [String], flag: &str) -> Vec<&'a str> {
@@ -318,9 +367,9 @@ fn switching_the_agent_off_ends_its_chats_with_their_notes_whole() {
     h.written(&chat, "FAKE-CLAUDE-REPLY: once more");
 }
 
-/// The launch of a host chat: Writer's bundle, the rules of its tools, the agent's own user and
-/// folders, and the published settings. What Writer keeps for the chat stays in the host's folder,
-/// which the agent's user cannot read, and its tools follow that folder's settings.
+/// The launch of a host chat: Writer's bundle, the rules of its tools, the agent's own folders, and
+/// the published settings. What Writer keeps for the chat stays in the host's folder, which the
+/// agent's confinement closes to it, and its tools follow that folder's settings.
 #[test]
 fn a_chat_of_the_host_starts_with_the_bundle_the_guidance_and_the_agents_own_folders() {
     let Some(h) = agent_host() else { return };
@@ -424,8 +473,8 @@ fn tidy(h: &AgentHost) {
     std::fs::write(dir.join("scripts/run.py"), "print('tidied', 6 * 7)\n").unwrap();
 }
 
-/// The skills of the vault are handed to a host chat, as links the agent's user can follow, and
-/// its tools list them; so do the tools of the chat's temp storage and of the projects.
+/// The skills of the vault are handed to a host chat, as links the agent can follow, and its tools
+/// list them; so do the tools of the chat's temp storage and of the projects.
 #[test]
 fn a_chat_of_the_host_has_the_vaults_skills_its_temp_storage_and_the_projects() {
     let Some(h) = agent_host() else { return };
@@ -472,54 +521,129 @@ fn a_chat_of_the_host_has_the_vaults_skills_its_temp_storage_and_the_projects() 
     assert!(none, "{argv:?}");
 }
 
-/// What only a card allows is refused at once, in the same words whatever the tool, and leaves
-/// nothing open or written.
+/// What only the user allows waits for them on a host, whatever tool asks: the card is open for the
+/// room and for a desktop, nothing is done before the answer, and the answer is the call's.
 #[test]
-fn a_call_that_needs_a_card_is_refused_at_once_on_a_host() {
+fn a_call_that_needs_the_user_waits_for_their_answer_on_a_host() {
     let Some(h) = agent_host() else { return };
     tidy(&h);
     h.served
         .set("agent.python.network", ConfigValue::Bool(true));
     let chat = h.chat();
-    // the agent's process is up: what follows times the calls alone
-    h.tool(&chat, "status", json!({}));
-    let before = std::fs::read_to_string(h.served.root.join(TIDY).join("SKILL.md")).unwrap();
-    let new = json!({"name": "water", "description": "Waters when asked.", "body": "Water."});
-    let mut calls = vec![
-        ("skill_create", new),
-        ("skill_update", json!({"name": "tidy", "body": "Other."})),
-    ];
-    if python_runs() {
-        calls.extend([
-            (
-                "skill_run",
-                json!({"skill": "tidy", "script": "scripts/run.py"}),
-            ),
-            ("run_python", json!({"code": "print(1)", "online": true})),
-            (
-                "ask_user_for_secret",
-                json!({"name": "GARDEN_KEY", "reason": "to read the garden"}),
-            ),
-        ]);
-    }
-    for (tool, args) in calls {
-        let (answer, took) = h.tool(&chat, tool, args);
-        assert!(
-            answer.contains(crate::ipc::NO_CARDS_TEXT),
-            "{tool}: {answer}"
-        );
-        assert!(took < Duration::from_secs(5), "{tool} took {took:?}");
-    }
-    let ask = crate::agent::api::CardsAsk {
-        root: h.served.root.clone(),
-        chat_id: chat.chat_id.clone(),
+    // the one open card of the chat, once `tool` asked for it
+    let ask = |tool: &str, args: &Value| -> OpenCard {
+        let card = h.asks(&chat, tool, args);
+        // a desktop that starts to follow the chat now is told of it, and can read all of it
+        let followed = h
+            .control("follow.subscribe", json!({"chatId": chat.chat_id}))
+            .unwrap();
+        assert_eq!(followed["openCards"].as_array().unwrap().len(), 1, "{tool}");
+        let id = json!({"chatId": chat.chat_id, "cardId": card.id});
+        let seen = h.control("chat.card.view", id).unwrap();
+        assert_eq!(seen["view"], serde_json::to_value(&card.view).unwrap());
+        card
     };
-    let points = &h.served.host.features().unwrap().points;
-    assert_eq!(points.ask(&crate::agent::api::CARDS_OPEN, &ask), None);
-    assert_eq!(*h.cards.lock(), [""; 0], "no card was shown");
-    assert!(!h.served.root.join(".agents/skills/water").exists());
-    let after = std::fs::read_to_string(h.served.root.join(TIDY).join("SKILL.md")).unwrap();
-    assert_eq!(before, after);
+    // answers it, and what the call then said
+    let answer = |card: &OpenCard, choice: CardChoice| -> (CardEnd, String) {
+        let mut end = None;
+        let said = h.answer_to(&chat, || {
+            let given = h.choose(&chat, card, choice);
+            end = Some(given.unwrap_or_else(|e| panic!("{}: {e:?}", card.view.title)));
+            // the same answer again finds no card
+            let twice = h.choose(&chat, card, choice).unwrap_err();
+            assert_eq!(twice.code, crate::ipc::protocol::ErrorCode::Conflict);
+            assert_eq!(twice.message, "Already answered");
+        });
+        let followed = h
+            .control("follow.subscribe", json!({"chatId": chat.chat_id}))
+            .unwrap();
+        assert_eq!(followed["openCards"], json!([]));
+        (end.unwrap(), said)
+    };
+    let skill = |name: &str| {
+        h.served
+            .root
+            .join(format!(".agents/skills/{name}/SKILL.md"))
+    };
+    let new = json!({"name": "water", "description": "Waters when asked.", "body": "Water."});
+    // the agent has no right to make a skill by itself here: the user is asked
+    let card = ask("skill_create", &new);
+    assert_eq!(card.kind, CardKind::Review);
+    assert_eq!(card.view.title, "New skill water");
+    assert!(!skill("water").exists());
+    let (end, said) = answer(&card, CardChoice::No);
+    assert_eq!(end, CardEnd::Denied);
+    assert!(!said.contains("Created"), "{said}");
+    assert!(!skill("water").exists());
+    let card = ask("skill_create", &new);
+    let (end, said) = answer(&card, CardChoice::Yes);
+    assert_eq!(end, CardEnd::Allowed);
+    assert!(said.contains("Created skill water"), "{said}");
+    assert!(skill("water").exists());
+    let card = ask("skill_update", &json!({"name": "tidy", "body": "Other."}));
+    assert_eq!(card.view.title, "Update of skill tidy");
+    answer(&card, CardChoice::Yes);
+    let text = h.served.read(&format!("{TIDY}/SKILL.md"));
+    assert!(text.contains("Other."), "{text}");
+    if !python_runs(&h) {
+        return;
+    }
+    let run = json!({"skill": "tidy", "script": "scripts/run.py"});
+    let card = ask("skill_run", &run);
+    assert_eq!(card.view.title, "Run of skill tidy");
+    // the skill is trusted as it is: the same run asks no more
+    let (end, said) = answer(&card, CardChoice::Yes);
+    assert_eq!(end, CardEnd::Allowed);
+    assert!(said.contains("tidied 42"), "{said}");
+    let (again, _) = h.tool(&chat, "skill_run", run);
+    assert!(again.contains("tidied 42"), "{again}");
+    let card = ask(
+        "run_python",
+        &json!({"code": "print('sum', 40 + 2)", "online": true}),
+    );
+    assert_eq!(card.kind, CardKind::Run);
+    // it can send out what it reads, the whole vault: kept for the chat, never for the project
+    let (end, said) = answer(&card, CardChoice::ForChat);
+    assert_eq!(end, CardEnd::AllowedForChat);
+    assert!(said.contains("sum 42"), "{said}");
+    let (again, _) = h.tool(
+        &chat,
+        "run_python",
+        json!({"code": "print('sum', 40 + 3)", "online": true}),
+    );
+    assert!(again.contains("sum 43"), "{again}");
+    let card = ask(
+        "ask_user_for_secret",
+        &json!({"name": "GARDEN_KEY", "reason": "to read the garden"}),
+    );
+    assert_eq!(card.kind, CardKind::Secret);
+    assert_eq!(card.view.wants, ["GARDEN_KEY"]);
+    let (end, said) = answer(&card, CardChoice::No);
+    assert_eq!(end, CardEnd::Skipped);
+    assert!(said.contains("did not add"), "{said}");
+}
+
+/// Stop from the desktop that follows the chat: the call ends, its card closes, and an answer that
+/// comes later finds nothing. A desktop that comes back is told of no card.
+#[test]
+fn a_desktop_stops_a_chat_that_waits_for_the_user() {
+    let Some(h) = agent_host() else { return };
+    let chat = h.chat();
+    let chats = h.chats();
+    let id = json!({"chatId": chat.chat_id});
+    let stop = json!({"chatId": chat.chat_id, "action": "stop"});
+    // with nothing to stop it is left as it is
+    h.control("chat.action", stop.clone()).unwrap();
+    let new = json!({"name": "water", "description": "Waters when asked.", "body": "Water."});
+    let card = h.asks(&chat, "skill_create", &new);
+    h.control("chat.action", stop).unwrap();
+    wait_for("the turn ended", || !chats.turn(&chat.chat_id).running);
+    let followed = h.control("follow.subscribe", id).unwrap();
+    assert_eq!(followed["openCards"], json!([]));
+    let late = h.choose(&chat, &card, CardChoice::Yes).unwrap_err();
+    assert_eq!(late.message, "Already answered");
+    let written = h.served.root.join(".agents/skills/water/SKILL.md");
+    assert!(!written.exists());
 }
 
 /// What needs no card goes on working: a skill the server's owner lets the agent make by itself, a
@@ -537,7 +661,6 @@ fn what_needs_no_card_works_on_a_host() {
     let chat = h.chat();
     let new = json!({"name": "water", "description": "Waters when asked.", "body": "Water."});
     let (made, _) = h.tool(&chat, "skill_create", new);
-    assert!(!made.contains(crate::ipc::NO_CARDS_TEXT), "{made}");
     let file = h.served.root.join(".agents/skills/water/SKILL.md");
     assert!(file.exists(), "{made}");
     assert!(
@@ -546,7 +669,7 @@ fn what_needs_no_card_works_on_a_host() {
             .contains("Water."),
         "{made}"
     );
-    if !python_runs() {
+    if !python_runs(&h) {
         return;
     }
     let (ran, _) = h.tool(&chat, "run_python", json!({"code": "print('sum', 40 + 2)"}));
@@ -561,72 +684,170 @@ fn what_needs_no_card_works_on_a_host() {
     assert!(ran.contains("tidied 42"), "{ran}");
 }
 
-/// Does this machine have what a script needs? Said once when not.
-fn python_runs() -> bool {
+/// What opens a card, in the mode that asks and in the one that does not: what changes a skill, a
+/// script that gets the network, and a secret the agent asks for. Nothing else stops the chat. (A
+/// script that gets a secret: the test below.)
+#[test]
+fn the_same_calls_open_a_card_in_auto_mode_as_in_manual() {
+    use crate::agent::events::AgentPermissionMode;
+    let Some(h) = agent_host() else { return };
+    tidy(&h);
+    h.served
+        .set("agent.python.network", ConfigValue::Bool(true));
+    let scripts = python_runs(&h);
+    for (name, mode) in [
+        ("manual", AgentPermissionMode::Manual),
+        ("auto", AgentPermissionMode::Auto),
+    ] {
+        h.served
+            .set("agent.permission-mode", ConfigValue::String(name.into()));
+        let set = crate::agent::host_settings::host_permission_mode(&h.served.host);
+        assert_eq!(set, mode);
+        let note = format!("Beds {name}.md");
+        let mut table = vec![
+            (
+                "create",
+                json!({"path": note, "content": "Three beds."}),
+                None,
+            ),
+            ("read", json!({"path": note}), None),
+            ("append", json!({"path": note, "content": "Four."}), None),
+            ("search", json!({"query": "beds"}), None),
+            ("temp_write", json!({"path": "a.txt", "text": "a"}), None),
+            ("skill_list", json!({}), None),
+            (
+                "skill_create",
+                json!({"name": "water", "description": "Waters when asked.", "body": "Water."}),
+                Some("New skill water"),
+            ),
+            (
+                "skill_update",
+                json!({"name": "tidy", "body": "Other."}),
+                Some("Update of skill tidy"),
+            ),
+        ];
+        if scripts {
+            table.extend([
+                ("run_python", json!({"code": "print(1)"}), None),
+                (
+                    "run_python",
+                    json!({"code": "print(1)", "online": true}),
+                    Some("Python run"),
+                ),
+                (
+                    "ask_user_for_secret",
+                    json!({"name": "GARDEN_KEY", "reason": "to read the garden"}),
+                    Some("GARDEN_KEY"),
+                ),
+            ]);
+        }
+        let chat = h.chat();
+        for (tool, args, title) in table {
+            let Some(title) = title else {
+                let (said, _) = h.tool(&chat, tool, args);
+                assert!(h.open_cards(&chat).is_empty(), "{name} {tool}: {said}");
+                continue;
+            };
+            let card = h.asks(&chat, tool, &args);
+            assert!(card.view.title.contains(title), "{}", card.view.title);
+            h.answer_to(&chat, || {
+                h.choose(&chat, &card, CardChoice::No).unwrap();
+            });
+        }
+        assert!(h.served.read(&note).contains("Four."));
+    }
+}
+
+/// In auto mode too a script with a secret asks. The value the user stored for it is in no card, no
+/// answer and no note. A lasting yes to a skill counts the same from the room and from a desktop:
+/// neither skill asks again, in another chat, after the agent and its skills were stopped and
+/// started.
+#[test]
+fn a_secret_is_never_shown_and_a_lasting_yes_from_either_place_outlives_a_restart() {
+    const VALUE: &str = "marker-Zq93-VALUE-of-the-garden";
+    let Some(h) = agent_host() else { return };
+    if !python_runs(&h) {
+        return;
+    }
+    h.served
+        .set("agent.permission-mode", ConfigValue::String("auto".into()));
+    h.served
+        .set("agent.python.network", ConfigValue::Bool(true));
+    let code = "import os\nprint('got', len(os.environ['GARDEN_KEY']), os.environ['GARDEN_KEY'])\n";
+    let got = format!("got {}", VALUE.len());
+    let skills = ["beds", "weeds"];
+    for name in skills {
+        let dir = h.served.root.join(".agents/skills").join(name);
+        std::fs::create_dir_all(dir.join("scripts")).unwrap();
+        let text = format!("---\nname: {name}\ndescription: Does {name} when asked.\nmetadata:\n  writer-secrets: \"GARDEN_KEY\"\n---\nRun scripts/run.py.\n");
+        std::fs::write(dir.join("SKILL.md"), text).unwrap();
+        std::fs::write(dir.join("scripts/run.py"), code).unwrap();
+    }
+    let run = |skill: &str| json!({"skill": skill, "script": "scripts/run.py"});
+    let mut shown = String::new();
+    let chat = h.chat();
+    let ask = json!({"name": "GARDEN_KEY", "reason": "to read the garden"});
+    let card = h.asks(&chat, "ask_user_for_secret", &ask);
+    shown.push_str(&format!("{card:?}"));
+    let said = h.answer_to(&chat, || {
+        let put = json!({"name": "GARDEN_KEY", "value": VALUE});
+        h.control("secrets.put", put).unwrap();
+    });
+    assert!(said.contains("added"), "{said}");
+
+    // not a skill's script, which would be that skill's run
+    let own = format!("{code}print('mine')\n");
+    let args = json!({"code": own, "secrets": "GARDEN_KEY"});
+    let card = h.asks(&chat, "run_python", &args);
+    assert_eq!(card.view.title, "Python run uses GARDEN_KEY");
+    shown.push_str(&format!("{card:?}"));
+    let said = h.answer_to(&chat, || {
+        h.choose(&chat, &card, CardChoice::Yes).unwrap();
+    });
+    assert!(said.contains(&got), "it ran, with the value");
+
+    for (skill, room) in skills.into_iter().zip([true, false]) {
+        let card = h.asks(&chat, "skill_run", &run(skill));
+        shown.push_str(&format!("{card:?}"));
+        let said = h.answer_to(&chat, || {
+            let end = if room {
+                let reply = CardReply::Chose(CardChoice::Always);
+                let (chats, id) = (h.chats(), &chat.chat_id);
+                chats
+                    .sessions()
+                    .answer_card(SERVE_LABEL, id, &card.id, &reply, CardPlace::Room)
+                    .unwrap_or_else(|e| panic!("{skill}: {}", e.0))
+            } else {
+                h.choose(&chat, &card, CardChoice::Always).unwrap()
+            };
+            assert_eq!(end, CardEnd::AlwaysAllowed, "{skill}");
+        });
+        assert!(said.contains(&got), "{skill} ran");
+    }
+    shown.push_str(&h.note(&chat));
+
+    h.served.switch("agent", false);
+    h.served.switch("agent", true);
+    let chat = h.chat();
+    for skill in skills {
+        let (said, _) = h.tool(&chat, "skill_run", run(skill));
+        assert!(said.contains(&got), "{skill} asked again");
+    }
+    shown.push_str(&h.note(&chat));
+    // no text in the failure: it would hold the value
+    assert!(!shown.contains(VALUE), "the value is shown somewhere");
+}
+
+/// Does this machine have what a script needs? Said once when not. On `h` scripts then run online.
+fn python_runs(h: &AgentHost) -> bool {
     let find = |name: &str| crate::plugin_env::which(name).ok().flatten();
     let runs = crate::pysandbox::available(&Default::default(), &find);
     if !runs {
         skip("no sandbox or no python3 (the part with scripts)");
     }
+    // (what a machine whose sandbox is offline only answers has its own tests)
+    h.served.host.state_online_runs(true);
     runs
-}
-
-/// A host whose agents run as another user than its own, as in the image: a script is refused in
-/// one line on every route, and nothing offers, promises or sends to one.
-#[test]
-fn no_script_runs_on_a_host_whose_agents_are_another_user() {
-    use crate::pysandbox::on_host::REFUSAL;
-    let s = Served::as_identity(
-        |_| {},
-        |own| {
-            let uid = own.uid + 1;
-            Some(crate::spawn_identity::SpawnIdentity { uid, ..own })
-        },
-    );
-    let ran = |code: &str| s.call("run_python", json!({"code": code}));
-    assert_eq!(ran("print(1)"), Err(REFUSAL.into()));
-    let tools = s.tools();
-    for tool in ["run_python", "skill_run", "list_secrets"] {
-        assert!(!tools.iter().any(|t| t == tool), "{tool}");
-        assert!(s.call(tool, json!({})).is_err(), "{tool}");
-    }
-    assert!(tools.iter().any(|t| t == "skill_list"));
-    let silent = |what: &str, text: &str| {
-        for tool in ["run_python", "skill_run"] {
-            assert!(!text.contains(tool), "{what} names {tool}: {text}");
-        }
-    };
-    let served = s.message("tools/list", json!({}));
-    for tool in served["result"]["tools"].as_array().unwrap() {
-        silent(tool["name"].as_str().unwrap(), &tool.to_string());
-    }
-    let hello = s.message("initialize", json!({}));
-    let told = hello["result"]["instructions"].as_str().unwrap();
-    assert!(told.contains("skill_create"), "{told}");
-    silent("the server", told);
-    wait_for("the bundle", || {
-        s.skills().iter().any(|n| n == "writer-skills")
-    });
-    assert!(!s.skills().iter().any(|n| n == "writer-python"));
-    let out = s.shell(&["run_python", "code=print(1)"]);
-    assert_eq!(out.stderr, format!("writer: {REFUSAL}\n"));
-
-    // the layer below, which a skill's script reaches too
-    let refused = crate::pysandbox::app_run::engine_of(&*s.host.ipc_host());
-    let refused = refused.err().unwrap();
-    assert_eq!(refused.message, REFUSAL);
-
-    let find = |name: &str| Some(PathBuf::from("/usr/bin").join(name));
-    let said =
-        |dir: &Path| crate::features::agent_guidance(dir, &find, crate::features::HostKind::Host);
-    let rules = said(&s.data);
-    assert!(rules.shell_denied.is_empty(), "{:?}", rules.shell_denied);
-    assert!(!rules.shell_instructions.is_empty());
-    silent("the rules", &rules.instructions.join(" "));
-    silent("the shell's rules", &rules.shell_instructions.join(" "));
-    silent("the late route", &rules.shell_route.join(" "));
-    let (child, _settings) = crate::cli::Env::for_child(&s.child_env());
-    assert!(said(&child.data_dir().unwrap()).shell_denied.is_empty());
 }
 
 /// On a bare machine too a chat is handed Writer's bundle and the vault's skills, from the data
@@ -706,7 +927,10 @@ fn who_listens_first_hears_that_the_chat_is_not_saved() {
         let (told, sink) = unsaved();
         for text in ["one", "two"] {
             let origin = SessionOrigin::HostControl;
-            let sent = h.chats().send(&chat, origin, Some(Arc::clone(&sink)), text);
+            let message = HostMessage::text(text);
+            let sent = h
+                .chats()
+                .send(&chat, origin, Some(Arc::clone(&sink)), message);
             sent.unwrap();
         }
         assert_eq!(*told.lock(), [true]);
@@ -724,15 +948,31 @@ fn a_first_message_the_stopping_agent_overtakes_is_refused() {
     chats.set_start_hook(Some(Arc::new(move || {
         weak.upgrade().unwrap().close_vault(SERVE_LABEL);
     })));
-    let sent = chats.send(&chat, SessionOrigin::HostControl, None, "too late");
+    let message = HostMessage::text("too late");
+    let sent = chats.send(&chat, SessionOrigin::HostControl, None, message);
     chats.set_start_hook(None);
-    assert_eq!(
-        sent,
-        Err("the chat ended before the message was sent".into())
-    );
+    assert_eq!(sent, Err(SendRefused::Ended));
     wait_for("no session is left", || {
         chats.sessions().by_chat(&chat.chat_id).is_none()
     });
     h.send(&chat, "in time");
     h.written(&chat, "FAKE-CLAUDE-REPLY: in time");
+}
+
+/// What a server keeps of a tool's "Always" is in its own store: there after the agent was stopped and
+/// started, for that project alone, and in no file of the vault.
+#[test]
+fn a_tools_lasting_yes_is_in_the_servers_store_and_not_in_the_vault() {
+    let Some(h) = agent_host() else { return };
+    let root = h.served.root.clone();
+    let rules = ["WebFetch(domain:garden.test)".to_string()];
+    let port = || h.chats().sessions().ports().approvals();
+    assert_eq!(port().tool_rules(&root), Some(Vec::new()));
+    port().allow_tools(&root, &rules).unwrap();
+    h.served.switch("agent", false);
+    h.served.switch("agent", true);
+    assert_eq!(port().tool_rules(&root).unwrap(), rules);
+    assert_eq!(port().tool_rules(&root.join("P")), Some(Vec::new()));
+    assert!(port().shell_rules(&root).is_empty());
+    assert!(!root.join(".claude/settings.local.json").exists());
 }

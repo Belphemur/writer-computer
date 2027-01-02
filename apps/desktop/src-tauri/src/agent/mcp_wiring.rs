@@ -12,6 +12,7 @@
 //! The server is one more for the backend to start (or to serve on its own channel), added next to
 //! whatever the user's own settings define; no config file of the user is read or written.
 
+use super::mcp_servers::{GivenServer, Marks, ServersLaunch};
 use super::tool_keys::ToolKeys;
 use super::tool_table::ToolTable;
 use crate::cli::mcp::{self, ToolSpec};
@@ -190,6 +191,24 @@ pub trait ToolsAdapter: std::fmt::Debug {
     }
     /// How the backend is handed the server.
     fn launch(&self, server: &WriterServer) -> Launch;
+    /// How a process of the backend is handed the MCP servers a paired desktop gave this server
+    /// (`mcp_servers`), in a file that will be at `file`. `None`: it takes none at its start (OpenCode
+    /// has them in the config of its one server).
+    fn launch_servers(&self, _servers: &[GivenServer], _file: &Path) -> Option<ServersLaunch> {
+        None
+    }
+    /// Is a sign-in to one of those servers kept by its whole definition, so that another value of it
+    /// loses the sign-in (Claude)?
+    fn sign_in_has_values(&self) -> bool {
+        false
+    }
+    /// The starts of what the backend replaces by a variable or a file in a server's definition: text
+    /// of the user's with one of them would not stay what it is.
+    fn reference_marks(&self) -> Marks;
+    /// Can the backend fill `value` in where a definition names it?
+    fn takes_value(&self, _value: &str) -> bool {
+        true
+    }
     /// The tools that skip the permission prompt, from the registry's tools (Claude: the names its
     /// tool hook allows for an in-process server, `--allowedTools` entries for a server process).
     /// The write tools are never in it, so each call asks.
@@ -435,6 +454,10 @@ impl FakeAdapter {
 
 #[cfg(test)]
 impl ToolsAdapter for FakeAdapter {
+    fn reference_marks(&self) -> Marks {
+        &[]
+    }
+
     fn tool_table(&self) -> &'static ToolTable {
         crate::agent::backend::claude().tools()
     }
@@ -916,6 +939,7 @@ mod tests {
                 mcp: Some(&w),
                 skills: &[],
                 denied_skills: &[],
+                protected: &[],
                 gated: false,
             })
             .unwrap();

@@ -1,7 +1,7 @@
 // Settings > Server (SPECs/server-mode-spec.md §5.2): one row per configured host (name, address,
-// status Connected/Offline/Not paired, version, what is wrong with it), "Set up server" and "Connect
-// to a server". Row actions: Configure, Matrix and Secrets (a connected host), Update, Show logs,
-// Stop or Start, Remove (volumes kept unless "Delete volumes" is ticked).
+// status Connected/Offline/Not paired, version, its Git, what is wrong with it), "Set up server" and
+// "Connect to a server". Row actions: Configure, Git, MCP servers, Matrix and Secrets (a connected
+// host), Update, Show logs, Stop or Start, Remove (volumes kept unless "Delete volumes" is ticked).
 import { useEffect, useRef, useState } from "react";
 import { errorMessage } from "@/lib/error-message";
 import { logger } from "@/lib/logger";
@@ -10,18 +10,22 @@ import * as ipc from "../ipc";
 import {
   agentSummary,
   changedAddressText,
+  confinementSummary,
   gatewaySummary,
   hostTrouble,
+  pythonSummary,
   TONE_CLASS,
 } from "../lib/host-summary";
 import { phaseLabel, withStartProgress } from "../lib/start-progress";
 import { useByKey } from "../lib/state";
 import { BUTTON, LINK } from "../lib/ui";
 import { useUnusedContexts } from "../hooks/use-server-work";
+import { mcpAskSeen, useAskedMcp } from "../stores/asked-step-store";
 import { contextSettled, serverFailures, serverPhases } from "../stores/server-work-store";
 import { ConnectServerDialog } from "./connect-dialog";
 import { HostSecrets } from "./host-secrets";
-import { AGENTS_STEP, GATEWAY_STEP, ServerSetupDialog } from "./setup-dialog";
+import { GitRow, KeysLeft } from "./git-row";
+import { AGENTS_STEP, GATEWAY_STEP, GIT_STEP, MCP_STEP, ServerSetupDialog } from "./setup-dialog";
 import { StartFailure } from "./start-failure";
 import { UnusedContext } from "./target-facts";
 import { UpdateRow } from "./update-row";
@@ -30,6 +34,8 @@ const CARD =
   "overflow-hidden rounded-2xl border border-[var(--line-subtler)] bg-[var(--surface-card)]";
 const ROW = "flex items-center justify-between gap-4 px-4 py-3 text-[13px]";
 const MUTED = "text-[var(--text-muted)]";
+const isNotIn = (keys: readonly ipc.KeyLeft[]) => (key: ipc.KeyLeft) =>
+  !keys.some((k) => k.public === key.public);
 const STATUS_LABEL: Record<string, string> = {
   connected: "Connected",
   offline: "Offline",
@@ -69,6 +75,25 @@ export function ServerSection() {
   const [logsBusyFor, setLogsBusyFor] = useState<string | null>(null);
   const unusedContexts = useUnusedContexts();
   const [secretsFor, setSecretsFor] = useState<string | null>(null);
+  /** The deploy keys of removed servers that the user has to delete. The app keeps them, and tries
+   *  each again, until they are gone or dismissed. */
+  const [keysLeft, setKeysLeft] = useState<readonly ipc.KeyLeft[]>([]);
+  useEffect(() => {
+    let open = true;
+    void ipc
+      .gitKeysLeft([])
+      .then((left) => open && setKeysLeft((was) => [...left.filter(isNotIn(was)), ...was]))
+      .catch(() => {});
+    return () => {
+      open = false;
+    };
+  }, []);
+  const dismissKeys = () => {
+    // (a word that does not arrive is asked for again the next time)
+    void ipc.gitKeysLeft(keysLeft.map((k) => k.public)).catch(() => {});
+    setKeysLeft([]);
+  };
+
   /** What this page is doing, by server: one action on a server never holds another server. */
   const busy = useByKey<Action>();
   const phases = useByKey(serverPhases);
@@ -111,6 +136,8 @@ export function ServerSection() {
             hostName: null,
             vault: null,
             error: errorMessage(e),
+            confinement: null,
+            python: null,
             safeMode: false,
             crashDisabled: [],
           }),
@@ -240,6 +267,8 @@ export function ServerSection() {
           forget: true,
           gone: answer.containerGone,
         });
+      // (those of a server removed before stay until they are dismissed)
+      if (answer?.end === "removed") setKeysLeft((was) => [...was, ...(answer.keysLeft ?? [])]);
       if (answer && answer.end !== "kept") await read(true);
     } catch (e) {
       // refused: this one did nothing, and one that failed before still did
@@ -263,6 +292,15 @@ export function ServerSection() {
     await read(true);
     stoppingSetups.set(context, null);
   };
+
+  // "Sign in" in the pane of a chat that a server runs. A dialog that is open stays: it can be a setup.
+  const askedMcp = useAskedMcp((s) => s.hostId);
+  useEffect(() => {
+    if (askedMcp === null || hosts === null) return;
+    mcpAskSeen();
+    const host = hosts.find((h) => h.id === askedMcp);
+    if (host) setDialog((was) => was ?? { kind: "setup", host, step: MCP_STEP });
+  }, [askedMcp, hosts]);
 
   const closeDialog = () => {
     setDialog(null);
@@ -324,6 +362,22 @@ export function ServerSection() {
                         {agentSummary(check.agents)} · {gatewaySummary(check.gateway)}
                       </div>
                     )}
+                    {connected && check.confinement && (
+                      <div
+                        className="text-[12px] text-[var(--text-muted)]"
+                        data-server-confinement={h.id}
+                      >
+                        {confinementSummary(check.confinement)}
+                      </div>
+                    )}
+                    {connected && check.python && (
+                      <div
+                        className="text-[12px] text-[var(--text-muted)]"
+                        data-server-python={h.id}
+                      >
+                        {pythonSummary(check.python)}
+                      </div>
+                    )}
                     {trouble && (
                       <div
                         role="status"
@@ -353,6 +407,22 @@ export function ServerSection() {
                           onClick={() => setDialog({ kind: "setup", host: h, step: AGENTS_STEP })}
                         >
                           Configure
+                        </button>
+                        <button
+                          type="button"
+                          className={LINK}
+                          data-server-git-open={h.id}
+                          onClick={() => setDialog({ kind: "setup", host: h, step: GIT_STEP })}
+                        >
+                          Git
+                        </button>
+                        <button
+                          type="button"
+                          className={LINK}
+                          data-server-mcp={h.id}
+                          onClick={() => setDialog({ kind: "setup", host: h, step: MCP_STEP })}
+                        >
+                          MCP servers…
                         </button>
                         <button
                           type="button"
@@ -427,6 +497,7 @@ export function ServerSection() {
                     />
                   </div>
                 </div>
+                {connected && <GitRow host={h} />}
                 <UpdateRow
                   host={h}
                   version={check?.version}
@@ -526,6 +597,7 @@ export function ServerSection() {
           </button>
         </div>
       ))}
+      <KeysLeft keys={keysLeft} onDismiss={dismissKeys} />
       {failedLate && (
         <div className="px-1" data-server-failed-late>
           {failedLate.context === undefined ? (

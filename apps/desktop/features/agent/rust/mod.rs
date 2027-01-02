@@ -85,6 +85,16 @@ impl<R: Runtime> ApprovalsPort for KeychainApprovals<R> {
         crate::secret_confirm::approve_always(store, dialog, &project_key(project), names)
     }
 
+    fn grant_secret(&self, project: &Path, name: &str) -> Result<(), String> {
+        let consumers = crate::features::live_secret_consumers(&self.0);
+        let consumer = consumers
+            .iter()
+            .find(|c| c.id == crate::secret_consumers::AGENT)
+            .ok_or("the agent cannot use secrets right now")?;
+        let store = self.store_or_refuse()?;
+        host_ports::grant_stored(store, &*self.dialog()?.0, consumer, project, name)
+    }
+
     fn shell_rules(&self, project: &Path) -> Vec<String> {
         Allowed(self.store()).shell_rules(project)
     }
@@ -124,6 +134,10 @@ pub(crate) fn sessions<R: Runtime>(app: &AppHandle<R>) -> Result<Arc<AgentSessio
     sessions_if_started(app).ok_or_else(|| AppError::FeatureUnavailable("agent".into()))
 }
 
+fn host_sessions(host: &dyn Host) -> Option<Arc<AgentSessions>> {
+    features::agent_sessions(&*host.features()?)
+}
+
 impl Feature for Agent {
     fn manifest_source(&self) -> &'static str {
         include_str!("../feature.json")
@@ -131,6 +145,31 @@ impl Feature for Agent {
 
     fn settings_source(&self) -> Option<&'static str> {
         Some(include_str!("../settings.schema.json"))
+    }
+
+    /// The secrets the open cards of a host's chats need: a paired desktop is asked for them.
+    fn pending_secret_names(&self, host: &dyn Host) -> Vec<String> {
+        host_sessions(host).map_or_else(Vec::new, |s| {
+            s.wanted_secrets().into_iter().map(|w| w.name).collect()
+        })
+    }
+
+    fn pending_secret_targets(
+        &self,
+        host: &dyn Host,
+        name: &str,
+    ) -> Vec<(String, String, Option<String>)> {
+        host_sessions(host).map_or_else(Vec::new, |s| {
+            s.wanted_secrets()
+                .into_iter()
+                .filter(|w| w.name == name)
+                .map(|w| (w.chat_id, w.card_id, Some(w.project)))
+                .collect()
+        })
+    }
+
+    fn answer_secret(&self, host: &dyn Host, name: &str) -> bool {
+        host_sessions(host).is_some_and(|s| s.secret_entered(name))
     }
 
     /// `project:archive` and `project:unarchive`, and the chat's temp storage tools (`temp.rs`).
@@ -310,9 +349,9 @@ fn install_desktop_ports<R: Runtime>(app: &AppHandle<R>, sessions: &AgentSession
 /// The chats a headless host runs itself, with the writer of their notes (`agent::host_chats`).
 fn start_host_chats(host: &dyn Host, sessions: Arc<AgentSessions>, scope: &FeatureScope) {
     let ports = sessions.ports();
-    ports.set_cards(Arc::new(host_ports::Cards));
     // before any chat: a model list or a hand-over's summary runs the agent's program too
     ports.set_credentials(Arc::new(host_ports::Credentials(host.clone_host())));
+    ports.set_mcp_servers(Arc::new(host_ports::McpServers(host.clone_host())));
     let chats = scope.manage(HostChats::new(
         host.clone_host(),
         crate::serve::SERVE_LABEL,

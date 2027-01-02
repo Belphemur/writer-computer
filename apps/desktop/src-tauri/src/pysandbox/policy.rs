@@ -31,8 +31,9 @@ pub enum Reads {
     /// home folder, no vault.
     Only(Vec<PathBuf>),
     /// The whole disk, read-only. For the install phase, which runs `uv` and no script of the
-    /// agent's: `uv` has to find the interpreter wherever the person put it.
-    Everything,
+    /// agent's: `uv` has to find the interpreter wherever the person put it. On a server, but for
+    /// the folders no agent may see (`Context::server`).
+    Everything { but: Vec<PathBuf> },
 }
 
 /// The size of a run's own `/tmp` under bubblewrap (ADR 2026-12-10, 3).
@@ -158,7 +159,7 @@ impl Policy {
     fn reads_roots(&self) -> impl Iterator<Item = &PathBuf> {
         match &self.reads {
             Reads::Only(roots) => roots.iter(),
-            Reads::Everything => [].iter(),
+            Reads::Everything { .. } => [].iter(),
         }
     }
 }
@@ -183,9 +184,17 @@ pub trait Sandbox: Send + Sync {
     fn check(&self) -> Result<(), String>;
     /// `program args` confined by `policy`. `Err`: a path the OS's rules cannot carry.
     fn wrap(&self, policy: &Policy, program: &Path, args: &[OsString]) -> Result<Wrapped, String>;
-    /// The best layer this sandbox can give the vault on this machine; [`Layer::Mounts`] when none.
-    fn layer(&self) -> Layer {
+    /// The best layer this sandbox can give the vault on this machine, tried in `scratch` (Writer's
+    /// own folder, where the layers are kept: a container's temp folder may be on a file system that
+    /// takes none); [`Layer::Mounts`] when none.
+    fn layer(&self, scratch: &Path) -> Layer {
+        let _ = scratch;
         Layer::Mounts
+    }
+    /// May an online script run under it? Not where it could not keep the script from this
+    /// machine's own services ([`script_with_network`]).
+    fn online(&self) -> bool {
+        true
     }
     /// Would this very overlay mount (these folders on these file systems)? Tried before the run
     /// that needs it, so a failure there is a run on the mounts, not a failed run.
@@ -332,7 +341,8 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
     // folder is one of them and may hide a hard link)
     let mut hiding = String::new();
     match &policy.reads {
-        Reads::Everything => {
+        // (`but` is a server's in its container, never macOS')
+        Reads::Everything { .. } => {
             // an install: everything works except writing outside the listed folders
             p.push_str("(allow default)\n(deny file-write*)\n");
             p.push_str("(allow file-write* (literal \"/dev/null\") (literal \"/dev/dtracehelper\") (subpath \"/dev/fd\"))\n");
@@ -517,7 +527,7 @@ fn sbpl(policy: &Policy) -> Result<(String, Vec<(String, String)>), String> {
 }
 
 impl Sandbox for SandboxExec {
-    fn layer(&self) -> Layer {
+    fn layer(&self, _: &Path) -> Layer {
         if cfg!(target_os = "macos") {
             Layer::Clone
         } else {
@@ -631,7 +641,7 @@ fn needs_unix_socket_filter(policy: &Policy) -> Result<bool, String> {
     if policy.grants.iter().all(|g| g.reach) {
         // an online script run shares the host network (`--share-net`), so abstract unix sockets
         // would reach the host's agents even with no folder granted: refuse them too. An install
-        // (`Reads::Everything`, run by `uv` alone) needs none.
+        // ([`Reads::Everything`], run by `uv` alone) needs none.
         return Ok(policy.network && matches!(policy.reads, Reads::Only(_)));
     }
     super::grants::check_socket_mix(&policy.grants).map_err(String::from)?;
@@ -640,8 +650,8 @@ fn needs_unix_socket_filter(policy: &Policy) -> Result<bool, String> {
 
 /// Does this bubblewrap (and kernel) give an unprivileged overlay? One trivial run, made once per
 /// session by the caller: `--overlay` needs bubblewrap 0.11 and overlayfs in a user namespace.
-fn overlay_works(tool: &Path) -> bool {
-    let base = std::env::temp_dir().join(format!(
+fn overlay_works(tool: &Path, scratch: &Path) -> bool {
+    let base = scratch.join(format!(
         "writer-overlay-probe-{}",
         uuid::Uuid::new_v4().simple()
     ));
@@ -689,7 +699,18 @@ fn bwrap_args_with(policy: &Policy, sized: bool) -> Result<Vec<OsString>, String
     }
     push(&["--cap-drop", "ALL"]);
     match &policy.reads {
-        Reads::Everything => push(&["--ro-bind", "/", "/"]),
+        Reads::Everything { but } => {
+            push(&["--ro-bind", "/", "/"]);
+            // before the writable folders below, which may be in one of them
+            for (path, dir) in crate::agent_confinement::here(but) {
+                let path = text(&path)?;
+                if dir {
+                    push(&["--tmpfs", path]);
+                } else {
+                    push(&["--ro-bind", "/dev/null", path]);
+                }
+            }
+        }
         Reads::Only(roots) => {
             for path in BWRAP_SYSTEM
                 .iter()
@@ -867,9 +888,9 @@ impl Sandbox for Bubblewrap {
         })
     }
 
-    fn layer(&self) -> Layer {
+    fn layer(&self, scratch: &Path) -> Layer {
         static OVERLAY: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *OVERLAY.get_or_init(|| overlay_works(&self.tool)) {
+        if *OVERLAY.get_or_init(|| overlay_works(&self.tool, scratch)) {
             Layer::Overlay
         } else {
             Layer::Mounts
@@ -879,19 +900,22 @@ impl Sandbox for Bubblewrap {
     fn check(&self) -> Result<(), String> {
         let mut cmd = Command::new(&self.tool);
         crate::host_env::apply(&mut cmd);
+        // with a `/proc` of its own, as every run has: a container that lets it make namespaces and
+        // still masks `/proc` refuses that mount
         cmd.args([
             "--unshare-all",
             "--die-with-parent",
             "--ro-bind",
             "/",
             "/",
+            "--proc",
+            "/proc",
             "/bin/sh",
             "-c",
             ":",
         ]);
-        probe(cmd).map_err(|why| {
-            format!("bwrap cannot start here ({why}); unprivileged user namespaces may be disabled")
-        })
+        // its own words, which say what is missing (`mode::Place::explain`)
+        probe(cmd)
     }
 
     fn wrap(&self, policy: &Policy, program: &Path, args: &[OsString]) -> Result<Wrapped, String> {
@@ -920,7 +944,7 @@ pub struct Landlock;
 
 impl Sandbox for Landlock {
     fn name(&self) -> &'static str {
-        "landlock"
+        ll::NAME
     }
 
     fn check(&self) -> Result<(), String> {
@@ -928,6 +952,10 @@ impl Sandbox for Landlock {
     }
 
     fn can_hide(&self) -> bool {
+        false
+    }
+
+    fn online(&self) -> bool {
         false
     }
 
@@ -975,30 +1003,44 @@ pub fn install_hint(os: crate::platform::Os) -> &'static str {
     match os {
         crate::platform::Os::MacOs => "sandbox-exec ships with macOS",
         crate::platform::Os::Linux => {
-            "install bubblewrap (apt install bubblewrap, dnf install bubblewrap)"
+            "install bubblewrap (apt install bubblewrap, dnf install bubblewrap) and allow unprivileged user namespaces"
         }
     }
 }
 
-/// The first of `candidates` that works here; when none does, every reason, so the error tells
-/// the person what each one lacked.
-pub fn pick(candidates: Vec<Box<dyn Sandbox>>) -> Result<Box<dyn Sandbox>, Error> {
-    let mut why = Vec::new();
+/// The first of `candidates` that works here, and what each one before it said.
+pub(super) fn first_working(candidates: Vec<Box<dyn Sandbox>>) -> Picked {
+    let mut failed = Vec::new();
     for c in candidates {
         match c.check() {
-            Ok(()) => return Ok(c),
-            Err(reason) => why.push(format!("{}: {reason}", c.name())),
+            Ok(()) => return (Some(c), failed),
+            Err(why) => failed.push((c.name(), why)),
         }
     }
-    Err(Error::NoSandbox(why.join("; ")))
+    (None, failed)
 }
 
-/// This machine's sandbox, checked: macOS `sandbox-exec`; Linux `bwrap`, else Landlock. `Err`
-/// when there is none, and then nothing runs.
-pub fn host(
+/// What [`first_working`] finds.
+pub(super) type Picked = (Option<Box<dyn Sandbox>>, Vec<(&'static str, String)>);
+
+/// [`first_working`]; when none does, every reason, so the error tells the person what each one
+/// lacked.
+pub fn pick(candidates: Vec<Box<dyn Sandbox>>) -> Result<Box<dyn Sandbox>, Error> {
+    let (found, failed) = first_working(candidates);
+    found.ok_or_else(|| {
+        let why: Vec<String> = failed
+            .iter()
+            .map(|(n, why)| format!("{n}: {why}"))
+            .collect();
+        Error::NoSandbox(why.join("; "))
+    })
+}
+
+/// What this machine may have, best first: macOS `sandbox-exec`; Linux `bwrap`, else Landlock.
+pub(super) fn candidates(
     os: crate::platform::Os,
     find: &dyn Fn(&str) -> Option<PathBuf>,
-) -> Result<Box<dyn Sandbox>, Error> {
+) -> Vec<Box<dyn Sandbox>> {
     let mut candidates: Vec<Box<dyn Sandbox>> = Vec::new();
     match os {
         crate::platform::Os::MacOs => candidates.push(Box::new(SandboxExec {
@@ -1011,7 +1053,16 @@ pub fn host(
             candidates.push(Box::new(Landlock));
         }
     }
-    pick(candidates).map_err(|e| match (os, e) {
+    candidates
+}
+
+/// This machine's sandbox, checked: the first of its [`candidates`] that works. `Err` when there is
+/// none, and then nothing runs.
+pub fn host(
+    os: crate::platform::Os,
+    find: &dyn Fn(&str) -> Option<PathBuf>,
+) -> Result<Box<dyn Sandbox>, Error> {
+    pick(candidates(os, find)).map_err(|e| match (os, e) {
         (crate::platform::Os::Linux, Error::NoSandbox(why)) => {
             Error::NoSandbox(format!("{}; {why}", install_hint(os)))
         }
@@ -1103,7 +1154,7 @@ mod tests {
         assert!(on.contains("(deny network-outbound (remote ip \"localhost:*\"))"));
         assert!(!on.contains("remote unix-socket"));
         let install = Policy {
-            reads: Reads::Everything,
+            reads: Reads::Everything { but: Vec::new() },
             writes: vec!["/cache".into()],
             grants: vec![],
             network: true,
@@ -1206,11 +1257,44 @@ mod tests {
             .join(" ")
             .contains("--ro-bind-try /etc/resolv.conf /etc/resolv.conf"));
         let everything = Policy {
-            reads: Reads::Everything,
+            reads: Reads::Everything { but: Vec::new() },
             ..run_policy(false)
         };
         let a = strings(bwrap_args(&everything).unwrap()).join(" ");
         assert!(a.contains("--ro-bind / /") && !a.contains("--remount-ro"));
+    }
+
+    /// A server's own folders are not there for an install either, but for the ones it writes, which
+    /// are in one of them.
+    #[test]
+    fn an_install_on_a_server_does_not_see_what_is_kept_from_the_agents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let (data, phrase) = (root.join("writer"), root.join("phrase"));
+        let cache = data.join("python/cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(&phrase, "x").unwrap();
+        let install = Policy {
+            writes: vec![cache.clone()],
+            cwd: cache.clone(),
+            ..Policy::new(
+                Reads::Everything {
+                    but: vec![data.clone(), phrase.clone(), root.join("not-there")],
+                },
+                cache.clone(),
+            )
+        };
+        let a = strings(bwrap_args(&install).unwrap()).join(" ");
+        let at = |part: String| a.find(&part).unwrap_or_else(|| panic!("{part}: {a}"));
+        let hidden = at(format!("--tmpfs {}", data.display()));
+        at(format!("--ro-bind /dev/null {}", phrase.display()));
+        assert!(hidden < at(format!("--bind {}", cache.display())));
+        assert!(!a.contains("not-there"));
+        let plan = ll::Plan::from_policy(&install);
+        for kept in [&data, &phrase] {
+            assert!(!plan.read.iter().any(|open| kept.starts_with(open)));
+        }
+        assert!(plan.read.contains(&PathBuf::from("/usr")) && plan.read_write.contains(&cache));
     }
 
     #[test]

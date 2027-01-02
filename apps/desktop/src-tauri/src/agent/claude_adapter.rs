@@ -6,6 +6,7 @@
 //! test (`boundary_tests.rs`) exempts exactly these three. Tauri-free, pure. The tier helpers
 //! (`tier_model`) and the launch resolution stay in `subagents.rs`, which names no tool.
 
+use super::mcp_servers::{GivenServer, Marks, McpTransport, ServersLaunch};
 use super::mcp_wiring::{Launch, ToolsAdapter, WriterServer};
 use super::roles::{
     backend_name, delegation_sentence, leak_read_tools, offered_roles, role_prompt_on,
@@ -15,10 +16,11 @@ use super::skills::{native_refusals, DiskSkill, Refusals};
 use super::skills_wiring::{SkillsAdapter, SkillsLaunch};
 use super::subagents::role_model;
 use super::tool_route::Route;
-use super::tool_table::{Role, ToolTable};
+use super::tool_table::{Kind, Role, ToolTable};
 use crate::cli::mcp::ToolSpec;
 use crate::managed_skills::{Bundle, UserSkills, PLUGIN_NAME, USER_PLUGIN_NAME};
 use serde_json::{json, Map, Value};
+use std::path::Path;
 use std::sync::OnceLock;
 
 /// The adapter for the `claude` CLI.
@@ -32,6 +34,28 @@ fn table() -> &'static ToolTable {
         ToolTable::parse(include_str!("../../../shared/agent-tools/claude.json"))
             .expect("shared/agent-tools/claude.json is a tool table")
     })
+}
+
+impl ClaudeAdapter {
+    /// The rule that would allow this call, as a suggestion in the CLI's shape, for a hook, which gets
+    /// none: a page's host, a file by its whole path, else the tool. A rule of the user in another
+    /// shape (a folder relative to the project, a skill's name) is not recognised by it.
+    pub fn rule_for(&self, tool: &str, input: &Value, cwd: &Path) -> Value {
+        let of = table().primary_arg(tool, input);
+        let content = match table().kind(tool) {
+            Kind::Fetch => of
+                .and_then(|u| url::Url::parse(u).ok())
+                .and_then(|u| Some(format!("domain:{}", u.host_str()?))),
+            // `//` starts an absolute path in the CLI's rules
+            Kind::Read | Kind::Edit => of.map(|p| format!("/{}", cwd.join(p).display())),
+            _ => None,
+        };
+        let mut rule = json!({ "toolName": tool });
+        if let Some(content) = content {
+            rule["ruleContent"] = json!(content);
+        }
+        json!({"type": "addRules", "behavior": "allow", "rules": [rule]})
+    }
 }
 
 /// The tool names behind the capabilities of a role, read off the table's roles (no name is
@@ -88,6 +112,28 @@ impl ToolsAdapter for ClaudeAdapter {
         Launch::InBand
     }
 
+    fn sign_in_has_values(&self) -> bool {
+        true
+    }
+
+    /// `--mcp-config <file>`: the servers are added to those the CLI has (probed with 2.1.358,
+    /// `fixtures/k-k08-mcp-config-env.json`, as is where it fills `${NAME}` in).
+    fn launch_servers(&self, servers: &[GivenServer], file: &Path) -> Option<ServersLaunch> {
+        let entries: Map<String, Value> = servers
+            .iter()
+            .map(|s| (s.def.name.clone(), server_entry(s)))
+            .collect();
+        Some(ServersLaunch {
+            text: serde_json::to_string_pretty(&json!({ "mcpServers": entries })).ok()? + "\n",
+            args: vec!["--mcp-config".into(), file.to_str()?.into()],
+        })
+    }
+
+    /// `${NAME}` and `${NAME:-default}`.
+    fn reference_marks(&self) -> Marks {
+        &["${"]
+    }
+
     fn read_rules(&self, tools: &[ToolSpec]) -> Vec<String> {
         tools
             .iter()
@@ -95,6 +141,55 @@ impl ToolsAdapter for ClaudeAdapter {
             .map(|t| self.tool_name(t))
             .collect()
     }
+}
+
+/// A server as `--mcp-config` takes it, its values as `${NAME}`.
+fn server_entry(server: &GivenServer) -> Value {
+    let reference = |var: &str| format!("${{{var}}}");
+    let def = &server.def;
+    let kind = match def.transport {
+        McpTransport::Stdio => {
+            return json!({
+                "type": "stdio",
+                "command": def.command,
+                "args": server.args(reference),
+                "env": server.env(reference),
+            })
+        }
+        McpTransport::Http => "http",
+        McpTransport::Sse => "sse",
+    };
+    let mut entry = json!({
+        "type": kind,
+        "url": server.url(reference),
+        "headers": server.headers(reference),
+    });
+    let options = def.oauth.as_ref();
+    let oauth: Map<String, Value> = [
+        (
+            "clientId",
+            options.and_then(|o| o.client_id.clone().map(Value::from)),
+        ),
+        (
+            "callbackPort",
+            options.and_then(|o| o.callback_port.map(Value::from)),
+        ),
+        (
+            "scopes",
+            options.and_then(|o| o.scope.clone().map(Value::from)),
+        ),
+        (
+            "authServerMetadataUrl",
+            options.and_then(|o| o.metadata_url.clone().map(Value::from)),
+        ),
+    ]
+    .into_iter()
+    .filter_map(|(key, value)| Some((key.to_string(), value?)))
+    .collect();
+    if !oauth.is_empty() {
+        entry["oauth"] = Value::Object(oauth);
+    }
+    entry
 }
 
 /// The `mcp__writer__*` names of every command the registry marks as a read (the same rules that
@@ -144,6 +239,24 @@ impl ClaudeAdapter {
     /// The `--disallowedTools` rule that refuses the skill `name`.
     pub fn deny_skill(name: &str) -> String {
         format!("Skill({name})")
+    }
+
+    /// The `--disallowedTools` rules that keep Claude's file tools out of `protected` (absolute): a
+    /// `Read` rule holds for every tool that reads, lists or searches, an `Edit` rule for every one
+    /// that changes a file (the CLI's own families, so a tool added to one is covered), and both are
+    /// checked against a link's target too. `//` starts an absolute path.
+    pub fn deny_files(protected: &[std::path::PathBuf]) -> Vec<String> {
+        let table = ClaudeAdapter.tool_table();
+        let families = [Role::Read, Role::Replace].map(|r| table.name_of(r).unwrap_or_default());
+        protected
+            .iter()
+            .filter_map(|p| p.to_str())
+            .flat_map(|p| {
+                let p = p.trim_end_matches('/');
+                families.map(|tool| [format!("{tool}(/{p})"), format!("{tool}(/{p}/**)")])
+            })
+            .flatten()
+            .collect()
     }
 }
 
@@ -212,6 +325,22 @@ impl RoleAdapter for ClaudeAdapter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_rule_of_a_call_is_the_one_the_cli_would_save() {
+        let rule = |tool: &str, input: Value| {
+            ClaudeAdapter.rule_for(tool, &input, Path::new("/v"))["rules"][0].clone()
+        };
+        let web = |url: &str| rule("WebFetch", json!({"url": url}))["ruleContent"].clone();
+        assert_eq!(web("https://Docs.A.test:8443/x?y"), "domain:docs.a.test");
+        assert_eq!(web("https://a.test@b.test/"), "domain:b.test");
+        assert_eq!(web("not a url"), Value::Null);
+        let read = |path: &str| rule("Read", json!({"file_path": path}))["ruleContent"].clone();
+        assert_eq!(read("/data/a.md"), "//data/a.md");
+        assert_eq!(read("notes/a.md"), "//v/notes/a.md");
+        let other = rule("mcp__notes__find", json!({"path": "a.md"}));
+        assert_eq!(other, json!({"toolName": "mcp__notes__find"}));
+    }
     use crate::cli::mcp;
 
     #[test]

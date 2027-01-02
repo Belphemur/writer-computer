@@ -1175,8 +1175,14 @@ export const canSteer = (chat: Chat): boolean =>
   chat.state === "running" || chat.state === "awaiting-permission";
 
 /** Stop has something to stop: a turn is busy, or a run of the chat goes on after it (a late run
- *  the call handed to Writer; `runs-in-flight`, from the session). */
-export const canStop = (chat: Chat): boolean => isBusy(chat) || (chat.runsInFlight ?? 0) > 0;
+ *  the call handed to Writer; `runs-in-flight`, from the session). `cardWaits`: a card of a followed
+ *  chat waits, which can outlive its turn (`selectRemoteWaits`). */
+export const canStop = (chat: Chat, cardWaits = false): boolean =>
+  cardWaits ||
+  isBusy(chat) ||
+  (chat.runsInFlight ?? 0) > 0 ||
+  // a followed chat has no session here: its transcript says that its host is in a turn
+  (chat.remoteFollowing === true && isRunning(chat.turns[chat.turns.length - 1]));
 
 export const isBusy = (chat: Chat): boolean =>
   chat.state === "running" ||
@@ -1202,8 +1208,22 @@ export const takesNoMessage = (chat: Chat): boolean =>
   chat.state === "cancelling" ||
   chat.state === "reconnecting";
 
-export const isComposerDisabled = (chat: Chat): boolean =>
-  takesNoMessage(chat) ||
-  (chat.state === "error" &&
-    chat.error !== null &&
-    (BLOCKING_ERROR_KINDS as readonly string[]).includes(chat.error.kind));
+/** Sending again cannot work until the user fixes something. */
+const isBlocked = (chat: Chat): boolean =>
+  chat.state === "error" &&
+  chat.error !== null &&
+  (BLOCKING_ERROR_KINDS as readonly string[]).includes(chat.error.kind);
+
+/** The chat is another device's, followed live, and that device takes messages from here. */
+export const takesRemoteMessage = (chat: Chat): boolean =>
+  chat.ownershipRefused === true &&
+  chat.remoteFollowing === true &&
+  chat.remoteInfo?.state === "remote-online" &&
+  chat.remoteTakes !== undefined &&
+  !chat.remoteTakes.noMessages &&
+  chat.remotePending === undefined;
+
+export const isComposerDisabled = (chat: Chat): boolean => {
+  if (chat.ownershipRefused) return !takesRemoteMessage(chat);
+  return takesNoMessage(chat) || isBlocked(chat);
+};

@@ -17,7 +17,6 @@ use super::events::AgentPermissionMode;
 use super::mcp_wiring::ToolsAdapter;
 use super::project_context::SpawnSources;
 use super::roles::Rendered;
-use super::session::SessionOrigin;
 use super::shell_gate::{GateSource, NoGateData};
 use super::skills_wiring::SkillsAdapter;
 use super::tool_route::Route;
@@ -389,6 +388,12 @@ pub trait SettingsPort: Send + Sync {
     fn number(&self, _label: &str, _key: &str) -> Option<f64> {
         None
     }
+
+    /// The models of `backend` last heard of (`model_cache`), empty when none are known: what a
+    /// message with files is checked against. Reads a file; the program is never run.
+    fn known_models(&self, _backend: &str) -> Vec<super::backend::AgentModel> {
+        Vec::new()
+    }
 }
 
 /// Default [`SettingsPort`]: every list is empty.
@@ -506,40 +511,6 @@ pub struct NoChats;
 
 impl ChatPort for NoChats {}
 
-/// What a card asks the user.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CardKind {
-    /// To run a script that uses the network, a secret or a folder of the home.
-    Run,
-    /// To store secrets.
-    Secret,
-    /// What a feature raised with a card of its own: a skill's create, update or run.
-    Review,
-}
-
-/// A card about to be opened in a chat.
-#[derive(Debug, Clone, Copy)]
-pub struct CardAsk<'a> {
-    pub chat_id: &'a str,
-    pub origin: SessionOrigin,
-    pub kind: CardKind,
-}
-
-/// Who shows the cards of these chats and brings the user's answer. The session asks it at the one
-/// step where a card is opened and its answer awaited, after every approval already given: the
-/// desktop's pane shows them all (the default), and a headless host says what it cannot show.
-pub trait CardsPort: Send + Sync {
-    /// `Err`: nobody can answer this card, so it is not opened and the call ends with these words.
-    /// Asked under the session's lock: a memory lookup, never IO and never a call into the session.
-    fn open(&self, card: &CardAsk<'_>) -> Result<(), &'static str> {
-        let _ = card;
-        Ok(())
-    }
-}
-
-struct PaneCards;
-impl CardsPort for PaneCards {}
-
 /// The user's "Always allow" for a tool call that uses stored secrets, kept per secret and per
 /// project in the secrets store (the Keychain; never in a file the agent could write). Blocking:
 /// the runner calls it outside its session lock. A store that cannot be read or written answers
@@ -579,9 +550,23 @@ pub trait ApprovalsPort: Send + Sync {
     fn confirm_shell_chat(&self, _rules: &[String]) -> Result<(), String> {
         Err(crate::secret_confirm::UNAVAILABLE.into())
     }
+    /// "Grant" on a request for a secret that is stored: the agent may use `name` in `project`.
+    fn grant_secret(&self, _project: &Path, _name: &str) -> Result<(), String> {
+        Err(crate::secret_confirm::UNAVAILABLE.into())
+    }
     /// Saves the rules the user ticked on a shell card (confirmed in the native dialog first); an
     /// error leaves the card open.
     fn allow_shell(&self, _project: &Path, _rules: &[String]) -> Result<(), String> {
+        Err(crate::secret_confirm::UNAVAILABLE.into())
+    }
+    /// The saved rules of `project` for every tool but the shell, where Writer keeps them: a server,
+    /// whose agents can write what their backend would keep them in. `None`: the backend keeps them
+    /// (the desktop). A store that cannot be read has none, so a call asks.
+    fn tool_rules(&self, _project: &Path) -> Option<Vec<String>> {
+        None
+    }
+    /// Saves the rules a card of another tool showed; asked only where [`Self::tool_rules`] answers.
+    fn allow_tools(&self, _project: &Path, _rules: &[String]) -> Result<(), String> {
         Err(crate::secret_confirm::UNAVAILABLE.into())
     }
 }
@@ -589,9 +574,33 @@ pub trait ApprovalsPort: Send + Sync {
 struct NoApprovals;
 impl ApprovalsPort for NoApprovals {}
 
+/// The MCP servers a paired desktop gave this server (`mcp_servers`), as the process of one chat is
+/// started with them: read at each start, so a list sent since counts. Blocking.
+pub trait McpServersPort: Send + Sync {
+    /// The launch for `backend`'s servers that are `on`; `None`: there are none, or the backend takes
+    /// none at the start of a process.
+    fn launch(
+        &self,
+        _backend: &super::backend::Backend,
+        _on: &dyn Fn(&str) -> bool,
+    ) -> Result<Option<GivenServers>, NotGiven> {
+        Ok(None)
+    }
+}
+
+/// How a process is handed its servers, and the variables with their values, for that process only.
+pub type GivenServers = (super::mcp_wiring::Launch, Vec<(String, String)>);
+
+/// There are servers, and they cannot be handed to a process: their file could not be written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotGiven;
+
+/// Default [`McpServersPort`]: the desktop's, whose programs have the user's own servers.
+struct OwnServers;
+impl McpServersPort for OwnServers {}
+
 /// The installed ports. Managed by `AgentSessions`; cheap to clone the `Arc`s out of.
 pub struct AgentPorts {
-    cards: RwLock<Arc<dyn CardsPort>>,
     approvals: RwLock<Arc<dyn ApprovalsPort>>,
     project: RwLock<Arc<dyn ProjectPort>>,
     chats: RwLock<Arc<dyn ChatPort>>,
@@ -600,12 +609,12 @@ pub struct AgentPorts {
     shell_gate: RwLock<Arc<dyn GateSource>>,
     app_link: RwLock<Arc<dyn AppLinkPort>>,
     credentials: RwLock<Arc<dyn CredentialsPort>>,
+    mcp_servers: RwLock<Arc<dyn McpServersPort>>,
 }
 
 impl Default for AgentPorts {
     fn default() -> Self {
         Self {
-            cards: RwLock::new(Arc::new(PaneCards)),
             approvals: RwLock::new(Arc::new(NoApprovals)),
             project: RwLock::new(Arc::new(DefaultProject)),
             chats: RwLock::new(Arc::new(NoChats)),
@@ -614,6 +623,7 @@ impl Default for AgentPorts {
             shell_gate: RwLock::new(Arc::new(NoGateData)),
             app_link: RwLock::new(Arc::new(NoApp)),
             credentials: RwLock::new(Arc::new(NoCredentials)),
+            mcp_servers: RwLock::new(Arc::new(OwnServers)),
         }
     }
 }
@@ -642,14 +652,6 @@ impl AgentPorts {
 
     pub fn set_shell_gate(&self, source: Arc<dyn GateSource>) {
         *self.shell_gate.write() = source;
-    }
-
-    pub fn cards(&self) -> Arc<dyn CardsPort> {
-        Arc::clone(&self.cards.read())
-    }
-
-    pub fn set_cards(&self, port: Arc<dyn CardsPort>) {
-        *self.cards.write() = port;
     }
 
     pub fn approvals(&self) -> Arc<dyn ApprovalsPort> {
@@ -692,6 +694,14 @@ impl AgentPorts {
 
     pub fn set_credentials(&self, port: Arc<dyn CredentialsPort>) {
         *self.credentials.write() = port;
+    }
+
+    pub fn mcp_servers(&self) -> Arc<dyn McpServersPort> {
+        Arc::clone(&self.mcp_servers.read())
+    }
+
+    pub fn set_mcp_servers(&self, port: Arc<dyn McpServersPort>) {
+        *self.mcp_servers.write() = port;
     }
 }
 

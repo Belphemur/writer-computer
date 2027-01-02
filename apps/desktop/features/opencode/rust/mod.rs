@@ -34,6 +34,8 @@ mod commands;
 pub mod config;
 pub mod driver;
 pub mod in_force;
+pub mod mcp_servers;
+pub mod mcp_signin;
 pub mod models;
 pub mod modes;
 pub mod opencode_api;

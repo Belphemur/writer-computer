@@ -4,8 +4,10 @@
 //! The decision is `agent::shell_gate::decide`, the one both backends use; this reads the same
 //! facts the app does (`agent::gate_source`) from the disk and the global settings, so the plugin
 //! only copies the answer. In a child of a headless host those facts are the host's, as it published
-//! them (`settings_snapshot`), under the policy of the host's chats: the same answer the host gives
-//! when the backend asks it about the command. Not a tool of the agent (`mcp::EXCLUDED`), and it writes nothing.
+//! them (`settings_snapshot`), under what holds in every mode of the host's chats: what is refused in
+//! auto (the mode is not known here). Whether a command that is not refused needs an approval is the
+//! host's answer, which the plugin of a server has the backend ask for every command, whatever rule
+//! is saved (`ASKS_SHELL` in its `server.js`). Not a tool of the agent (`mcp::EXCLUDED`), and it writes nothing.
 
 use super::args::Args;
 use super::registry::CommandSpec;
@@ -13,7 +15,7 @@ use super::{CliError, Ctx};
 use crate::agent::gate_source::DiskGateSource;
 use crate::agent::session::SessionOrigin;
 use crate::agent::shell_gate::{GateSource, OriginGateSource, ShellGate};
-use crate::settings_snapshot::HostFacts;
+use crate::agent_confinement::Confinement;
 use crate::spawn_identity::SpawnIdentity;
 use std::sync::Arc;
 
@@ -51,19 +53,19 @@ fn gate(ctx: &Ctx, args: &Args) -> Result<ShellGate, CliError> {
         .map(|dir| {
             crate::features::agent_guidance(dir, &super::mcp::mcp_finder(ctx.env), ctx.env.host)
         })
-        .unwrap_or_default()
-        .for_agent(ctx.env.cut_off());
+        .unwrap_or_default();
     let source: Arc<dyn GateSource> = match crate::settings_snapshot::host() {
         None => Arc::new(DiskGateSource {
             data_dir,
             host_identity: None,
-            protect_data_dir: false,
+            protected: Vec::new(),
         }),
         Some(host) => {
-            let HostFacts {
-                data_dir, own_user, ..
-            } = host.map_err(CliError::Fail)?;
-            let identity = own_user.then(|| SpawnIdentity::for_host_data_dir(&data_dir));
+            let host = host.map_err(CliError::Fail)?;
+            let data_dir = host.data_dir.clone();
+            let identity = host.agents.map(|agents| {
+                SpawnIdentity::new(&data_dir, &agents, host.protected, Confinement::None)
+            });
             Arc::new(OriginGateSource {
                 inner: Arc::new(DiskGateSource::of_the_host(identity, data_dir)),
                 // every chat of a host has the one policy, whoever writes in it
@@ -71,13 +73,7 @@ fn gate(ctx: &Ctx, args: &Args) -> Result<ShellGate, CliError> {
             })
         }
     };
-    Ok(ShellGate::for_agent(
-        source,
-        root,
-        cwd,
-        &guidance,
-        ctx.env.cut_off(),
-    ))
+    Ok(ShellGate::for_agent(source, root, cwd, &guidance).in_auto(true))
 }
 
 #[cfg(test)]
@@ -116,37 +112,6 @@ mod tests {
         let out = execute(&argv, &root, &env);
         assert_eq!(out.code, 0, "{}", out.stderr);
         serde_json::from_str(&out.stdout).unwrap()
-    }
-
-    /// An agent with no `skill_run` is not sent to it: a skill's script is a command like any other.
-    #[test]
-    fn without_the_skill_tool_a_script_is_not_sent_to_it() {
-        use super::{DiskGateSource, ShellGate};
-        let vault = tempfile::tempdir().unwrap();
-        let skill = vault.path().join(".agents/skills/x");
-        std::fs::create_dir_all(skill.join("scripts")).unwrap();
-        let text = "---\nname: x\ndescription: Does x.\n---\nRun it.\n";
-        std::fs::write(skill.join("SKILL.md"), text).unwrap();
-        std::fs::write(skill.join("scripts/run.py"), "print(1)\n").unwrap();
-        let root = vault.path().canonicalize().unwrap();
-        for gone in [false, true] {
-            let source = DiskGateSource {
-                data_dir: None,
-                host_identity: None,
-                protect_data_dir: false,
-            };
-            let gate = ShellGate::for_agent(
-                std::sync::Arc::new(source),
-                root.clone(),
-                root.clone(),
-                &Default::default(),
-                gone,
-            );
-            let answer = gate
-                .decide("python3 .agents/skills/x/scripts/run.py")
-                .to_json();
-            assert_eq!(answer.contains("skill_run"), !gone, "{answer}");
-        }
     }
 
     /// OpenCode's plugin passes the session directory: a relative script is the skill's script

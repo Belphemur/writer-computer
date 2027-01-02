@@ -1,14 +1,10 @@
 //! Message rendering, splitting and cards (SPECs/server-mode-spec.md §6.6–§6.7). Pure: no IO.
 
-use crate::agent::events::Question;
-use serde_json::Value;
+use crate::agent::files::FileKind;
 
 /// The Matrix message size bound: messages over this are split at paragraph then line boundaries
 /// (16 KiB, safe under Matrix's 64 KiB event limit after encryption/base64 overhead).
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024;
-/// The approval card cap in characters. Shell commands are never truncated; over this they are
-/// auto-denied with [`TOO_LONG_SHELL`].
-pub const APPROVAL_CARD_MAX_CHARS: usize = 8_000;
 /// The Changes block lists at most this many `+a −b path` lines.
 pub const CHANGES_LIST_MAX: usize = 10;
 /// The fenced diff excerpt shows this many lines; the rest is counted.
@@ -219,11 +215,10 @@ fn fits_event_budget(text: &str) -> bool {
     estimated_event_bytes(text) <= MATRIX_EVENT_BUDGET
 }
 
-pub const TOO_LONG_SHELL: &str = "Too long to approve from chat — run it on the desktop";
-pub const TRUNCATED_CARD: &str = "truncated — deny or use the desktop";
-pub const TRUNCATED_QUESTION: &str = "\n… (truncated)";
-pub const APPROVAL_ALLOW: &str = "✅";
-pub const APPROVAL_DENY: &str = "❌";
+/// Whether `text` can be sent as one message.
+pub fn fits_message(text: &str) -> bool {
+    text.len() <= MAX_MESSAGE_BYTES && fits_event_budget(text)
+}
 
 /// One changed path of a turn, as the changes block shows it (never the file's contents).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,21 +273,50 @@ fn plural(count: usize, word: &str) -> String {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ApprovalCard {
-    /// Messages sent before the card: the full request, when it does not fit the card.
-    pub lead: Vec<String>,
-    pub body: String,
-    /// Can a verified reaction allow it? Truncated cards can only be denied.
-    pub approvable: bool,
-    pub truncated: bool,
+/// What a room calls a file of this kind.
+pub fn file_word(kind: FileKind) -> &'static str {
+    match kind {
+        FileKind::Image => "picture",
+        FileKind::Document => "PDF",
+    }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ApprovalOutcome {
-    Card(ApprovalCard),
-    /// A shell command over the cap: auto-deny, no approvable card; the bot posts this line.
-    TooLongShell,
+const REST_IN_NOTE: &str = "The rest is in the chat's note.";
+
+/// A message that was written to the chat on a desktop, for who reads the room: how many files came
+/// with it, and its text. One message of the room: of a longer text it has the beginning.
+pub fn from_desktop(text: &str, files: &[FileKind]) -> String {
+    let counted: Vec<String> = [FileKind::Image, FileKind::Document]
+        .into_iter()
+        .map(|kind| (kind, files.iter().filter(|f| **f == kind).count()))
+        .filter(|(_, count)| *count > 0)
+        .map(|(kind, count)| format!("{count} {}", plural(count, file_word(kind))))
+        .collect();
+    let counted = match counted.join(", ") {
+        none if none.is_empty() => none,
+        counted => format!(" ({counted})"),
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return format!("From the desktop{counted}");
+    }
+    // the count goes first and the text is a paragraph: it can begin with a list or a fence, and
+    // leave a fence open
+    let lead = format!("From the desktop{counted}:\n\n");
+    let whole = format!("{lead}{text}");
+    if fits_message(&whole) {
+        return whole;
+    }
+    let mut budget = MAX_MESSAGE_BYTES - lead.len() - REST_IN_NOTE.len() - 2;
+    loop {
+        // a cut closes the fence it falls in
+        let first = split_bodies(text, budget).swap_remove(0);
+        let cut = format!("{lead}{}\n\n{REST_IN_NOTE}", first.trim_end());
+        if fits_message(&cut) {
+            return cut;
+        }
+        budget = budget * 3 / 4;
+    }
 }
 
 /// Cut `s` to at most `max_bytes` UTF-8 bytes, appending `…` when anything was dropped.
@@ -312,185 +336,11 @@ fn truncate_bytes(s: &str, max_bytes: usize) -> String {
     format!("{}{ellipsis}", &s[..end])
 }
 
-/// The approval card for a permission request. Tool and description are escaped Markdown and
-/// the description is labelled as the agent's words; arguments sit in a fence longer than any
-/// backtick run inside them. Shell tools are never truncated (over the cap is auto-denied). For
-/// other tools over the cap the full request goes ahead of a short card (`lead`), so nothing
-/// hidden is ever approved; one that is too long even for that shows a bounded head marked
-/// truncated and takes no approve reaction.
-/// Every card fits one Matrix event (`MATRIX_EVENT_BUDGET`).
-pub fn approval_card(
-    tool: &str,
-    description: Option<&str>,
-    input: &Value,
-    shell: bool,
-) -> ApprovalOutcome {
-    let args_text = if shell {
-        match input.get("command").and_then(Value::as_str) {
-            Some(command) => command.to_string(),
-            None => serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string()),
-        }
-    } else {
-        serde_json::to_string_pretty(input).unwrap_or_else(|_| input.to_string())
-    };
-    let over = args_text.chars().count() > APPROVAL_CARD_MAX_CHARS;
-    let safe_tool = escape_md(tool);
-    let header = format!("Permission: {safe_tool}\n");
-    let desc = description.map(str::trim).filter(|d| !d.trim().is_empty());
-    let desc_block = desc
-        .map(|d| format!("Agent's words:\n{}\n\n", escape_md(d)))
-        .unwrap_or_default();
-    let fenced_args = safe_fence("", &args_text);
-    let normal_footer = format!("\nReact {APPROVAL_ALLOW} to allow once, {APPROVAL_DENY} to deny.");
-    let normal_body = format!("{header}{desc_block}{fenced_args}{normal_footer}");
-    let normal_len = normal_body.len();
-    if shell {
-        // shell commands are never truncated: over the character, byte or event cap is auto-denied
-        if over || normal_len > MAX_MESSAGE_BYTES || !fits_event_budget(&normal_body) {
-            return ApprovalOutcome::TooLongShell;
-        }
-        return ApprovalOutcome::Card(ApprovalCard {
-            lead: Vec::new(),
-            body: normal_body,
-            approvable: true,
-            truncated: false,
-        });
-    }
-    if !over && normal_len <= MAX_MESSAGE_BYTES && fits_event_budget(&normal_body) {
-        return ApprovalOutcome::Card(ApprovalCard {
-            lead: Vec::new(),
-            body: normal_body,
-            approvable: true,
-            truncated: false,
-        });
-    }
-    if tool.len() <= 200 {
-        let lead = split_all(
-            &format!("{header}{desc_block}{fenced_args}"),
-            MAX_MESSAGE_BYTES,
-        );
-        if lead.len() <= MAX_PARTS {
-            return ApprovalOutcome::Card(ApprovalCard {
-                lead,
-                body: format!("{header}The full request is above.\n{normal_footer}"),
-                approvable: true,
-                truncated: false,
-            });
-        }
-    }
-    let truncated_footer = format!("\n\n{TRUNCATED_CARD}\nReact {APPROVAL_DENY} to deny.");
-    let safe_header = format!("Permission: {}\n", escape_md(&truncate_bytes(tool, 200)));
-    let mut budget = MAX_MESSAGE_BYTES.saturating_sub(safe_header.len() + truncated_footer.len());
-    let body = loop {
-        let desc_budget = budget.min(2048);
-        let desc_block = desc
-            .map(|d| {
-                format!(
-                    "Agent's words:\n{}\n\n",
-                    escape_md(&truncate_bytes(d, desc_budget))
-                )
-            })
-            .unwrap_or_default();
-        let args_budget = budget.saturating_sub(desc_block.len());
-        let args_head = truncate_bytes(&args_text, args_budget);
-        let body = format!(
-            "{safe_header}{desc_block}{}{truncated_footer}",
-            safe_fence("", &args_head)
-        );
-        if (body.len() <= MAX_MESSAGE_BYTES && fits_event_budget(&body)) || budget <= 512 {
-            break body;
-        }
-        budget = (budget * 3 / 4).max(512);
-    };
-    debug_assert!(body.len() <= MAX_MESSAGE_BYTES);
-    ApprovalOutcome::Card(ApprovalCard {
-        lead: Vec::new(),
-        body,
-        approvable: false,
-        truncated: true,
-    })
-}
-
-/// The closing edit of an approval/question card: a short body (first line + status), never the
+/// The closing edit of a card: a short body (first line + status), never the
 /// whole card repeated, so closing edits always fit one event (issue #121 G18).
 pub fn card_edit_body(original: &str, status: &str) -> String {
     let head = original.lines().next().unwrap_or("Card");
     format!("{}\n\n{}", truncate_bytes(head, 512), escape_md(status))
-}
-
-/// The numbered questions card: single question options are `1. label`, multiple questions use
-/// `<q><letter>` tokens (`1a`, `2b`).
-pub fn question_card(questions: &[Question]) -> String {
-    let mut out = String::new();
-    if questions.len() == 1 {
-        let q = &questions[0];
-        out.push_str(&format!(
-            "Question: {}\n{}\n",
-            escape_md(&q.header),
-            escape_md(&q.question)
-        ));
-        for (i, opt) in q.options.iter().enumerate() {
-            out.push_str(&format!("{}. {}", i + 1, escape_md(&opt.label)));
-            if !opt.description.trim().is_empty() {
-                out.push_str(&format!(" — {}", escape_md(opt.description.trim())));
-            }
-            out.push('\n');
-        }
-        if q.multi_select {
-            out.push_str("Reply with option numbers, e.g. 1 2. No free text.");
-        } else {
-            out.push_str("Reply with an option number (1). No free text.");
-        }
-    } else {
-        for (qi, q) in questions.iter().enumerate() {
-            out.push_str(&format!(
-                "{}. {}: {}\n",
-                qi + 1,
-                escape_md(&q.header),
-                escape_md(&q.question)
-            ));
-            for (oi, opt) in q.options.iter().enumerate() {
-                let letter = (b'a' + oi as u8) as char;
-                out.push_str(&format!(
-                    "   {}{}. {}",
-                    qi + 1,
-                    letter,
-                    escape_md(&opt.label)
-                ));
-                if !opt.description.trim().is_empty() {
-                    out.push_str(&format!(" — {}", escape_md(opt.description.trim())));
-                }
-                out.push('\n');
-            }
-        }
-        out.push_str("Reply with <question><letter> tokens (1a 2b). No free text.");
-    }
-    if out.len() > MAX_MESSAGE_BYTES || !fits_event_budget(&out) {
-        let marker = TRUNCATED_QUESTION;
-        let mut budget = MAX_MESSAGE_BYTES.saturating_sub(marker.len());
-        loop {
-            let head = truncate_bytes(&out, budget);
-            let card = format!("{head}{marker}");
-            if fits_event_budget(&card) || budget <= 512 {
-                return card;
-            }
-            budget = (budget * 3 / 4).max(512);
-        }
-    }
-    out
-}
-
-/// The secret-request line: the secret names only, never a value (§6.7).
-pub fn secret_request_text(names: &[String]) -> String {
-    let label = if names.is_empty() {
-        "a secret".to_string()
-    } else {
-        names.join(", ")
-    };
-    format!(
-        "The agent needs {label}. Never send it here: open this chat on the desktop to enter it, \
-         or send !stop."
-    )
 }
 
 fn fence_marker(line: &str) -> Option<String> {
@@ -632,7 +482,7 @@ fn split_block_lines(block: &str, budget: usize, bodies: &mut Vec<String>, curre
 /// `(i/n)` markers only when split. A hostile message cannot become unboundedly many parts
 /// (issue #121 G14): past [`MAX_PARTS`] the tail is dropped and the last part says so.
 pub fn split_message(text: &str, max_bytes: usize) -> Vec<String> {
-    let parts = split_all(text, max_bytes);
+    let parts = split_whole(text, max_bytes);
     if parts.len() <= MAX_PARTS {
         return parts;
     }
@@ -661,7 +511,7 @@ pub fn split_message(text: &str, max_bytes: usize) -> Vec<String> {
 }
 
 /// Every part of `text`, however many they are.
-fn split_all(text: &str, max_bytes: usize) -> Vec<String> {
+pub fn split_whole(text: &str, max_bytes: usize) -> Vec<String> {
     if text.is_empty() {
         return Vec::new();
     }
@@ -720,8 +570,55 @@ fn split_bodies(text: &str, budget: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::events::{Question, QuestionOption};
-    use serde_json::json;
+
+    #[test]
+    fn a_desktops_message_is_its_text_and_a_count_of_each_kind_of_file() {
+        let (image, pdf) = (FileKind::Image, FileKind::Document);
+        let cases: [(&str, &[FileKind], &str); 6] = [
+            ("look", &[], "From the desktop:\n\nlook"),
+            (
+                "- a\n- b\n",
+                &[image],
+                "From the desktop (1 picture):\n\n- a\n- b",
+            ),
+            ("", &[image, image], "From the desktop (2 pictures)"),
+            (" ", &[pdf], "From the desktop (1 PDF)"),
+            (
+                "```sh\nls",
+                &[image],
+                "From the desktop (1 picture):\n\n```sh\nls",
+            ),
+            (
+                "a",
+                &[pdf, image, pdf],
+                "From the desktop (1 picture, 2 PDFs):\n\na",
+            ),
+        ];
+        for (text, files, says) in cases {
+            assert_eq!(from_desktop(text, files), says);
+        }
+    }
+
+    #[test]
+    fn a_long_message_of_a_desktop_is_cut_to_one_that_says_where_the_rest_is() {
+        let megabyte = 1024 * 1024;
+        let cases = [
+            ("one line", "a".repeat(megabyte)),
+            ("lines", "a line\n".repeat(megabyte / 7)),
+            ("a fence", format!("```\n{}", "a\n".repeat(megabyte / 2))),
+            ("wide", "\u{1F331}".repeat(megabyte / 4)),
+            ("escaped", "<&\"*_".repeat(megabyte / 5)),
+        ];
+        for (name, text) in cases {
+            let shown = from_desktop(&text, &[FileKind::Image]);
+            assert!(shown.starts_with("From the desktop (1 picture):\n\n"));
+            assert!(shown.ends_with("\n\nThe rest is in the chat's note."));
+            assert!(shown.len() > 1_000, "{name}: {}", shown.len());
+            let sent = split_message(&shown, MAX_MESSAGE_BYTES);
+            assert_eq!(sent, [shown.as_str()], "{name}");
+            assert_eq!(shown.matches("```").count() % 2, 0, "{name}");
+        }
+    }
 
     #[test]
     fn short_text_is_one_part_with_no_marker() {
@@ -923,175 +820,6 @@ mod tests {
         ] {
             assert_eq!(escape_raw_html(text), escaped, "{text:?}");
         }
-    }
-
-    #[test]
-    fn approval_card_never_truncates_shell_and_sends_a_long_request_ahead_of_its_card() {
-        let big = "a".repeat(APPROVAL_CARD_MAX_CHARS + 10);
-        let shell_input = json!({ "command": big });
-        assert_eq!(
-            approval_card("Bash", None, &shell_input, true),
-            ApprovalOutcome::TooLongShell
-        );
-        // the exact boundary fits
-        let at_cap = "a".repeat(APPROVAL_CARD_MAX_CHARS);
-        assert!(matches!(
-            approval_card("Bash", None, &json!({"command": at_cap}), true),
-            ApprovalOutcome::Card(ApprovalCard {
-                approvable: true,
-                truncated: false,
-                ..
-            })
-        ));
-
-        let other = json!({ "text": big });
-        match approval_card("Write", Some("Write a file"), &other, false) {
-            ApprovalOutcome::Card(card) => {
-                assert!(card.approvable);
-                assert!(!card.truncated);
-                assert!(card
-                    .body
-                    .starts_with("Permission: Write\nThe full request is above."));
-                assert!(card.body.len() < 300);
-                let lead = card.lead.concat();
-                assert!(lead.contains("Write a file"));
-                assert!(lead.contains(&big), "every argument is shown");
-            }
-            _ => panic!("expected a card"),
-        }
-        // past the part cap nothing hidden can be approved
-        let huge = json!({ "text": "a".repeat(MAX_PARTS * MAX_MESSAGE_BYTES) });
-        match approval_card("Write", None, &huge, false) {
-            ApprovalOutcome::Card(card) => {
-                assert!(!card.approvable);
-                assert!(card.truncated);
-                assert!(card.lead.is_empty());
-                assert!(card.body.contains(TRUNCATED_CARD));
-                assert!(card.body.contains("Permission: Write"));
-                assert!(card.body.len() <= MAX_MESSAGE_BYTES);
-            }
-            _ => panic!("expected a truncated card"),
-        }
-        let small = approval_card("Write", None, &json!({"file_path": "a.md"}), false);
-        match small {
-            ApprovalOutcome::Card(card) => {
-                assert!(card.approvable);
-                assert!(!card.truncated);
-                assert!(card.body.contains("✅"));
-                assert!(card.body.contains("❌"));
-            }
-            _ => panic!("expected a card"),
-        }
-    }
-
-    #[test]
-    fn question_card_numbers_options_and_shows_headers() {
-        let q = Question {
-            question: "Which fruit?".into(),
-            header: "Fruit".into(),
-            multi_select: false,
-            options: vec![
-                QuestionOption {
-                    label: "Apple".into(),
-                    description: "Red".into(),
-                    preview: None,
-                },
-                QuestionOption {
-                    label: "Pear".into(),
-                    description: String::new(),
-                    preview: None,
-                },
-            ],
-        };
-        let text = question_card(std::slice::from_ref(&q));
-        assert!(text.contains("Fruit"));
-        assert!(text.contains("Which fruit?"));
-        assert!(text.contains("1. Apple — Red"));
-        assert!(text.contains("2. Pear"));
-        assert!(text.contains("Reply with an option number (1). No free text."));
-        // one multi-select question asks for option numbers only (no letter tokens)
-        let multi = Question {
-            multi_select: true,
-            ..q.clone()
-        };
-        let card = question_card(std::slice::from_ref(&multi));
-        assert!(card.contains("Reply with option numbers, e.g. 1 2. No free text."));
-        assert!(!card.contains("1a 2b"));
-        let two = question_card(&[q.clone(), q]);
-        assert!(two.contains("1a. Apple"));
-        assert!(two.contains("2b. Pear"));
-        assert!(two.contains("Reply with <question><letter> tokens (1a 2b). No free text."));
-    }
-
-    #[test]
-    fn secret_line_names_only_the_secret() {
-        let line = secret_request_text(&["github-token".into()]);
-        assert_eq!(
-            line,
-            "The agent needs github-token. Never send it here: open this chat on the desktop to \
-         enter it, or send !stop."
-        );
-    }
-
-    #[test]
-    fn cards_are_bounded_to_one_message_in_bytes() {
-        // 6000 emoji in the description and in a non-shell argument: both stay <= 16 KiB
-        let emoji_desc = "😀".repeat(6000);
-        let outcome = approval_card(
-            "Edit",
-            Some(&emoji_desc),
-            &json!({"file_path": "a.md"}),
-            false,
-        );
-        match outcome {
-            ApprovalOutcome::Card(card) => {
-                assert!(card.body.len() <= MAX_MESSAGE_BYTES, "{}", card.body.len());
-                assert!(card.approvable && !card.lead.is_empty());
-                assert!(card.lead.iter().all(|p| fits_event_budget(p)));
-            }
-            other => panic!("expected a card: {other:?}"),
-        }
-        let emoji_args = "😀".repeat(6000);
-        match approval_card("Write", None, &json!({"content": emoji_args}), false) {
-            ApprovalOutcome::Card(card) => {
-                assert!(card.body.len() <= MAX_MESSAGE_BYTES, "{}", card.body.len());
-                assert!(card.approvable && !card.lead.is_empty());
-                assert!(card.lead.iter().all(|p| fits_event_budget(p)));
-            }
-            other => panic!("expected a card: {other:?}"),
-        }
-        assert!(matches!(
-            approval_card(
-                "Edit",
-                None,
-                &json!({"file_path": "a.md"}),
-                false
-            ),
-            ApprovalOutcome::Card(card) if card.approvable && card.body.len() <= MAX_MESSAGE_BYTES
-        ));
-        // a shell command over the byte cap (but under the char cap) is still auto-denied
-        assert!(matches!(
-            approval_card("Bash", Some(&emoji_desc), &json!({"command": "ls"}), true),
-            ApprovalOutcome::TooLongShell
-        ));
-        assert!(matches!(
-            approval_card("Bash", None, &json!({"command": "😀".repeat(6000)}), true),
-            ApprovalOutcome::TooLongShell
-        ));
-        // a huge question card is one message too
-        let q = Question {
-            question: "Q".into(),
-            header: "H".into(),
-            multi_select: false,
-            options: vec![QuestionOption {
-                label: "😀".repeat(9000),
-                description: String::new(),
-                preview: None,
-            }],
-        };
-        let card = question_card(&[q]);
-        assert!(card.len() <= MAX_MESSAGE_BYTES, "{}", card.len());
-        assert!(card.ends_with(TRUNCATED_QUESTION));
     }
 
     #[test]

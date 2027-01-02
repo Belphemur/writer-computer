@@ -4,7 +4,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { CopyButton } from "@/components/copy-button";
 import { DROPDOWN_SETTINGS_CLASS, Dropdown } from "@/components/dropdown/dropdown";
-import { BooleanControl, NumberControl } from "@/components/settings-panel/setting-control";
+import { BooleanControl } from "@/components/settings-panel/setting-control";
 import { SelectControl } from "@/components/settings-panel/select-control";
 import { errorMessage } from "@/lib/error-message";
 import { keyedQueue } from "@/lib/keyed-queue";
@@ -149,8 +149,7 @@ export function GatewayStep({
     });
   };
   /** A control is held while its own job or an action waits or runs (a repeated click does nothing).
-   *  A setting that saves holds only itself: leaving the timeout field saves it, and the click that
-   *  left it must still count. */
+   *  A setting that saves holds only itself. */
   const heldBy = (list: readonly Job[], job: Job) => list.some((j) => j === job || isAction(j));
   const held = (job: Job) => heldBy(jobs, job);
   const once = (job: Job, work: () => Promise<void>) => {
@@ -235,7 +234,6 @@ export function GatewayStep({
   const pairCommand = pairing && `!pair ${pairing.code}`;
   const paired = pairing !== null && accounts.some((a) => !pairing.before.includes(a));
   const configured = Boolean(config?.homeserver && config.botUser);
-  const timeout = settingOf("gateway", "gateway.approval-timeout");
   const permission = settingOf("agent", PERMISSION_MODE);
   const installed = runnableBackends(info).filter((id) =>
     info?.agents?.some((a) => a.backend === id && a.installed),
@@ -434,20 +432,6 @@ export function GatewayStep({
               label="Shell commands: ask in chat"
               disabled={held("commandApprovals")}
               onChange={(commandApprovals) => once("commandApprovals", write({ commandApprovals }))}
-            />
-          </div>
-          <div
-            className="flex items-center justify-between gap-2"
-            data-test="server-gateway-approval-timeout"
-          >
-            <span className={MUTED}>Approval timeout (seconds)</span>
-            <NumberControl
-              value={config.approvalTimeout}
-              min={timeout?.min}
-              max={timeout?.max}
-              step={timeout?.step}
-              // never held: the field has no disabled state, and the last number typed wins
-              onChange={(approvalTimeout) => enqueue("approvalTimeout", write({ approvalTimeout }))}
             />
           </div>
         </div>

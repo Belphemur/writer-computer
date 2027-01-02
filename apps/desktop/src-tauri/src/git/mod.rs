@@ -28,8 +28,10 @@ pub mod config_write;
 mod config_write_tests;
 pub mod conflicts;
 pub mod credential;
+pub mod deploy_keys;
 pub mod device;
 pub mod forge;
+pub mod forge_hosts;
 pub mod forgejo;
 pub mod github;
 pub mod guard;
@@ -49,6 +51,7 @@ mod merge_chat;
 pub mod message;
 pub mod note_history;
 pub mod plugin_scan;
+pub mod remote_url;
 pub mod renames;
 pub mod repo;
 pub mod resolve;
@@ -58,6 +61,7 @@ pub mod signin;
 pub mod signing;
 #[cfg(test)]
 mod signing_tests;
+pub mod ssh;
 pub mod state;
 pub mod sync;
 #[cfg(test)]

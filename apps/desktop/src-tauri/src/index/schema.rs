@@ -4,7 +4,7 @@
 //! `files.updated_at` and `files.stamp_hash`, the note timestamps), open-or-rebuild.
 
 use super::IndexError;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
 
@@ -293,7 +293,14 @@ pub fn open_or_rebuild(db_path: &Path, root: &str) -> Result<Opened, IndexError>
     }
     let result = open_locked(db_path, root);
     let _ = lock.unlock();
-    result
+    let mut opened = result?;
+    // Each transaction of this connection writes, and the app and every command an agent runs have one
+    // of their own. One that takes the lock only at its first write is refused at once, whatever the
+    // timeout, when another wrote since its first read; one that has it from its start waits its turn.
+    opened
+        .conn
+        .set_transaction_behavior(TransactionBehavior::Immediate);
+    Ok(opened)
 }
 
 fn open_locked(db_path: &Path, root: &str) -> Result<Opened, IndexError> {

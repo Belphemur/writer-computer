@@ -52,9 +52,29 @@
       matchManagers: ["cargo"],
       matchUpdateTypes: ["minor", "patch", "pin", "digest"],
     },
+    {
+      // The server image's supervisor and its secret store: they hold every secret of a server, and
+      // their licences in the Dockerfile are moved by hand. Read, then merged.
+      matchDatasources: ["github-release-attachments"],
+      automerge: false,
+    },
   ],
 
-  // The managers are Renovate's defaults (npm/pnpm, cargo, github-actions, dockerfile) and need no
+  // The release files the server image takes by version and SHA-256 (s6-overlay, the Secret Service
+  // bridge). The digest is looked up among the files of the release, so each file finds its own.
+  customManagers: [
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^packaging/docker/Dockerfile$/"],
+      matchStrings: [
+        "ADD --checksum=sha256:(?<currentDigest>[a-f0-9]{64}) https://github\\.com/(?<depName>[^/]+/[^/]+)/releases/download/(?<currentValue>[^/]+)/",
+      ],
+      datasourceTemplate: "github-release-attachments",
+      versioningTemplate: "loose",
+    },
+  ],
+
+  // The other managers are Renovate's defaults (npm/pnpm, cargo, github-actions, dockerfile) and need no
   // extra configuration: Tauri rides cargo (`tauri`, `tauri-build`, the plugin crates) and
   // `@tauri-apps/*` rides npm. best-practices pins every action to its commit SHA and
   // every image to its digest. `dockerfile` reads the FROM and COPY --from lines of

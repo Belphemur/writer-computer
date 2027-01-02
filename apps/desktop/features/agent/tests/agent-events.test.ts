@@ -69,6 +69,7 @@ describe("agent event contract", () => {
       "runs-in-flight", // the session counts the runs of the chat that are in flight
       "secret-run-covered", // the runner notes a run an allowance covered (D7)
       "card-waiting", // the runner says a running call waits on a card (D8)
+      "card-answered", // the runner says how and where a card was answered
       "retrying", // a retry is not in the goldens (synthetic mapper tests cover it)
     ]);
     for (const t of AGENT_EVENT_TYPES) {
@@ -151,6 +152,7 @@ describe("agent event contract", () => {
         case "secret-run-covered":
           return e.secrets.join(",");
         case "card-waiting":
+        case "card-answered":
           return e.cardId;
         default: {
           const never: never = e;

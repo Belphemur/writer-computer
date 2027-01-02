@@ -7,10 +7,10 @@
 import { describe, expect, it } from "vite-plus/test";
 import opencode from "../tools.json";
 
-const KEYS = ["$comment", "backend", "fallback", "mcp", "protocolOnly", "tools"];
+const KEYS = ["$comment", "backend", "fallback", "fileActions", "mcp", "protocolOnly", "tools"];
 
 describe("opencode tool table", () => {
-  it("has the sections the shared table has", () => {
+  it("has the sections the shared table has, and its permission actions that are about files", () => {
     // `shared/agent-tools/claude.json` is the other table of this shape (its test is in
     // features/agent/tests/agent-tool-table.test.ts)
     expect(Object.keys(opencode).sort()).toEqual(KEYS);

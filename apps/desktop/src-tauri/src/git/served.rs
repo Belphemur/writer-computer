@@ -1,5 +1,5 @@
-//! What a headless host reads in a vault for its history, without gix. The agent writes the vault as
-//! another user, and gix opens a rule file (`.gitignore`, `.gitattributes`), a tracked file and a
+//! What a headless host reads in a vault for its history, without gix. The agent writes the vault,
+//! and gix opens a rule file (`.gitignore`, `.gitattributes`), a tracked file and a
 //! clone's own `HEAD`, refs and config by path and waits for them: a pipe put at one of those names
 //! would hold the thread, and the repository's lock with it, for ever. A check before gix would race
 //! with the agent, so of a vault a host serves gix opens nothing. Everything here is reached with no
@@ -86,8 +86,8 @@ fn denied(e: &io::Error) -> bool {
     e.kind() == ErrorKind::PermissionDenied
 }
 
-/// Is there something at `path` that may not be read: the agent can make a file, or a folder on the way
-/// to it, that only its own user may open? Nobody knows what it holds, so it is neither an edit nor a
+/// Is there something at `path` that may not be read: a file, or a folder on the way to it, whose owner or mode
+/// keeps the server out? Nobody knows what it holds, so it is neither an edit nor a
 /// delete.
 pub(super) fn closed(path: &Path) -> bool {
     open_folder::open(path).is_err_and(|e| denied(&e))

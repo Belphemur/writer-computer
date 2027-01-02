@@ -83,6 +83,8 @@ export const claudeModelRow = (m: AgentModel): BackendModel => ({
   label: m.label,
   description: m.description ?? undefined,
   resolvesTo: m.resolvesTo ?? undefined,
+  image: m.images ?? undefined,
+  pdf: m.pdfs ?? undefined,
   variants: !m.supportsEffort
     ? []
     : m.effortLevels.length > 0
@@ -110,7 +112,7 @@ async function knownClaudeModels(): Promise<BackendModel[]> {
 const CLAUDE: AgentBackendDescriptor = {
   id: CLAUDE_BACKEND_ID,
   label: "Claude",
-  product: "Claude Code",
+  product: backendsSpec.claudeName,
   glyph: "claude",
   status: "available",
   program: "claude",

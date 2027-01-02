@@ -10,8 +10,10 @@ use serde_json::{json, Value};
 
 /// What the backend is told to persist for an "Always allow" choice, rebuilt from the suggestions
 /// of the request (the backend's, or Writer's proposal, `bash_rules`), never from UI input: `rules`, the
-/// `ruleContent`s the user kept ticked, only selects among the rules those suggestions already
-/// carry (`None` keeps all). `project` writes `<cwd>/.claude/settings.local.json` (verified).
+/// rules the user kept ticked (each by its `ruleContent`, or as [`rule_text`] shows it, which is how
+/// a rule for a whole tool is named), only selects among the rules those suggestions already
+/// carry (`None` keeps all). On the desktop `project` writes `<cwd>/.claude/settings.local.json`
+/// (verified); on a server nothing is persisted so, Writer keeps the rule (`kept_rules`).
 pub fn updated_permissions(
     suggestions: &[Value],
     persist: Option<PermissionPersist>,
@@ -42,6 +44,77 @@ pub fn updated_permissions(
         .collect()
 }
 
+/// A rule a lasting answer saves: its patterns, and how it reads, which is what `updated_permissions`
+/// keeps by.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+pub struct RuleChoice {
+    pub rules: Vec<String>,
+    pub shown: Vec<String>,
+}
+
+/// The lasting answers a request offers: what `permissionChoices` says in
+/// `features/agent/web/lib/tool-kinds.ts`, for a place with one button for each. Both are held to
+/// `shared/permission-choices.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct Offered {
+    pub chat: Option<RuleChoice>,
+    pub project: Option<RuleChoice>,
+}
+
+/// A rule as a card shows it: `Edit(docs/**)`, or the tool alone for a rule of the whole tool.
+pub(super) fn rule_text(r: &Value) -> Option<String> {
+    let text = |key: &str| r.get(key).and_then(Value::as_str);
+    let tool = text("toolName")?;
+    Some(match text("ruleContent").filter(|c| !c.is_empty()) {
+        Some(content) => format!("{tool}({content})"),
+        None => tool.to_string(),
+    })
+}
+
+/// The rule of a suggestion.
+fn rule_choice(s: &Value) -> RuleChoice {
+    let rules = s
+        .get("rules")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    RuleChoice {
+        rules: rules
+            .iter()
+            .filter_map(|r| Some(r.get("ruleContent")?.as_str()?.to_string()))
+            .collect(),
+        shown: rules.iter().filter_map(rule_text).collect(),
+    }
+}
+
+/// The lasting answers of a request. A shell rule the store cannot keep (`shell_rule_max_chars`) is
+/// not offered for the project.
+pub fn offered(suggestions: &[Value], is_shell: &dyn Fn(&str) -> bool) -> Offered {
+    let text = |s: &Value, key: &str| s.get(key).and_then(Value::as_str).map(str::to_string);
+    let rules = |exact: bool| {
+        suggestions.iter().find(|s| {
+            text(s, "type").as_deref() == Some("addRules")
+                && text(s, "behavior").as_deref() != Some("deny")
+                && (text(s, "proposal").as_deref() == Some("exact")) == exact
+        })
+    };
+    let max = crate::secret_consumers::rules().shell_rule_max_chars;
+    let saved = |s: &Value| {
+        let choice = rule_choice(s);
+        let shell = s
+            .get("rules")
+            .and_then(|r| r.get(0))
+            .and_then(|r| text(r, "toolName"))
+            .is_none_or(|t| is_shell(&t));
+        (!shell || choice.rules.iter().all(|r| r.chars().count() <= max)).then_some(choice)
+    };
+    let (primary, exact) = (rules(false), rules(true));
+    Offered {
+        chat: primary.map(rule_choice),
+        project: primary.and_then(saved).or_else(|| exact.and_then(saved)),
+    }
+}
+
 /// One allow rule of a permission ruleset, as a backend that keeps rules by action and resource
 /// reads it (`{action, resource, effect}`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +140,18 @@ impl AllowRule {
 /// reading of a chosen suggestion for a backend that keeps rules itself (OpenCode); a `setMode`
 /// entry carries no rule. Pure, from the request's own suggestions, never from UI input.
 pub fn allow_rules(updated: &[Value]) -> Vec<AllowRule> {
+    allowed(updated)
+        .filter_map(|r| {
+            Some(AllowRule {
+                action: r.get("toolName")?.as_str()?.to_string(),
+                resource: r.get("ruleContent")?.as_str()?.to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The rules the `addRules` entries of `updated` allow.
+pub(super) fn allowed(updated: &[Value]) -> impl Iterator<Item = &Value> {
     updated
         .iter()
         .filter(|u| {
@@ -79,12 +164,15 @@ pub fn allow_rules(updated: &[Value]) -> Vec<AllowRule> {
                 .into_iter()
                 .flatten()
         })
-        .filter_map(|r| {
-            Some(AllowRule {
-                action: r.get("toolName")?.as_str()?.to_string(),
-                resource: r.get("ruleContent")?.as_str()?.to_string(),
-            })
-        })
+}
+
+/// The rules of [`updated_permissions`]' entries as the card shows them, a rule of a whole tool
+/// included: what Writer keeps of an "Always allow" where it keeps one itself
+/// (`ApprovalsPort::tool_rules`). None of the shell's, which has its own list and matcher.
+pub fn tool_rules(updated: &[Value], is_shell: &dyn Fn(&str) -> bool) -> Vec<String> {
+    allowed(updated)
+        .filter(|r| !r["toolName"].as_str().is_some_and(is_shell))
+        .filter_map(rule_text)
         .collect()
 }
 
@@ -100,9 +188,10 @@ fn chosen_rules(s: &Value, rules: Option<&[String]>) -> Option<Value> {
             .and_then(Value::as_array)?
             .iter()
             .filter(|r| {
-                r.get("ruleContent")
-                    .and_then(Value::as_str)
-                    .is_some_and(|c| keep.iter().any(|k| k == c))
+                let content = r.get("ruleContent").and_then(Value::as_str);
+                let shown = rule_text(r);
+                keep.iter()
+                    .any(|k| content == Some(k) || shown.as_ref() == Some(k))
             })
             .cloned()
             .collect();
@@ -131,6 +220,51 @@ mod tests {
                           {"toolName": "shell", "ruleContent": "ls *"}]}),
             json!({"type": "setMode", "mode": "acceptEdits", "destination": "session"}),
         ]
+    }
+
+    #[test]
+    fn the_lasting_answers_are_those_of_the_panes_card() {
+        #[derive(serde::Deserialize)]
+        struct Vector {
+            name: String,
+            suggestions: Vec<Value>,
+            offered: Offered,
+        }
+        let vectors: Vec<Vector> =
+            serde_json::from_str(include_str!("../../../shared/permission-choices.json")).unwrap();
+        assert!(vectors.len() > 6);
+        for v in vectors {
+            assert_eq!(
+                offered(&v.suggestions, &|t| t == "Bash"),
+                v.offered,
+                "{}",
+                v.name
+            );
+            // and what is saved is what was shown, not another suggestion of the request
+            for (choice, persist) in [
+                (v.offered.chat, PermissionPersist::Session),
+                (v.offered.project, PermissionPersist::Project),
+            ] {
+                let Some(choice) = choice else { continue };
+                let saved = updated_permissions(&v.suggestions, Some(persist), Some(&choice.shown));
+                let shown: Vec<String> = saved.iter().flat_map(|s| rule_choice(s).shown).collect();
+                assert_eq!(shown, choice.shown, "{}", v.name);
+            }
+        }
+        let long = "x".repeat(crate::secret_consumers::rules().shell_rule_max_chars + 1);
+        let rule = |proposal: &str, content: &str| {
+            json!({"type": "addRules", "behavior": "allow", "proposal": proposal,
+                "rules": [{"toolName": "Bash", "ruleContent": content}]})
+        };
+        let only_chat = offered(&[rule("prefix", &long)], &|t| t == "Bash");
+        assert!(only_chat.chat.is_some() && only_chat.project.is_none());
+        let exact = offered(&[rule("prefix", &long), rule("exact", "ls")], &|t| {
+            t == "Bash"
+        });
+        assert_eq!(exact.project.unwrap().rules, ["ls"]);
+        assert!(offered(&[rule("prefix", &long)], &|_| false)
+            .project
+            .is_some());
     }
 
     /// The rules a backend that keeps them itself reads are those of the chosen suggestion, as

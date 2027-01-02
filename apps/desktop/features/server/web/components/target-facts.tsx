@@ -66,6 +66,7 @@ export function DataPlace({ context, local }: { context: string; local: boolean 
         Writer does not encrypt the server's data: it is as protected as that machine's disk
         (FileVault, LUKS or the provider's volume encryption).
       </p>
+      <p>This includes the deploy key: that disk opens this repository until you delete the key.</p>
     </div>
   );
 }

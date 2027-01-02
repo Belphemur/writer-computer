@@ -2,12 +2,17 @@
 // by a configured host resolves to a remote chat target whose follow/read/action/handoff methods
 // run over the persistent control connection. Off or with no matching host configured it returns
 // null (the pane stays local-only).
+import { openSettings } from "@/hooks/editor-api";
 import { logger } from "@/lib/logger";
 import { notifyRemoteHostDisconnected } from "@/lib/features/remote-chats";
 import type {
   AgentRemoteChat,
   AgentRemoteChatContribution,
   RemoteActionReply,
+  RemoteAnswer,
+  RemoteCardReply,
+  RemoteCardView,
+  RemoteChatMessage,
   RemoteEventEnvelope,
   RemoteFollowCursor,
   RemoteFollowEvent,
@@ -16,7 +21,9 @@ import type {
   RemoteReadResult,
   RemoteTakeoverResult,
 } from "@/lib/features/remote-chats";
+import { SERVER_SECTION_ID } from "./index";
 import * as ipc from "./ipc";
+import { askForMcp } from "./stores/asked-step-store";
 
 type ServerRemoteChat = AgentRemoteChat<RemoteFollowEvent>;
 
@@ -35,6 +42,8 @@ const snapshotOf = (raw: ipc.FollowSnapshot): RemoteFollowSnapshot => ({
     event: e.event as unknown as RemoteFollowEvent,
   })),
   resync: raw.resync,
+  openCards: (raw.openCards as unknown as RemoteFollowEvent[] | null | undefined) ?? null,
+  takes: raw.takes ?? null,
 });
 
 const targetFor = (
@@ -113,6 +122,44 @@ const targetFor = (
   async action(chatId: string, action: string, title?: string): Promise<RemoteActionReply> {
     const reply = await ipc.chatAction(host.id, chatId, action, title ?? null);
     return { summary: reply.summary ?? undefined };
+  },
+  async viewCard(chatId: string, cardId: string): Promise<RemoteCardView | null> {
+    return (await ipc.chatCardView(host.id, chatId, cardId)).view ?? null;
+  },
+  answerCard: (chatId: string, cardId: string, reply: RemoteCardReply): Promise<RemoteAnswer> =>
+    ipc.chatCardAnswer(host.id, chatId, cardId, reply),
+  async send(
+    message: RemoteChatMessage,
+    onProgress: (sent: number, total: number) => void,
+  ): Promise<RemoteAnswer> {
+    // there before the first byte goes; without it the message goes all the same
+    const off = await ipc
+      .listenChatSendProgress((p) => {
+        if (p.messageId === message.messageId) onProgress(p.sent, p.total);
+      })
+      .catch((e: unknown) => {
+        logger.warn("server", `the progress of a message cannot be shown: ${String(e)}`);
+        return () => {};
+      });
+    try {
+      return await ipc.chatSend(host.id, {
+        ...message,
+        context: message.context as ipc.ChatMessage["context"],
+      });
+    } finally {
+      off();
+    }
+  },
+  cancelSend: (messageId: string): Promise<boolean> => ipc.chatSendCancel(messageId),
+  fileStamps: (paths: string[]): Promise<(string | null)[]> => ipc.chatFileStamps(paths),
+  picture: (chatId: string, path: string): Promise<string | null> =>
+    ipc.chatPicture(host.id, chatId, path),
+  async enterSecret(name: string): Promise<void> {
+    await ipc.secretEnter(host.id, name);
+  },
+  signInToMcp(): void {
+    askForMcp(host.id);
+    openSettings(SERVER_SECTION_ID);
   },
   async takeOver(chatId: string, requestId: string): Promise<RemoteTakeoverResult> {
     const reply = await ipc.ownershipTake(host.id, chatId, requestId);

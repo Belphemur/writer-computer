@@ -5,6 +5,7 @@
  * (`shared/agent-prompt-golden.json`, also read by the Rust encoder test); the agent store sends
  * its result as `agent_send.text` and a "Preview exact text" view would show the same string.
  */
+import shared from "@shared/agent-chat-files.json";
 import type { ContextRef } from "./events";
 import { formatQuote, isQuoteRef, mapQuotes, type Quote } from "./inline-quote";
 import { isActiveNoteToken, mentionToken } from "./mentions";
@@ -104,8 +105,9 @@ function quoteForPrompt(original: string, q: Quote, cwd: string | null): string 
   }
 }
 
-const REFERENCES_HEADER =
-  "Attached by the user, paths relative to the working directory (read them with the Read tool when relevant):";
+/** The footer's header and its two file lines, shared with Rust (`agent/files.rs`), which writes
+ *  the same lines for a server's chats. */
+const REFERENCES = shared.references;
 
 /**
  * Text sent to claude. Without a reference worth reporting it is `text` unchanged.
@@ -185,13 +187,19 @@ export function buildPrompt({ text, refs, cwd, skills = [], openTabs = [] }: Pro
         // sent natively as an image block too; the line is how the model (and a later turn, which
         // no longer carries the pixels) can name and re-read the file
         const token = sentToken(r.path);
-        add(`image:${token}`, `- ${token} (image, also attached to this message)`);
+        add(
+          `image:${token}`,
+          REFERENCES.image.replace("{token}", () => token),
+        );
         break;
       }
       case "document": {
         // sent natively as a document block too; the line lets a later turn name and re-read it
         const token = sentToken(r.path);
-        add(`document:${token}`, `- ${token} (PDF, also attached to this message)`);
+        add(
+          `document:${token}`,
+          REFERENCES.document.replace("{token}", () => token),
+        );
         break;
       }
       case "tag": {
@@ -243,7 +251,7 @@ export function buildPrompt({ text, refs, cwd, skills = [], openTabs = [] }: Pro
   const blocks: string[] = [];
   if (entries.size > 0)
     blocks.push(
-      `<references>\n${REFERENCES_HEADER}\n${[...entries.values()].join("\n")}\n</references>`,
+      `<references>\n${REFERENCES.header}\n${[...entries.values()].join("\n")}\n</references>`,
     );
   const tabsBlock = openTabsBlock(openTabs);
   if (tabsBlock) blocks.push(tabsBlock);

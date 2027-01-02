@@ -50,6 +50,7 @@ import {
   isRequestOpen,
   isComposerDisabled,
   takesNoMessage,
+  takesRemoteMessage,
   markCancelling,
   NOT_SENT,
   reduceEvents,
@@ -87,6 +88,16 @@ import {
   type RegenerateOutcome,
 } from "@features/agent/web/lib/auto-title";
 import { buildPrompt, contextRefKey, relativeToCwd } from "@features/agent/web/lib/context-text";
+import {
+  fitsBehind,
+  heldChip,
+  messagesOf,
+  nextLine,
+  withMore,
+  writtenChip,
+  type PendingText,
+  type QueuedMessage,
+} from "@features/agent/web/lib/queued-message";
 import { isQuoteRef, quoteRefs, stripQuotes } from "@features/agent/web/lib/inline-quote";
 import { mentionsActiveNote } from "@features/agent/web/lib/mentions";
 import { openTabsBlock, openTabsFrom, type OpenTab } from "@features/agent/web/lib/open-tabs";
@@ -94,7 +105,12 @@ import { propertyTypeInfo } from "@/stores/property-types-store";
 import { reconcileRefs } from "@features/agent/web/lib/draft-refs";
 import { createRefIo, prepareRefs, type RefIo } from "@features/agent/web/lib/ref-resolve";
 import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
-import { onChatMovedToServer, onChatReturned } from "@/lib/features/remote-chats";
+import {
+  onChatMovedToServer,
+  onChatReturned,
+  type RemoteChatMessage,
+} from "@/lib/features/remote-chats";
+import { isChatFileRef } from "@features/agent/web/lib/chat-files";
 import { useChatFamilyStore } from "@features/agent/web/stores/chat-family-store";
 import type { BranchSummary } from "@features/agent/web/lib/events";
 import {
@@ -137,6 +153,7 @@ import { useSettingsStore } from "@/stores/settings-store";
 import type { DetectedProgram } from "@/lib/features/agent-backends";
 import { useWorkspaceStore } from "@/stores/workspace-store";
 import { usePaneStore } from "@features/agent/web/stores/pane-store";
+import { selectRemoteWaits, useRemoteCards } from "@features/agent/web/stores/remote-cards";
 import type { FeatureContext } from "@/lib/features/types";
 import {
   attachAgentStoreForTests,
@@ -171,24 +188,10 @@ export type Draft = {
   parked?: ContextRef[];
 };
 
-/** The message waiting behind the running turn (the "Queued" chip, one merged message). `id` null:
- *  held in Writer until the chat is idle. Otherwise it was written to the CLI under that id (the
- *  receipt id of `message-received`) and waits there for the next tool call, or for the end of
- *  the turn. */
-export type QueuedMessage = {
-  text: string;
-  context: ContextRef[];
-  id: string | null;
-  /** The part of `text` (the end of it) not written to the CLI yet: a later Enter shows at once
-   *  and is merged into the written line by `reconcileLine`. Absent: `text` is what the CLI has. */
-  tail?: PendingText;
-};
-
-/** Text (and its context) the user sent that is not written to the CLI yet. */
-type PendingText = { text: string; context: ContextRef[] };
+export type { QueuedMessage };
 
 /** A message written to the CLI that it has not echoed yet: what the receipt turns into a card. */
-export type WrittenLine = { chatId: ChatId; text: string; context: ContextRef[] };
+export type WrittenLine = PendingText & { chatId: ChatId };
 
 /** The draft a chat starts with: also what the attach paths build from when none exists yet. */
 export const EMPTY_DRAFT: Draft = { text: "", mentions: [], activeNote: true };
@@ -546,6 +549,60 @@ function currentOpenTabs(cwd: string | null): OpenTab[] {
 /** Signature of the `<open-tabs>` block last sent per chat; a turn repeats it only when it changed. */
 const lastOpenTabsSent = new Map<ChatId, string>();
 
+/** What the agent gets for a message, built when it goes out (the active note resolves now); the card
+ *  and the chat note keep `text` as the user saw it. `fresh`: a session that never saw the open tabs
+ *  of an earlier message. */
+async function composePrompt(chat: Chat, text: string, context: ContextRef[], fresh: boolean) {
+  const refs = await resolveRefs(text, context);
+  const tabs = currentOpenTabs(chat.projectPath);
+  const tabsBlock = openTabsBlock(tabs);
+  const unchanged = !fresh && tabsBlock !== null && lastOpenTabsSent.get(chat.chatId) === tabsBlock;
+  const prompt = buildPrompt({
+    text,
+    refs,
+    cwd: chat.projectPath,
+    skills: knownSkillNames(useAgentStore.getState(), chat),
+    openTabs: unchanged ? [] : tabs,
+  });
+  return { refs, prompt, tabsBlock };
+}
+
+/** The draft as a message to the device that runs the chat: its pictures and PDFs go as files, which
+ *  that device names in the prompt itself. */
+export async function composeForOwner(
+  chatId: ChatId,
+  draft: Draft,
+): Promise<Pick<RemoteChatMessage, "text" | "prompt" | "context" | "files">> {
+  const text = draft.text.trim();
+  const context = contextForSend(draft, text);
+  if (selectionsOverCap(draft, text)) showSelectionLimitNotice();
+  await saveActiveNoteBeforeSend();
+  const chat = useAgentStore.getState().chats[chatId];
+  if (!chat) throw new Error("The chat is closed.");
+  const others = context.filter((r) => !isChatFileRef(r));
+  // (the tabs each time: whose session it is now, and what that one saw, is not known here)
+  const { refs, prompt } = await composePrompt(chat, text, others, true);
+  return { text, prompt, context: refs, files: context.filter(isChatFileRef).map((r) => r.path) };
+}
+
+/** The owner has the message: its text leaves the composer, or what waits for the tab to be opened
+ *  again. False: the user wrote something else there since, which stays as it is. */
+export function dropSentText(chatId: ChatId, sent: Draft): boolean {
+  const { drafts, setDraft } = useAgentStore.getState();
+  const text = sent.text.trim();
+  const isSent = (d: { text: string }) => d.text.trim() === text;
+  const draft = drafts[chatId];
+  if (!draft) {
+    const taken = unsaved.take(chatId, (t) => t.messageId === null && isSent(t.draft));
+    return taken.length > 0 || unsaved.of(chatId).length === 0;
+  }
+  if (draft.text.trim() && !isSent(draft)) return false;
+  const keys = new Set(sent.mentions.map(contextRefKey));
+  const mentions = draft.mentions.filter((m) => !keys.has(contextRefKey(m)));
+  setDraft(chatId, { text: "", mentions, parked: [], removedSelections: [] });
+  return true;
+}
+
 /** The selections a message carries besides the live ones: the inline quotes in its text and the
  *  pinned mentions (older drafts, and "Add selection" before the composer took quotes). The one
  *  list the cap and the live dedupe count. */
@@ -851,6 +908,16 @@ let activeBranchSeq = 0;
 // leaves for the note when a save wrote it, and for the composer by `giveBack`, the one way back.
 
 const unsaved = createUnsavedTexts(() => useWorkspaceStore.getState().root);
+
+/** `queued` with the chat's chip holding these messages in Writer; with none it has no chip. */
+function withHeld(
+  queued: Record<ChatId, QueuedMessage>,
+  chatId: ChatId,
+  messages: readonly PendingText[],
+): Record<ChatId, QueuedMessage> {
+  const chip = heldChip(messages);
+  return chip ? { ...queued, [chatId]: chip } : omitKey(queued, chatId);
+}
 
 /** A text that is no message of the note: it was never sent. */
 const neverSent = (t: UnsavedText) => t.messageId === null;
@@ -1816,6 +1883,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
       replay?: boolean;
       steer?: boolean;
       queue?: string;
+      /** Its files were taken for the chat's model when it was queued (`PendingText.accepted`). */
+      accepted?: boolean;
       /** The message as it was typed, for the composer to show again (default: text and refs). */
       draft?: SentDraft;
       /** The message this one is sent instead of: the same text, which is never two (Retry, a
@@ -1948,29 +2017,22 @@ export const useAgentStore = create<AgentState>((set, get) => {
           return bail();
         }
       }
-      // What claude receives is built at send time (the active note resolves now); the card and
-      // the chat note keep `text` as the user saw it.
-      const refs = await resolveRefs(text, context);
+      const { refs, prompt, tabsBlock } = await composePrompt(
+        before,
+        text,
+        context,
+        opts.replay === true,
+      );
       lap("refs resolved");
       if (stopped()) return bail();
-      const tabs = currentOpenTabs(before.projectPath);
-      const tabsBlock = openTabsBlock(tabs);
-      // a fresh session (replay) never saw the previous footer
-      const unchanged =
-        !opts.replay && tabsBlock !== null && lastOpenTabsSent.get(chatId) === tabsBlock;
-      let sendText = buildPrompt({
-        text,
-        refs,
-        cwd: before.projectPath,
-        skills: knownSkillNames(get(), before),
-        openTabs: unchanged ? [] : tabs,
-      });
+      let sendText = prompt;
       if (tabsBlock === null) lastOpenTabsSent.delete(chatId);
       if (opts.replay) {
         const seed = await persistence.history.replay(chatId);
         sendText = `${seed.text}\n\n${sendText}`;
       }
-      const message = { chatId, messageId, text: sendText, context: refs };
+      const accepted = opts.accepted === true;
+      const message = { chatId, messageId, text: sendText, context: refs, accepted };
       if (stopped()) return bail();
       lap("calling the backend");
       const reply = opts.steer
@@ -1985,6 +2047,11 @@ export const useAgentStore = create<AgentState>((set, get) => {
       }
       lap("backend took the message");
       flight.taken = true;
+      if (opts.queue)
+        set((s) => {
+          const line = s.written[messageId];
+          return line ? { written: { ...s.written, [messageId]: { ...line, accepted: true } } } : s;
+        });
       updateNote(chatId, (note) => markDelivered(note, messageId));
       // a tab closed and reopened meanwhile read the message as not sent
       set((s) => {
@@ -2175,18 +2242,28 @@ export const useAgentStore = create<AgentState>((set, get) => {
     const chip = get().queued[chatId];
     set((s) => ({
       written: omitKey(s.written, messageId),
-      queued: chip?.id === messageId ? { ...s.queued, [chatId]: { ...chip, id: null } } : s.queued,
+      queued:
+        chip?.id === messageId ? withHeld(s.queued, chatId, messagesOf(chip, line)) : s.queued,
     }));
     if (line && chip?.id !== messageId) returnToDraft(chatId, draftOf(line));
     flushHeld(chatId);
   }
 
-  /** The chip held in Writer goes out as an ordinary message once the chat is idle. */
-  function flushHeld(chatId: ChatId) {
+  /** The first message of the chip held in Writer, taken off it. */
+  function takeHeld(chatId: ChatId): PendingText | null {
     const chip = get().queued[chatId];
-    if (!chip || chip.id !== null || get().chats[chatId]?.state !== "idle") return;
-    dropChip(chatId);
-    void deliver(chatId, chip.text, chip.context);
+    if (!chip || chip.id !== null) return null;
+    const [first, ...rest] = messagesOf(chip);
+    set((s) => ({ queued: withHeld(s.queued, chatId, rest) }));
+    return first ?? null;
+  }
+
+  /** The chip held in Writer goes out as an ordinary message once the chat is idle: one message a
+   *  turn, where it is more than one. */
+  function flushHeld(chatId: ChatId) {
+    if (get().chats[chatId]?.state !== "idle") return;
+    const next = takeHeld(chatId);
+    if (next) void deliver(chatId, next.text, next.context, { accepted: next.accepted });
   }
 
   async function unqueueLine(chatId: ChatId, messageId: string): Promise<boolean> {
@@ -2194,14 +2271,15 @@ export const useAgentStore = create<AgentState>((set, get) => {
     return client.unqueue({ chatId, messageId });
   }
 
-  /** Writes the message to the CLI now and shows it as the chip until the receipt. */
-  async function writeLine(chatId: ChatId, text: string, context: ContextRef[]) {
+  /** Writes the message to the CLI now and shows it, and `tail` behind it, as the chip until the
+   *  receipt. */
+  async function writeLine(chatId: ChatId, line: PendingText, tail: PendingText[] = []) {
     const id = newId();
     set((s) => ({
-      queued: { ...s.queued, [chatId]: { text, context, id } },
-      written: { ...s.written, [id]: { chatId, text, context } },
+      queued: { ...s.queued, [chatId]: writtenChip(id, line, tail) },
+      written: { ...s.written, [id]: { ...line, chatId } },
     }));
-    await deliver(chatId, text, context, { queue: id });
+    await deliver(chatId, line.text, line.context, { queue: id, accepted: line.accepted });
   }
 
   /** Bumped by every removal of the chip: a merge started before it must not write anything. */
@@ -2210,7 +2288,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
   /** One chip operation at a time per chat: a second Enter waits for the answer of the first. */
   const { run: inOrder } = keyedQueue<ChatId>();
 
-  /** Enter while a turn runs (or a message already waits). Several messages become one: the chip
+  /** Enter while a turn runs (or a message already waits). Several messages become one, unless both
+   *  bring files (`queued-message.ts`; the later one then waits until the CLI took the first): the chip
    *  shows the merged text at once (`appendTail`), then `reconcileLine` takes the line still
    *  waiting in the CLI back and writes it again joined; one the CLI took in the meantime stays
    *  what it is (its card) and the new text waits as its own chip. */
@@ -2233,24 +2312,17 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const chat = get().chats[chatId];
       const chip = get().queued[chatId];
       if (!chat) return;
+      // the composer let its files through for the model of now (`useModelRefusal`)
+      const held: PendingText = { text, context, accepted: true };
       if (chip?.id === null) {
         // held in Writer (the chat was starting or stopping): the same merge as ever
-        set((s) => ({
-          queued: {
-            ...s.queued,
-            [chatId]: {
-              ...chip,
-              text: `${chip.text}\n\n${text}`,
-              context: [...chip.context, ...context],
-            },
-          },
-        }));
+        appendTail(chatId, held);
       } else if (chip) {
         appendTail(chatId, { text, context });
         await reconcileLine(chatId, gen);
-      } else if (canSteer(chat)) await writeLine(chatId, text, context);
+      } else if (canSteer(chat)) await writeLine(chatId, { text, context });
       else if (isBusy(chat)) {
-        set((s) => ({ queued: { ...s.queued, [chatId]: { text, context, id: null } } }));
+        set((s) => ({ queued: withHeld(s.queued, chatId, [held]) }));
       } else await deliver(chatId, text, context, { draft });
     });
   }
@@ -2259,29 +2331,26 @@ export const useAgentStore = create<AgentState>((set, get) => {
   function appendTail(chatId: ChatId, more: PendingText) {
     set((s) => {
       const chip = s.queued[chatId];
-      if (!chip) return s;
-      const tail = chip.tail
-        ? {
-            text: `${chip.tail.text}\n\n${more.text}`,
-            context: [...chip.tail.context, ...more.context],
-          }
-        : more;
-      const joined = {
-        text: `${chip.text}\n\n${more.text}`,
-        context: [...chip.context, ...more.context],
-      };
-      return { queued: { ...s.queued, [chatId]: { ...chip, ...joined, tail } } };
+      return chip ? { queued: { ...s.queued, [chatId]: withMore(chip, more) } } : s;
     });
   }
 
   /** Writes what the chip shows but the CLI does not have yet. The line waiting there is taken
    *  back first: gone, the whole text is written as one line; already taken (its receipt is on
-   *  its way), it keeps its own card and only the tail is written, as the new chip. The chip
-   *  never shows less than what will be delivered. */
+   *  its way), it keeps its own card and only the tail is written, as the new chip. A tail that is no
+   *  part of that line waits for its receipt. The chip never shows less than what will be
+   *  delivered. */
   async function reconcileLine(chatId: ChatId, gen: number) {
     const chip = get().queued[chatId];
     if (!chip?.tail || chip.id === null || (removals.get(chatId) ?? 0) !== gen) return;
     const id = chip.id;
+    const line = get().written[id];
+    if (line && !fitsBehind(line, chip.tail)) {
+      // the composer let their files through for the model of now (`useModelRefusal`)
+      const tail = chip.tail.map((m) => ({ ...m, accepted: true }));
+      set((s) => ({ queued: { ...s.queued, [chatId]: { ...chip, tail } } }));
+      return;
+    }
     let gone = false;
     try {
       gone = await unqueueLine(chatId, id);
@@ -2297,10 +2366,10 @@ export const useAgentStore = create<AgentState>((set, get) => {
       if (gone) dropChip(chatId);
       return;
     }
-    if (gone) {
-      set((s) => ({ written: omitKey(s.written, id) }));
-      await writeLine(chatId, now.text, now.context);
-    } else await writeLine(chatId, now.tail.text, now.tail.context);
+    const held = get().written[id];
+    if (gone) set((s) => ({ written: omitKey(s.written, id) }));
+    const next = nextLine(held ?? now, now.tail, gone);
+    if (next) await writeLine(chatId, next.line, next.tail);
   }
 
   return {
@@ -2637,16 +2706,9 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const chat = chatId ? get().chats[chatId] : null;
       const text = rawText.trim();
       if (!chatId || !chat || !text || isComposerDisabled(chat)) return;
-      if (chat.ownershipRefused) {
-        set((s) =>
-          s.chats[chatId]
-            ? withChat(s, chatId, {
-                ...s.chats[chatId]!,
-                localNotice: CHAT_OWNERSHIP_REFUSED_NOTICE,
-              })
-            : s,
-        );
-        return;
+      if (takesRemoteMessage(chat)) {
+        const draft = { ...(get().drafts[chatId] ?? EMPTY_DRAFT), text: rawText };
+        return (await import("./remote-send")).sendRemoteMessage(chatId, draft);
       }
       // a branched chat sends once its summary exists (the composer says so; this is the rule)
       const wait = useBranchLoadStore.getState().loads[chatId];
@@ -2723,8 +2785,21 @@ export const useAgentStore = create<AgentState>((set, get) => {
       const chip = get().queued[chatId];
       const now = get().chats[chatId];
       if (!now || !chip || chip.id !== queued.id) return;
-      dropChip(chatId);
-      await deliver(chatId, chip.text, chip.context, { steer: canSteer(now) });
+      const line = chip.id === null ? undefined : get().written[chip.id];
+      set((s) => ({
+        queued: withHeld(s.queued, chatId, messagesOf(chip, line)),
+        written: chip.id === null ? s.written : omitKey(s.written, chip.id),
+      }));
+      // each message of the chip goes into the running turn; without one, the first starts it and
+      // the rest follows it
+      let steer = canSteer(now);
+      do {
+        const next = takeHeld(chatId);
+        if (!next) return;
+        await deliver(chatId, next.text, next.context, { steer, accepted: next.accepted });
+        const after = get().chats[chatId];
+        steer = steer && after !== undefined && canSteer(after);
+      } while (steer);
     },
     hideSessionChanges: (chatId) =>
       set((s) => {
@@ -2768,7 +2843,14 @@ export const useAgentStore = create<AgentState>((set, get) => {
     stop: async () => {
       const chatId = get().activeChatId;
       const chat = chatId ? get().chats[chatId] : null;
-      if (!chatId || !chat || !canStop(chat) || chat.state === "cancelling") return;
+      if (
+        !chatId ||
+        !chat ||
+        !canStop(chat, selectRemoteWaits(chatId)(useRemoteCards.getState())) ||
+        chat.state === "cancelling"
+      )
+        return;
+      if (chat.ownershipRefused) return (await import("./remote-chat")).stopRemoteChat(chatId);
       // an idle chat whose run goes on has no turn to mark as cancelling: the cancel alone stops
       // the run, and the session's count says when it is gone
       endSends(chatId, "stopped");
@@ -2882,6 +2964,15 @@ export const useAgentStore = create<AgentState>((set, get) => {
               chatId,
               model: resolved.model,
               effort: resolved.effort as ChatModelChoice["effort"],
+            });
+            // the session runs this one from now on, whatever it said at its start
+            set((s) => {
+              const now = s.chats[chatId];
+              if (!now?.session) return s;
+              return withChat(s, chatId, {
+                ...now,
+                session: { ...now.session, model: resolved.model },
+              });
             });
             return true;
           } catch (e) {
@@ -3037,15 +3128,8 @@ export const useAgentStore = create<AgentState>((set, get) => {
           }
           // the tail not written yet (a merge was under way) is all that is left waiting
           if (e.type === "message-received") {
-            queued = chip.tail
-              ? { ...queued, [chatId]: { ...chip.tail, id: null } }
-              : omitKey(queued, chatId);
-          } else {
-            queued = {
-              ...queued,
-              [chatId]: { text: chip.text, context: chip.context, id: null },
-            };
-          }
+            queued = withHeld(queued, chatId, chip.tail ?? []);
+          } else queued = withHeld(queued, chatId, messagesOf(chip, gone));
         }
         return {
           ...withChat(s, chatId, { ...reduceEvents(chat, events, now, line), lastSeq }),

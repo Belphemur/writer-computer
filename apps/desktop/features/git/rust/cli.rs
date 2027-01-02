@@ -17,14 +17,14 @@ use crate::git::{self, device, message, resolve, Change, Error};
 use serde_json::json;
 
 const FEATURE: Option<&str> = Some(super::runtime::ID);
-/// On a server the shell of an agent is not where the history can be read.
-const GATE: Option<fn(&crate::cli::Env) -> Option<String>> = Some(super::host::shell_gate);
+/// On a server the history is in the host's own folder.
+const IN_HOST: Option<&str> = Some(super::ipc::TOOL);
 const GROUP: &str = "Git";
 
 pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
-        gate: GATE,
+        in_host: IN_HOST,
         row: words("Checked version history", "Checking version history"),
         ..cmd!(
             "git:status",
@@ -40,7 +40,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
-        gate: GATE,
+        in_host: IN_HOST,
         row: words("Listed versions of", "Listing versions of"),
         ..cmd!(
             "git:log",
@@ -60,7 +60,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
-        gate: GATE,
+        in_host: IN_HOST,
         row: words("Compared versions of", "Comparing versions of"),
         ..cmd!(
             "git:diff",
@@ -81,7 +81,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
-        gate: GATE,
+        in_host: IN_HOST,
         row: words("Showed a version of", "Showing a version of"),
         ..cmd!(
             "git:show",
@@ -97,7 +97,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
-        gate: GATE,
+        in_host: IN_HOST,
         row: words("Restored a version of", "Restoring a version of"),
         ..cmd!(
             "git:restore",
@@ -113,7 +113,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
-        gate: GATE,
+        in_host: IN_HOST,
         // without a remote it only saves a version: words true for both outcomes
         row: words("Ran version history sync", "Running version history sync"),
         ..cmd!(
@@ -130,7 +130,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
-        gate: GATE,
+        in_host: IN_HOST,
         row: words("Resolved a conflict in", "Resolving a conflict in"),
         ..cmd!(
             "git:resolve",
@@ -146,7 +146,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     },
     CommandSpec {
         feature: FEATURE,
-        gate: GATE,
+        in_host: IN_HOST,
         row: words("Saved a version", "Saving a version"),
         ..cmd!(
             "git:commit",
@@ -239,7 +239,7 @@ fn status_cmd(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
             "setUp": s.set_up,
             "paused": s.paused,
             "syncPaused": s.sync_paused,
-            "remote": s.remote.url.as_deref().map_or("none".into(), crate::git::transport::display_url),
+            "remote": s.remote.url.as_deref().map_or("none".into(), crate::git::remote_url::display),
             "branch": s.remote.branch,
             "ahead": s.remote.ahead,
             "behind": s.remote.behind,
@@ -266,7 +266,7 @@ fn status_cmd(ctx: &Ctx, args: &Args, spec: &CommandSpec) -> Result<String, CliE
         Some(url) => {
             out.push_str(&format!(
                 "remote: {}\n",
-                crate::git::transport::display_url(url)
+                crate::git::remote_url::display(url)
             ));
             if s.sync_paused {
                 out.push_str("sync: paused\n");

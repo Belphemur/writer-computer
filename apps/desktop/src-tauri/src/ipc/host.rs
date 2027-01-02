@@ -21,6 +21,11 @@ pub trait Host: Send + Sync + 'static {
     fn feature_recovery(&self) -> crate::features::runtime::Recovery {
         Default::default()
     }
+    /// What the person should know about this host, one sentence each (`host.info`): it is looked at
+    /// now, and what changed under the host is put right. Blocking.
+    fn warnings(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// A command's task panicked: mark the feature that contributed it (if any) as failed, like
     /// any other feature boundary (`features::guard`).
     fn command_panicked(&self, feature: Option<&'static str>);
@@ -147,6 +152,13 @@ pub trait Host: Send + Sync + 'static {
     fn existing_chat_sessions(
         &self,
     ) -> Option<std::sync::Arc<crate::agent::session::AgentSessions>> {
+        None
+    }
+    /// The desktop keeps this server: its update is over and will not go back (`host.accept`).
+    fn accepted(&self) {}
+    /// The files the paired desktop of this call brings for a message (`chat.file.put`): its
+    /// connection's own. `None` off the control channel.
+    fn uploads(&self) -> Option<std::sync::Arc<crate::control::uploads::Uploads>> {
         None
     }
     /// The workspace state of window `label`, for the host control channel's own-write marks.
@@ -315,10 +327,6 @@ pub trait ChatHandle: Send + Sync {
     fn note_vault_writes(&self, _rels: &[String]) -> Vec<String> {
         Vec::new()
     }
-    /// A run card whose call gave up for good (`finish_later` ran out of waiting) is closed: the
-    /// card disappears, a later answer is refused as unknown and no note is queued. The default
-    /// does nothing.
-    fn expire_run_card(&self, _request_id: &str) {}
     /// A place for one run of this chat (a Python run, a skill's script), asked at its start and
     /// held to its end ([`RunLease`]): the token the chat's Stop, end, window and vault stop it by
     /// (a run whose chat already ended is refused), and one of the chat's few places at once

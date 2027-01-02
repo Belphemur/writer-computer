@@ -1,6 +1,7 @@
 //! The `gateway.*` settings as the core reads them (SPECs/server-mode-spec.md §7).
 //! No I/O: the feature glue reads each key through the one host/settings layer and builds this.
 
+use crate::agent::events::AgentPermissionMode;
 use crate::config::ConfigValue;
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +16,6 @@ pub mod keys {
     pub const DEFAULT_MODEL: &str = "gateway.default-model";
     pub const DEFAULT_MODEL_BACKEND: &str = "gateway.default-model-backend";
     pub const COMMAND_APPROVALS: &str = "gateway.command-approvals";
-    pub const APPROVAL_TIMEOUT: &str = "gateway.approval-timeout";
     /// The feature switch (host-wide, outside the gateway fragment).
     pub const ENABLED: &str = "features.gateway.enabled";
     /// The host's agent setting the gateway lets the user change (outside the gateway fragment:
@@ -33,7 +33,6 @@ pub mod keys {
         DEFAULT_MODEL,
         DEFAULT_MODEL_BACKEND,
         COMMAND_APPROVALS,
-        APPROVAL_TIMEOUT,
     ];
 
     /// Every `gateway.*` string setting (one `GatewayConfig` field each).
@@ -48,49 +47,6 @@ pub mod keys {
     ];
 }
 
-/// The `gateway.approval-timeout` bounds and default, read once from the feature's settings
-/// schema fragment (the one source of defaults and bounds, shared with `ConfigSet` validation).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ApprovalTimeoutSpec {
-    pub default_secs: u64,
-    pub min_secs: u64,
-    pub max_secs: u64,
-}
-
-pub fn approval_timeout_spec() -> ApprovalTimeoutSpec {
-    static SPEC: std::sync::OnceLock<ApprovalTimeoutSpec> = std::sync::OnceLock::new();
-    *SPEC.get_or_init(|| {
-        let raw: serde_json::Value =
-            serde_json::from_str(include_str!("../../settings.schema.json"))
-                .expect("gateway settings.schema.json is valid");
-        let entry = raw
-            .get("settings")
-            .and_then(serde_json::Value::as_array)
-            .and_then(|list| {
-                list.iter().find(|e| {
-                    e.get("key").and_then(|k| k.as_str()) == Some("gateway.approval-timeout")
-                })
-            })
-            .expect("gateway settings schema declares gateway.approval-timeout");
-        let secs = |key: &str| {
-            entry
-                .get(key)
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or_else(|| panic!("gateway.approval-timeout has a {key}"))
-        };
-        ApprovalTimeoutSpec {
-            default_secs: secs("default"),
-            min_secs: secs("min"),
-            max_secs: secs("max"),
-        }
-    })
-}
-
-/// Seconds an unanswered approval or question waits before it is denied (the schema default).
-pub fn default_approval_timeout_secs() -> u64 {
-    approval_timeout_spec().default_secs
-}
-
 /// The `agent.permission-mode` option `name` means, whatever its case (a phone keyboard
 /// capitalises), or `None`. The options are the agent settings schema's.
 pub fn permission_mode_option(name: &str) -> Option<&'static str> {
@@ -101,8 +57,8 @@ pub fn permission_mode_option(name: &str) -> Option<&'static str> {
 }
 
 /// What a permission mode does with a file edit, in the few words `/mode` answers with (a test asks
-/// for one per option of the schema). Only edits: no mode decides a shell command of a host chat,
-/// [`GatewayConfig::command_words`] says what does.
+/// for one per option of the schema). Only edits: [`GatewayConfig::command_words`] says what becomes of
+/// a shell command.
 pub fn permission_mode_words(mode: &str) -> Option<&'static str> {
     Some(match mode {
         "manual" => "asks before editing files",
@@ -157,7 +113,7 @@ pub fn with_user(
     (true, Some(ConfigValue::List(users)))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GatewayConfig {
     pub homeserver: String,
@@ -168,23 +124,6 @@ pub struct GatewayConfig {
     pub default_model: String,
     pub default_model_backend: String,
     pub command_approvals: bool,
-    pub approval_timeout_secs: u64,
-}
-
-impl Default for GatewayConfig {
-    fn default() -> Self {
-        Self {
-            homeserver: String::new(),
-            bot_user: String::new(),
-            allowlist: Vec::new(),
-            default_project: String::new(),
-            default_agent: String::new(),
-            default_model: String::new(),
-            default_model_backend: String::new(),
-            command_approvals: false,
-            approval_timeout_secs: default_approval_timeout_secs(),
-        }
-    }
 }
 
 impl GatewayConfig {
@@ -196,14 +135,6 @@ impl GatewayConfig {
                 .unwrap_or_default()
         };
         let b = |key: &str| get(key).and_then(|v| v.as_bool()).unwrap_or(false);
-        let timeout_spec = approval_timeout_spec();
-        let n = |key: &str| {
-            get(key)
-                .and_then(|v| v.as_f64())
-                .filter(|n| n.is_finite())
-                .map(|n| n.clamp(timeout_spec.min_secs as f64, timeout_spec.max_secs as f64) as u64)
-                .unwrap_or(timeout_spec.default_secs)
-        };
         let allowlist = get(keys::ALLOWLIST)
             .and_then(|v| match v {
                 ConfigValue::List(list) => Some(
@@ -230,7 +161,6 @@ impl GatewayConfig {
             default_model: s(keys::DEFAULT_MODEL),
             default_model_backend: s(keys::DEFAULT_MODEL_BACKEND),
             command_approvals: b(keys::COMMAND_APPROVALS),
-            approval_timeout_secs: n(keys::APPROVAL_TIMEOUT),
         }
     }
 
@@ -265,10 +195,13 @@ impl GatewayConfig {
         }
     }
 
-    /// What becomes of a shell command of a host chat, whatever the permission mode: the shell gate
-    /// decides it by `gateway.command-approvals` alone (`ShellPolicy::Gateway`).
-    pub fn command_words(&self) -> &'static str {
-        if self.command_approvals {
+    /// What becomes of a shell command of a host chat in `mode`: in auto it runs unless the shell gate
+    /// refuses it (`ShellPolicy::GatewayAuto`), in every other mode `gateway.command-approvals` alone
+    /// decides (`ShellPolicy::Gateway`).
+    pub fn command_words(&self, mode: &str) -> &'static str {
+        if mode == AgentPermissionMode::Auto.as_cli_arg() {
+            "Shell commands run without asking."
+        } else if self.command_approvals {
             "No shell command runs without your approval."
         } else {
             "Shell commands are refused."
@@ -291,16 +224,11 @@ impl GatewayConfig {
             self.allowlist.push(user.to_string());
         }
     }
-
-    pub fn approval_timeout_ms(&self) -> u64 {
-        self.approval_timeout_secs.saturating_mul(1000)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::events::AgentPermissionMode;
     use crate::agent::host_settings::permission_mode;
     use std::collections::HashMap;
 
@@ -318,10 +246,6 @@ mod tests {
         assert_eq!(c, GatewayConfig::default());
         assert!(!c.is_configured());
         assert!(!c.command_approvals);
-        assert_eq!(
-            c.approval_timeout_secs,
-            approval_timeout_spec().default_secs
-        );
         assert!(c.allowlist.is_empty());
     }
 
@@ -354,7 +278,6 @@ mod tests {
             ),
             ("gateway.default-model", ConfigValue::String("m1".into())),
             ("gateway.command-approvals", ConfigValue::Bool(true)),
-            ("gateway.approval-timeout", ConfigValue::Number(90.0)),
         ]));
         assert!(c.is_configured());
         assert!(c.allowed("@a:m.example"));
@@ -364,7 +287,6 @@ mod tests {
         assert_eq!(c.default_agent, "opencode");
         assert_eq!(c.default_model, "m1");
         assert!(c.command_approvals);
-        assert_eq!(c.approval_timeout_secs, 90);
     }
 
     #[test]
@@ -398,29 +320,5 @@ mod tests {
         c.allow_once("@a:m");
         c.allow_once("@a:m");
         assert_eq!(c.allowlist, ["@a:m"]);
-    }
-}
-
-#[cfg(test)]
-mod schema_tests {
-    use super::*;
-
-    #[test]
-    fn the_timeout_spec_matches_the_settings_schema_fragment() {
-        let raw: serde_json::Value =
-            serde_json::from_str(include_str!("../../settings.schema.json")).unwrap();
-        let entry = raw["settings"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .find(|e| e["key"] == "gateway.approval-timeout")
-            .unwrap();
-        let spec = approval_timeout_spec();
-        assert_eq!(spec.default_secs, entry["default"].as_u64().unwrap());
-        assert_eq!(spec.min_secs, entry["min"].as_u64().unwrap());
-        assert_eq!(spec.max_secs, entry["max"].as_u64().unwrap());
-        assert_eq!(spec.default_secs, 300);
-        assert_eq!(spec.min_secs, 10);
-        assert_eq!(spec.max_secs, 3600);
     }
 }

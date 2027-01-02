@@ -13,8 +13,9 @@
 //! server, the bot, who may write to it) are read by the host alone and stay out, but for the one the
 //! shell gate asks ([`COMMAND_APPROVALS`]); secrets are never settings.
 //!
-//! Beside them it says whether the host runs scripts, and what the shell gate of a child needs to
-//! judge a command as the host does ([`HostFacts`]): a backend whose plugin asks `writer shell_gate` gets that answer in a child.
+//! Beside them it says what Python can do on the host, and what the shell gate of a child needs to
+//! judge a command as the host does ([`HostFacts`]): a backend whose plugin asks `writer shell_gate`
+//! gets that answer in a child. The host's socket is in the same folder ([`host_dir`]).
 
 use crate::config::{ConfigValue, Settings};
 use crate::features::{HostKind, HOST_ENV};
@@ -26,22 +27,25 @@ use std::path::{Path, PathBuf};
 /// The path of the copy, in the environment of a host's agent child.
 pub const SNAPSHOT_ENV: &str = "WRITER_HOST_SETTINGS";
 pub const SNAPSHOT_FILE: &str = "host-settings.json";
-const VERSION: u32 = 1;
+const VERSION: u32 = 3;
 const UNREADABLE: &str = "the Writer server's settings cannot be read, so nothing was run";
 
 /// May a chat with nobody at the screen run a shell command after an approval (`agent::gate_source`)?
 pub const COMMAND_APPROVALS: &str = "gateway.command-approvals";
 
-/// What the host is, for its children: what their shell gate needs, and whether it runs scripts.
+/// What the host is, for its children: what their shell gate needs, and what Python can do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct HostFacts {
     /// The host's private folder, which no command may touch.
     pub data_dir: PathBuf,
-    /// Do its agents run as a user of their own (`SpawnIdentity::for_host_data_dir`)?
-    pub own_user: bool,
-    /// This host runs no script (`pysandbox::on_host`): its children offer and send to none.
-    pub no_scripts: bool,
+    /// The folder of its agents' own folders, on a server that has one (`SpawnIdentity::new`).
+    pub agents: Option<PathBuf>,
+    /// What else no command may touch.
+    pub protected: Vec<PathBuf>,
+    /// What the host's Python sandbox can run. A child is told and never looks: it is in the agents'
+    /// confinement, where a sandbox of its own may not start though the host's does.
+    pub python: crate::pysandbox::Mode,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -70,7 +74,7 @@ pub fn write(dir: &Path, host: HostFacts, settings: &Settings) -> Result<(), Str
     };
     serde_json::to_vec(&snapshot)
         .map_err(|e| e.to_string())
-        .and_then(|bytes| crate::plugins::write_atomic_mode(dir, SNAPSHOT_FILE, &bytes, 0o640))
+        .and_then(|bytes| crate::plugins::write_atomic_mode(dir, SNAPSHOT_FILE, &bytes, 0o600))
         .map_err(|e| {
             let _ = std::fs::remove_file(dir.join(SNAPSHOT_FILE));
             format!("the settings for the agents could not be written ({e})")
@@ -151,10 +155,27 @@ fn current() -> Option<Result<Snapshot, String>> {
     }
 }
 
-/// Does the host this process is a child of run no script? `None` for a process that is no host's
-/// child; a copy that cannot be read says it runs none.
-pub fn no_scripts() -> Option<bool> {
-    Some(host()?.map_or(true, |h| h.no_scripts))
+/// What Python can do on the host this process is a child of; `None` for a process of no host. A copy
+/// that cannot be read says nothing runs.
+pub fn python() -> Option<crate::pysandbox::Mode> {
+    Some(host()?.map_or_else(crate::pysandbox::Mode::Nothing, |h| h.python))
+}
+
+/// What the copy in `dir` says Python can do, for the host that wrote it; `None` when it cannot be
+/// read.
+pub fn python_in(dir: &Path) -> Option<crate::pysandbox::Mode> {
+    let copy = read(Some(&dir.join(SNAPSHOT_FILE))).ok()?;
+    Some(copy.host.python)
+}
+
+/// The folder the host this process is a child of keeps for its children, its socket included
+/// (`spawn_identity::child_readable_dir`); `None` for a process of no host. A child's own data folder
+/// is the agents'.
+pub fn host_dir() -> Option<PathBuf> {
+    match Source::current() {
+        Source::Host(Some(path)) => path.parent().map(Path::to_path_buf),
+        Source::Host(None) | Source::Own => None,
+    }
 }
 
 /// The settings the host published for this process, read again at each call (`writer mcp` lives as

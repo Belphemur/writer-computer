@@ -24,7 +24,7 @@ import type {
   RemoteFollowSnapshot,
 } from "@/lib/features/remote-chats";
 import { createFeatureHost, defineFeature } from "@/lib/features/registry";
-import { createChat, isComposerDisabled } from "@features/agent/web/lib/reduce";
+import { createChat, isComposerDisabled, reduceEvent } from "@features/agent/web/lib/reduce";
 import type { AgentEvent, ChatSummary } from "@features/agent/web/lib/events";
 import {
   notifyChatMovedToServer,
@@ -54,6 +54,7 @@ import {
 } from "@features/agent/web/stores/remote-chat";
 import { chatFromNote } from "@features/agent/web/lib/chat-from-note";
 import { RemoteChatBar } from "@features/agent/web/components/remote-chat-bar";
+import { SkillsChip } from "@features/agent/web/components/skills-chip";
 import { QuestionCard } from "@features/agent/web/components/question-card";
 import { placeholder } from "@features/agent/web/components/composer";
 import type { Chat } from "@features/agent/web/lib/transcript";
@@ -154,6 +155,13 @@ function makeTarget(over: Partial<AgentRemoteChat<AgentEvent>> = {}) {
       stops.push(stop);
       return stop;
     }),
+    viewCard: vi.fn(async () => null),
+    answerCard: vi.fn(async () => ({ state: "taken" as const })),
+    enterSecret: vi.fn(async () => {}),
+    send: vi.fn(async () => ({ state: "taken" as const })),
+    cancelSend: vi.fn(async () => true),
+    fileStamps: vi.fn(async () => []),
+    picture: vi.fn(async () => "data:image/png;base64,AA=="),
     read: vi.fn(async () => ({ markdown: NOTE, summary: {} })),
     action: vi.fn(async () => ({ summary: { chatId: RID, title: "Renamed" } })),
     takeOver: vi.fn(async () => ({ markdown: NOTE, epoch: 3 })),
@@ -204,6 +212,49 @@ function seedChat(over: Partial<Chat> = {}): Chat {
 
 let container: HTMLDivElement;
 let root: Root;
+
+describe("the MCP servers of a followed chat", () => {
+  const mcpServers = [
+    { name: "notes", status: "connected" as const },
+    { name: "web", status: "needs-auth" as const },
+  ];
+  const chip = async (over: Partial<AgentRemoteChat<AgentEvent>>, remoteFollowing = true) => {
+    const { session } = reduceEvent(createChat(RID), {
+      type: "session-started",
+      sessionId: "s",
+      model: null,
+      cwd: "/v",
+      permissionMode: null,
+      tools: [],
+      slashCommands: [],
+      skills: [],
+      mcpServers,
+      cliVersion: null,
+    });
+    const chat = seedChat({ session, remoteFollowing });
+    if (remoteFollowing) startFollow(RID, makeTarget(over).target);
+    await act(async () => root.render(<SkillsChip chat={chat} />));
+    act(() => document.querySelector<HTMLElement>("[data-agent-skills-chip]")!.click());
+    return [...document.querySelectorAll<HTMLElement>("[data-agent-mcp-sign-in]")];
+  };
+
+  it("offers the sign-in where the server that runs it can show one", async () => {
+    const signInToMcp = vi.fn();
+    const buttons = await chip({ signInToMcp });
+    expect(buttons.map((b) => b.getAttribute("aria-label"))).toEqual(["Sign in to web"]);
+    act(() => buttons[0]!.click());
+    expect(signInToMcp).toHaveBeenCalledTimes(1);
+    expect(document.querySelector("[data-agent-skills-popover]")).toBeNull();
+  });
+
+  it("offers none for a server that cannot, or a chat of this computer", async () => {
+    expect(await chip({})).toEqual([]);
+    act(() => root.render(null));
+    stopFollow(RID);
+    expect(await chip({}, false)).toEqual([]);
+  });
+});
+
 beforeEach(() => {
   resetRemoteChatsForTests();
   container = document.createElement("div");
@@ -290,7 +341,14 @@ describe("agent remote chats: resolution and follow", () => {
     expect(chat.saveError ?? null).toBeNull();
     expect(JSON.stringify(chat.turns)).toContain("hello from the host");
     expect(useAgentStore.getState().notes[RID]).toBeUndefined();
-    expect(placeholder(chat, false)).toBe("Follow only — Take over to reply");
+    // this server does not say what it takes: it is older than a message from here
+    expect(placeholder(chat, false)).toBe("Update the server to reply from here.");
+    expect(placeholder({ ...chat, remoteFollowing: false }, false)).toBe(
+      "Follow only — Take over to reply",
+    );
+    expect(placeholder({ ...chat, remoteTakes: {} }, false)).toBe(
+      "Message this chat, @ to add context",
+    );
   });
 
   it("opening a note-derived chat does not replay the host ring onto its transcript", async () => {

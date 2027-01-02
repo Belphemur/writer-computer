@@ -13,11 +13,13 @@
 use super::api::BACKEND_CLAUDE;
 use super::binary::{self, AgentBinaryInfo};
 use super::claude_adapter::ClaudeAdapter;
-use super::claude_stream::{build_models_args, encode_models_request, parse_models};
+use super::claude_stream::{build_control_args, encode_models_request, parse_models};
 use super::config_sync::{McpProbe, ProbeTarget, MCP_LIST_TIMEOUT};
 use super::env;
 use super::events::McpServerStatus;
+use super::mcp_auth::{Begun, Failure, GivenNow, NotBegun, SignInAsk};
 use super::mcp_menu::{Applies, SwitchSpec};
+use super::mcp_servers::ReadServer;
 use super::mcp_wiring::ToolsAdapter;
 use super::roles::RoleAdapter;
 use super::skills_wiring::SkillsAdapter;
@@ -45,6 +47,10 @@ pub struct AgentModel {
     pub supports_effort: bool,
     /// The levels it takes, in the program's order (empty when it does not say).
     pub effort_levels: Vec<String>,
+    /// Does the model read images, and PDFs? `None`: the program does not say. What a "no" means is
+    /// `files::refuse_unreadable`.
+    pub images: Option<bool>,
+    pub pdfs: Option<bool>,
 }
 
 /// The model of `models` that `name` asks for: the listed id itself, else the alias the program
@@ -58,6 +64,12 @@ pub fn model_named<'a>(models: &'a [AgentModel], name: &str) -> Option<&'a Agent
             .iter()
             .find(|m| m.id != "default" && m.resolves_to.as_deref() == Some(bare))
     })
+}
+
+/// The model of `models` a chat runs on: `running` can carry its effort level (`<id>#<level>`).
+pub fn model_running<'a>(models: &'a [AgentModel], running: &str) -> Option<&'a AgentModel> {
+    model_named(models, running)
+        .or_else(|| model_named(models, running.split_once('#').map(|(id, _)| id)?))
 }
 
 /// `id` without a trailing `[…]` mark.
@@ -122,6 +134,30 @@ pub struct HelperCtx<'a> {
     pub injected_env: &'a [(String, String)],
 }
 
+/// Runs `work` where `backend`'s program runs for the window `label` and its vault `root`; `None` when
+/// the program is not found. Blocking.
+pub fn with_ctx<T>(
+    host: &dyn crate::features::Host,
+    sessions: &super::session::AgentSessions,
+    backend: &Backend,
+    label: &str,
+    root: &Path,
+    work: impl FnOnce(&HelperCtx<'_>) -> T,
+) -> Option<T> {
+    let own = crate::features::host_text(host, label, backend.ops().binary_setting());
+    let spawner = sessions.spawner();
+    let program = backend.ops().find(&spawner, own.as_deref())?;
+    let injected = sessions.ports().credentials().injected_env_for(backend.id);
+    Some(work(&HelperCtx {
+        spawner: &spawner,
+        program: &program,
+        cwd: root,
+        label,
+        root,
+        injected_env: &injected,
+    }))
+}
+
 /// A deleted chat: what its backend may still hold of it.
 pub struct ForgetCtx<'a> {
     pub label: &'a str,
@@ -172,6 +208,9 @@ pub struct ModelsCtx<'a> {
 
 /// Everything about a backend that touches its program.
 pub trait BackendOps: Send + Sync {
+    /// What a person calls the program, in a question of the desktop.
+    fn label(&self) -> &'static str;
+
     /// The settings this backend is started with.
     fn setting_keys(&self) -> &'static SettingKeys;
 
@@ -214,6 +253,50 @@ pub trait BackendOps: Send + Sync {
         probe: &dyn McpProbe,
     ) -> Result<Vec<McpServerStatus>, String>;
 
+    /// The MCP servers the user set up in this backend, each with its whole definition and the values
+    /// the backend says ([`ReadServer`]), as its own command or API answers: never its files. For
+    /// giving them to a Writer server (ADR 2026-12-31). `enabled` is the backend's own switch; the
+    /// caller adds Writer's. Blocking, and slow where each server is asked about. What is read here
+    /// can hold secrets in clear: nothing of it is logged (a source scan holds both readers to that).
+    fn mcp_definitions(
+        &self,
+        _ctx: &HelperCtx<'_>,
+        _probe: &dyn McpProbe,
+    ) -> Result<Vec<ReadServer>, String> {
+        Err("it does not say what its MCP servers are".into())
+    }
+
+    /// Can the program say how the servers a desktop gave this server do ([`BackendOps::mcp_check`])?
+    fn mcp_can_check(&self) -> bool {
+        false
+    }
+
+    /// How those do, asked now: where they are an argument of each chat, with the same one (`given`).
+    /// Blocking, and starts them.
+    fn mcp_check(
+        &self,
+        ctx: &HelperCtx<'_>,
+        _given: GivenNow<'_>,
+        probe: &dyn McpProbe,
+    ) -> Result<Vec<McpServerStatus>, String> {
+        self.mcp_list(ctx, probe)
+    }
+
+    /// Starts signing in to one of those servers; the answer is given to what comes back
+    /// (`mcp_auth::SignIn`). The program keeps the sign-in, where every chat of it finds it. Blocking.
+    fn mcp_auth_start(
+        &self,
+        _ctx: &HelperCtx<'_>,
+        _ask: &SignInAsk<'_>,
+    ) -> Result<Begun, NotBegun> {
+        Err(Failure::Unsupported.into())
+    }
+
+    /// The servers a desktop gave this server were replaced, and their values with them. For a
+    /// backend whose process outlives a chat's: the next use must start one with the new values. A
+    /// chat's own process is restarted by the caller. Blocking.
+    fn mcp_replaced(&self, _label: &str) {}
+
     /// Put the switches in force beyond the next start of a chat (a backend whose lever is a
     /// config it owns rewrites it here). Blocking. Nothing to do by default: Claude's switch is an
     /// argument of each spawn, read from the settings then.
@@ -249,6 +332,13 @@ pub trait BackendOps: Send + Sync {
         Err(ModelsFailure::NotListed)
     }
 
+    /// Whether [`BackendOps::models`] says what each model reads, and the program itself does not say
+    /// so of a file its model does not take (it goes on without it): a list that does not have it yet
+    /// is then asked for again before a chat sends a file. Default: no, the provider's error shows.
+    fn models_say_what_they_read(&self) -> bool {
+        false
+    }
+
     /// Why a chat of the window `label` may not run on the model `id` (the user switched it off);
     /// `None` when it may. Reads the settings now.
     fn refuse_model(&self, _label: &str, _id: &str) -> Option<String> {
@@ -263,6 +353,7 @@ pub trait BackendOps: Send + Sync {
     fn forget(&self, _ctx: &ForgetCtx<'_>) {}
 }
 
+/// One agent program Writer can drive.
 pub struct Backend {
     /// The id the `agent.turn-finished` point, the chat note and the settings know the backend by.
     pub id: &'static str,
@@ -335,7 +426,20 @@ pub(crate) const FAKE_SWITCHES: SwitchSpec = SwitchSpec {
 
 struct ClaudeOps;
 
+/// Where the CLI is asked about its MCP servers.
+fn mcp_target(ctx: &HelperCtx<'_>) -> ProbeTarget {
+    ProbeTarget {
+        program: ctx.program.to_path_buf(),
+        cwd: ctx.cwd.to_path_buf(),
+        env: env::current_with(ctx.spawner.identity().as_deref(), ctx.injected_env, None),
+    }
+}
+
 impl BackendOps for ClaudeOps {
+    fn label(&self) -> &'static str {
+        &super::chat_fold::agent_backends().claude_name
+    }
+
     fn setting_keys(&self) -> &'static SettingKeys {
         &super::chat_fold::agent_backends().claude_keys
     }
@@ -381,15 +485,34 @@ impl BackendOps for ClaudeOps {
         ctx: &HelperCtx<'_>,
         probe: &dyn McpProbe,
     ) -> Result<Vec<McpServerStatus>, String> {
-        probe.probe(
-            &ProbeTarget {
-                program: ctx.program.to_path_buf(),
-                cwd: ctx.cwd.to_path_buf(),
-                env: env::current_with(ctx.spawner.identity().as_deref(), ctx.injected_env, None),
-            },
-            MCP_LIST_TIMEOUT,
-            ctx.spawner,
-        )
+        probe.probe(&mcp_target(ctx), MCP_LIST_TIMEOUT, ctx.spawner)
+    }
+
+    fn mcp_definitions(
+        &self,
+        ctx: &HelperCtx<'_>,
+        probe: &dyn McpProbe,
+    ) -> Result<Vec<ReadServer>, String> {
+        let marks = ClaudeAdapter.reference_marks();
+        super::claude_mcp::definitions(marks, &mcp_target(ctx), ctx.spawner, probe)
+    }
+
+    fn mcp_can_check(&self) -> bool {
+        true
+    }
+
+    /// Its own `mcp list` knows its config files only: the servers of a desktop are arguments.
+    fn mcp_check(
+        &self,
+        ctx: &HelperCtx<'_>,
+        given: GivenNow<'_>,
+        _probe: &dyn McpProbe,
+    ) -> Result<Vec<McpServerStatus>, String> {
+        super::claude_signin::check(ctx, given)
+    }
+
+    fn mcp_auth_start(&self, ctx: &HelperCtx<'_>, ask: &SignInAsk<'_>) -> Result<Begun, NotBegun> {
+        super::claude_signin::start(ctx, ask)
     }
 
     fn connect(&self, init: TransportInit) -> Result<Arc<dyn Transport>, String> {
@@ -404,7 +527,7 @@ impl BackendOps for ClaudeOps {
         let stdout = binary::run_capture_partial(
             ctx.spawner,
             ctx.program,
-            &build_models_args(),
+            &build_control_args(),
             &std::env::temp_dir(),
             Some(&encode_models_request()),
             MODELS_TIMEOUT,
@@ -485,6 +608,8 @@ mod tests {
                 description: None,
                 supports_effort: false,
                 effort_levels: Vec::new(),
+                images: None,
+                pdfs: None,
             })
             .collect();
         for case in vectors["cases"].as_array().unwrap() {
@@ -616,7 +741,7 @@ mod tests {
         assert!(!format!("{models:?}").contains("secret"));
         let read = |name: &str| std::fs::read_to_string(dir.path().join(name)).unwrap();
         assert_eq!(read("stdin").trim(), encode_models_request());
-        assert_eq!(read("argv").trim(), build_models_args().join(" "));
+        assert_eq!(read("argv").trim(), build_control_args().join(" "));
         assert_eq!(
             std::fs::canonicalize(read("cwd").trim()).unwrap(),
             std::fs::canonicalize(std::env::temp_dir()).unwrap()
@@ -647,7 +772,10 @@ mod tests {
             ClaudeOps.models(&ctx_of(&Spawner::detached(), &program)),
             Err(ModelsFailure::Failed)
         );
-        assert!(began.elapsed() < crate::test_script::PATIENCE);
+        // (`Failed` is also what a program that could not start gives, at once)
+        let took = began.elapsed();
+        assert!(took >= MODELS_TIMEOUT, "it never started: {took:?}");
+        assert!(took < crate::test_script::PATIENCE);
         let pid = std::fs::read_to_string(dir.path().join("pid")).unwrap();
         let alive = std::process::Command::new("kill")
             .args(["-0", pid.trim()])
@@ -773,6 +901,10 @@ mod tests {
     fn the_default_is_no_list() {
         struct Bare;
         impl BackendOps for Bare {
+            fn label(&self) -> &'static str {
+                "A test"
+            }
+
             fn setting_keys(&self) -> &'static SettingKeys {
                 SettingKeys::of_a_test()
             }

@@ -36,6 +36,7 @@ use super::in_force::Expectation;
 use super::opencode_api::{self as api, Info, SseParser, WireEvent, MIN_VERSION};
 use super::plugin_tools;
 use crate::agent::mcp_menu::Switches;
+use crate::agent::mcp_servers::{ReadServer, VAR_PREFIX};
 use crate::features::scope::Spawner;
 use crate::features::HostKind;
 use crate::spawn_identity::ChildFiles;
@@ -112,6 +113,8 @@ pub type Sink = Arc<dyn Fn(ChatInput) + Send + Sync>;
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Stored {
     pub mcp_on: Vec<String>,
+    /// The servers a desktop gave this server that are on ([`Overrides::mcp_given`]).
+    pub mcp_given: std::collections::BTreeMap<String, Value>,
     pub providers_off: Vec<String>,
 }
 
@@ -211,8 +214,8 @@ pub struct ServerSettings {
     /// settings (see [`shell_wrapper`]): `<files>/opencode/writer-shell`.
     pub shell_wrapper: PathBuf,
     /// Where the config, the config home, the wrapper and the plugin must live, and the modes that
-    /// let the server read them: the app data directory, or on a Writer server, where the program
-    /// runs as another user, the folder that user only reads.
+    /// let the server read them: the app data directory, or on a Writer server, whose agents
+    /// are kept from that one, the folder they only read.
     pub files: ChildFiles,
     /// The app data directory: the switches that say which tools are in force.
     pub app_data: PathBuf,
@@ -253,8 +256,9 @@ pub const SHELL_WRAPPER_NAME: &str = "writer-shell";
 
 /// What Writer sets for the server and no command the agent runs has any business seeing: the
 /// password, Writer's config, the switches and the config home. [`isolated_env`] sets exactly
-/// these (a test says so) and [`shell_wrapper`] unsets exactly these.
-const SERVER_VARS: [&str; 5] = [
+/// these (a test says so) and [`shell_wrapper`] unsets exactly these; an MCP server a desktop gave this
+/// server gets them empty.
+pub(super) const SERVER_VARS: [&str; 5] = [
     "OPENCODE_SERVER_PASSWORD",
     "OPENCODE_CONFIG",
     "OPENCODE_DISABLE_PROJECT_CONFIG",
@@ -343,11 +347,15 @@ pub fn isolated_env(
 /// It does not hide anything from the process table: `ps -E` of the server's pid, by the same user,
 /// still shows its environment (12c). The password stays mandatory; there is no socket or file
 /// option in 2.4.0 (spec 10.9).
-pub fn shell_wrapper() -> String {
+///
+/// `also` are more names to unset: the variables of the MCP servers' values, which are for those
+/// servers.
+pub fn shell_wrapper(also: &[String]) -> String {
     let unset = SERVER_VARS
         .iter()
         .chain([&EXTRA_PASSWORD_VAR])
         .copied()
+        .chain(also.iter().map(String::as_str))
         .collect::<Vec<_>>()
         .join(" ");
     let posix = crate::agent::bash_rules::posix_shells().join("|");
@@ -369,7 +377,7 @@ pub fn shell_wrapper() -> String {
 
 /// The wrapper, written fresh at every start (a changed script is never left behind) and made
 /// executable.
-fn write_shell_wrapper(settings: &ServerSettings) -> Result<(), ServerError> {
+fn write_shell_wrapper(settings: &ServerSettings, also: &[String]) -> Result<(), ServerError> {
     let failed = || ServerError::Failed("OpenCode's shell wrapper could not be written".into());
     if !settings.shell_wrapper_is_ours() {
         return Err(failed());
@@ -380,8 +388,8 @@ fn write_shell_wrapper(settings: &ServerSettings) -> Result<(), ServerError> {
     ) else {
         return Err(failed());
     };
-    let text = shell_wrapper();
-    let wrapper_mode = settings.files.program_mode();
+    let text = shell_wrapper(also);
+    let wrapper_mode = 0o700;
     // already there, the same and executable: nothing to write
     #[cfg(unix)]
     {
@@ -745,7 +753,7 @@ impl OpencodeServer {
     }
 
     fn start(&self) -> Result<Connection, ServerError> {
-        let own = match self.inner.settings.files.for_another_user() {
+        let own = match self.inner.settings.files.for_a_servers_agent() {
             true => GlobalConfig::SkippedOnServer,
             false => GlobalConfig::Loaded,
         };
@@ -776,9 +784,9 @@ impl OpencodeServer {
             files
                 .make_folder(&inner.settings.folder())
                 .and_then(|()| files.make_folder(home))
-                // OpenCode makes its folder in its config home; a program of another user may not,
+                // OpenCode makes its folder in its config home; a server's agent may not write there,
                 // and finds it made
-                .and_then(|()| match files.for_another_user() {
+                .and_then(|()| match files.for_a_servers_agent() {
                     true => files.make_folder(&home.join(OPENCODE_CONFIG_FOLDER)),
                     false => Ok(()),
                 })
@@ -786,7 +794,13 @@ impl OpencodeServer {
                     ServerError::Failed("OpenCode's config folder could not be made".into())
                 })?;
         }
-        write_shell_wrapper(&inner.settings)?;
+        let inherited = (inner.inherited)();
+        let of_mcp = inherited
+            .iter()
+            .filter(|(k, _)| k.starts_with(VAR_PREFIX))
+            .map(|(k, _)| k.clone())
+            .collect::<Vec<_>>();
+        write_shell_wrapper(&inner.settings, &of_mcp)?;
         // the deny-all policies are on disk before the first call that boots the location, which
         // is what starts the user's servers (capture C1)
         self.write_config(Reload::None)?;
@@ -796,7 +810,7 @@ impl OpencodeServer {
         let spec = LaunchSpec {
             program: inner.settings.program.clone(),
             root: inner.settings.root.clone(),
-            env: isolated_env((inner.inherited)(), &password, &inner.settings, mode),
+            env: isolated_env(inherited, &password, &inner.settings, mode),
             password,
         };
         let process = inner.launcher.launch(&spec).map_err(|e| match e {
@@ -1076,13 +1090,17 @@ impl OpencodeServer {
             }
         }
         let learned = self.inner.learned.lock();
-        let known: Vec<String> = learned.mcp.iter().cloned().collect();
+        // a server a desktop gave this one is known by its name too
+        let known = learned.mcp.iter().chain(stored.mcp_given.keys());
+        let known: std::collections::BTreeSet<String> = known.cloned().collect();
+        let known: Vec<String> = known.into_iter().collect();
         // the known servers that are on, and the switched-on keys the server has not named (yet)
         let mut mcp_on: Vec<String> = known.iter().filter(|n| sw.on(n)).cloned().collect();
         mcp_on.extend(sw.switched.iter().cloned());
         Overrides {
             mcp_on,
             mcp_known: known,
+            mcp_given: stored.mcp_given,
             foreign_agents: learned.agents.iter().cloned().collect(),
             providers_off: stored.providers_off,
             user_skills,
@@ -1125,7 +1143,7 @@ impl OpencodeServer {
         settings.files.make_folder(dir).map_err(|_| {
             ServerError::Failed("OpenCode's config folder could not be made".into())
         })?;
-        crate::plugins::write_atomic_mode(dir, name, text.as_bytes(), settings.files.file_mode())
+        crate::plugins::write_atomic_mode(dir, name, text.as_bytes(), 0o600)
             .map_err(|_| ServerError::Failed("OpenCode's config could not be written".into()))?;
         *inner.expect.lock() = Expectation::of(&doc);
         // a server that is up has read the old file
@@ -1226,7 +1244,8 @@ impl OpencodeServer {
             codemode: table.name_of(Role::Codemode).unwrap_or("execute"),
             edit: table.name_of(Role::Replace).unwrap_or("edit"),
         };
-        let text = plugin_tools::render(prefix, &tools, &key_file, &names);
+        let asks_shell = settings.host == HostKind::Host;
+        let text = plugin_tools::render(prefix, &tools, &key_file, &names, asks_shell);
         let entry = json!({
             "package": plugin_tools::dir_of(&settings.config_file),
             "options": {"reloadKey": plugin_tools::reload_key(&text)},
@@ -1323,6 +1342,46 @@ impl OpencodeServer {
         let _one = self.inner.start_lock.lock();
         if let Some(live) = self.inner.live.lock().take() {
             live.process.stop();
+        }
+    }
+
+    /// Ends the process of a server whose environment is another one now (the values of its MCP
+    /// servers): the next use starts a new one. Its chats hear of a clean end, which an idle one
+    /// takes without a word. Blocks.
+    pub fn end_process(&self) {
+        let _one = self.inner.start_lock.lock();
+        let live = self.inner.live.lock();
+        let process = live.as_ref().map(|l| (l.epoch, Arc::clone(&l.process)));
+        drop(live);
+        let Some((epoch, process)) = process else {
+            return;
+        };
+        let clean = ExitInfo {
+            code: Some(0),
+            signal: None,
+        };
+        self.inner.down(epoch, clean);
+        process.stop();
+    }
+
+    /// The user's own MCP servers, whole (`mcp_servers::definitions`). Nothing of the answer is
+    /// logged: it has their secrets in clear.
+    pub fn mcp_definitions(&self) -> Result<Vec<ReadServer>, String> {
+        let client = self.connection().ok_or("OpenCode is not running")?.client;
+        if self.global_config() != Some(GlobalConfig::Loaded) {
+            return Err("your OpenCode config is not loaded".into());
+        }
+        let wait = self.inner.settings.waits.config_read;
+        let reply = self.inner.io.call(
+            async move { client.request(&api::CONFIG, &[], &[], None, wait).await },
+            wait,
+        );
+        match reply {
+            Some(Ok(reply)) => Ok(super::mcp_servers::definitions(
+                &reply,
+                &self.inner.settings.config_file,
+            )),
+            _ => Err("OpenCode did not answer".into()),
         }
     }
 
@@ -1467,6 +1526,17 @@ impl Inner {
             _ => {}
         }
         false
+    }
+
+    /// A permission request nobody would ever answer, as its session and its id: on a server, one of a
+    /// session no chat owns (an agent can make one through OpenCode's own API). Its call would wait for
+    /// good. On the desktop a chat that was closed shows it when it is opened again.
+    fn unanswerable(&self, ev: &WireEvent) -> Option<(String, String)> {
+        if self.settings.host != HostKind::Host || ev.kind != "permission.asked" {
+            return None;
+        }
+        let session = ev.session_id().filter(|s| self.sink_of(s).is_none())?;
+        Some((session.to_string(), ev.data["id"].as_str()?.to_string()))
     }
 
     /// One frame of the stream.
@@ -1629,6 +1699,23 @@ async fn reload(inner: &Arc<Inner>, stop_on_failure: bool) -> Result<(), super::
     Ok(())
 }
 
+/// Said to the agent of a request [`Inner::unanswerable`] names.
+const NO_CHAT: &str = "Writer runs this only in a chat it opened";
+
+async fn refuse(client: Client, session: String, id: String) {
+    let body = api::PermissionReplyBody {
+        decision: "reject".into(),
+        message: Some(NO_CHAT.into()),
+    };
+    let args = [("sessionID", session.as_str()), ("requestID", id.as_str())];
+    let sent = client
+        .send(&api::PERMISSION_REPLY, &args, &body, SHORT)
+        .await;
+    if sent.is_err() {
+        log::warn!(target: "opencode", "opencode: a request of a session no chat owns was not refused");
+    }
+}
+
 /// The one `GET /api/event` subscription of one server process, until the process is gone.
 async fn stream_task(
     inner: Weak<Inner>,
@@ -1674,6 +1761,9 @@ async fn stream_task(
                         }
                         inner_arc.plugin_calls.observe(&ev.kind, &ev.data);
                         let due = inner_arc.track(&ev);
+                        if let Some((session, id)) = inner_arc.unanswerable(&ev) {
+                            inner_arc.io.spawn(refuse(client.clone(), session, id));
+                        }
                         inner_arc.dispatch(ev);
                         if due {
                             // the last turn ended: the reload that waited for it goes now, off
@@ -1736,8 +1826,6 @@ struct ChildProcess {
     child: Arc<Mutex<crate::features::scope::ScopedChild>>,
     pid: u32,
     exit: Arc<Mutex<Option<ExitInfo>>>,
-    /// The host spawn identity (children run as the agent uid; the host has no CAP_KILL).
-    identity: Option<Arc<crate::spawn_identity::SpawnIdentity>>,
 }
 
 impl Process for ChildProcess {
@@ -1760,11 +1848,7 @@ impl Process for ChildProcess {
             return;
         }
         #[cfg(unix)]
-        if let Err(e) = crate::spawn_identity::send_signal(
-            self.identity.as_deref(),
-            -(self.pid as i32),
-            libc::SIGTERM,
-        ) {
+        if let Err(e) = crate::spawn_identity::send_signal(-(self.pid as i32), libc::SIGTERM) {
             log::warn!(
                 target: "opencode",
                 "opencode: could not send SIGTERM to the server group: {e}"
@@ -1939,7 +2023,7 @@ impl Launcher for ProcessLauncher {
             spec.env.len()
         );
         let began = Instant::now();
-        let mut cmd = std::process::Command::new(&spec.program);
+        let mut cmd = self.spawner.command(&spec.program);
         cmd.args(SERVE_ARGS)
             .current_dir(&spec.root)
             .env_clear()
@@ -2023,7 +2107,6 @@ impl Launcher for ProcessLauncher {
             child,
             pid,
             exit,
-            identity: self.spawner.identity(),
         };
         // what a start that failed says, to the log and to the chat (stderr tail redacted)
         let fail = |reason: &str, exit: Option<ExitInfo>| {

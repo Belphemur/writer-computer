@@ -15,9 +15,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 const FOLDER: &str = "agent-models";
-/// The shape of the file; another version is read as "no list known" and rewritten at the next
-/// refresh.
-const VERSION: u32 = 1;
+/// The shape of the file. Version 1 had no `images` and `pdfs`: its rows are read as "the program
+/// does not say". Any other version is "no list known"; both are rewritten at the next refresh.
+const VERSION: u32 = 2;
+const OLDEST: u32 = 1;
 
 #[derive(Serialize, Deserialize)]
 struct Stored {
@@ -40,9 +41,18 @@ fn folder(data_dir: &Path) -> PathBuf {
 
 /// The list the backend gave last, or `None` (no file, unreadable, another version, or empty).
 pub fn read(data_dir: &Path, backend: &str) -> Option<Vec<AgentModel>> {
+    stored(data_dir, backend).map(|stored| stored.models)
+}
+
+/// Is there a list of this version: one that says what its models read, where the program does?
+pub fn is_current(data_dir: &Path, backend: &str) -> bool {
+    stored(data_dir, backend).is_some_and(|stored| stored.version == VERSION)
+}
+
+fn stored(data_dir: &Path, backend: &str) -> Option<Stored> {
     let path = folder(data_dir).join(file_name(backend)?);
     let stored: Stored = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
-    (stored.version == VERSION && !stored.models.is_empty()).then_some(stored.models)
+    ((OLDEST..=VERSION).contains(&stored.version) && !stored.models.is_empty()).then_some(stored)
 }
 
 /// Keeps `models` as the backend's last list, atomically. An empty list is never kept (it would
@@ -76,9 +86,16 @@ pub fn forget(data_dir: &Path, backend: &str) {
     }
 }
 
-/// Asks the backend's program for its models and keeps the answer as the last known list. A
-/// failure keeps nothing (the last list stays); a list that cannot be written is logged and
-/// still returned.
+/// Keeps `models` as the backend's last list; one that cannot be written is logged, and the last
+/// one stays.
+pub fn keep(data_dir: Option<&Path>, backend: &str, models: &[AgentModel]) {
+    if let Some(Err(e)) = data_dir.map(|dir| write(dir, backend, models)) {
+        log::warn!(target: "agent", "agent: the model list was not kept: {e}");
+    }
+}
+
+/// Asks the backend's program for its models and keeps the answer ([`keep`]). A failure keeps
+/// nothing: the last list stays.
 pub fn ask_and_keep(
     ops: &dyn BackendOps,
     ctx: &ModelsCtx<'_>,
@@ -86,11 +103,7 @@ pub fn ask_and_keep(
     backend: &str,
 ) -> Result<Vec<AgentModel>, ModelsFailure> {
     let models = ops.models(ctx)?;
-    if let Some(dir) = data_dir {
-        if let Err(e) = write(dir, backend, &models) {
-            log::warn!(target: "agent", "agent: the model list was not kept: {e}");
-        }
-    }
+    keep(data_dir, backend, &models);
     Ok(models)
 }
 
@@ -138,6 +151,24 @@ impl Probes {
 }
 
 #[cfg(test)]
+pub(crate) mod tests_support {
+    use super::*;
+
+    /// The kept list as the version before this one wrote it.
+    pub(crate) fn make_old(data_dir: &Path, backend: &str) {
+        let path = folder(data_dir).join(file_name(backend).unwrap());
+        let mut stored: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        stored["version"] = OLDEST.into();
+        std::fs::write(&path, stored.to_string()).unwrap();
+    }
+
+    pub(crate) fn forget(data_dir: &Path, backend: &str) {
+        std::fs::remove_file(folder(data_dir).join(file_name(backend).unwrap())).unwrap();
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
@@ -151,6 +182,8 @@ mod tests {
             description: Some("a line".into()),
             supports_effort: true,
             effort_levels: vec!["low".into(), "high".into()],
+            images: Some(true),
+            pdfs: Some(false),
         }
     }
 
@@ -196,7 +229,9 @@ mod tests {
                 "description",
                 "effortLevels",
                 "id",
+                "images",
                 "label",
+                "pdfs",
                 "resolvesTo",
                 "supportsEffort"
             ]
@@ -214,6 +249,21 @@ mod tests {
         assert_eq!(read(dir.path(), "claude"), None);
         std::fs::write(&path, r#"{"version":99,"models":[]}"#).unwrap();
         assert_eq!(read(dir.path(), "claude"), None);
+    }
+
+    #[test]
+    fn a_list_of_version_1_is_still_known_and_does_not_say_what_its_models_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("agent-models")).unwrap();
+        let old = r#"{"version":1,"models":[{"id":"opus","resolvesTo":null,"label":"Opus",
+            "description":null,"supportsEffort":false,"effortLevels":[]}]}"#;
+        std::fs::write(dir.path().join("agent-models/claude.json"), old).unwrap();
+        let kept = read(dir.path(), "claude").unwrap();
+        assert_eq!((kept[0].images, kept[0].pdfs), (None, None));
+        assert_eq!(kept[0].id, "opus");
+        assert!(!is_current(dir.path(), "claude") && !is_current(dir.path(), "other"));
+        write(dir.path(), "claude", &kept).unwrap();
+        assert!(is_current(dir.path(), "claude"));
     }
 
     #[test]

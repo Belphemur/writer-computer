@@ -57,6 +57,8 @@ pub struct Env<'a> {
     /// vault ` rw` line of a skill counts for nothing, and a run that can send data out says it
     /// reads the whole vault.
     pub layered: bool,
+    /// What a script can do here (`app_run::mode_of`).
+    pub mode: crate::pysandbox::Mode,
     /// A vault or project skill's run may change its own `references/` and `assets/` on this
     /// machine's layer (`Layer::writes_skill_data`): what the card says.
     pub data_writes: bool,
@@ -261,7 +263,6 @@ pub fn python_offered(
     machine: impl FnOnce(&crate::pysandbox::Settings) -> bool,
 ) -> bool {
     crate::features::cli_enabled(data_dir, "python")
-        && crate::pysandbox::on_host::refusal(Some(data_dir)).is_none()
         && machine(&crate::pysandbox::settings_from_config(data_dir))
 }
 
@@ -357,7 +358,7 @@ fn online_blocked(env: &Env<'_>) -> Option<String> {
     let on = env
         .data_dir
         .is_some_and(|d| crate::pysandbox::settings_from_config(d).network);
-    crate::pysandbox::app_run::online_blocked_note(on)
+    crate::pysandbox::app_run::online_blocked_note(on, || env.mode.clone())
 }
 
 fn outcome_of(w: &Write, plan: &Plan, status: Status, review_id: Option<String>) -> Outcome {
@@ -985,6 +986,17 @@ pub fn handle_run(env: &Env<'_>, root: &Path, run: RunArgs) -> Result<RunDecisio
             (parsed.online(), parsed.timeout())
         }
     };
+    // no answer of the user makes this machine's sandbox run online: refused before a card (the
+    // setting is theirs to turn on, so the card says that one)
+    if let Some(why) = online
+        .then(|| crate::pysandbox::app_run::online_blocked_note(true, || env.mode.clone()))
+        .flatten()
+    {
+        return Err(format!(
+            "`{}` uses the network, so it was not run. {why}",
+            skill.name
+        ));
+    }
     // ADR 2026-12-11, 6: a vault ` rw` line of the skill counts for nothing where scripts get a
     // copy-on-write vault (the folders above already left it out), and a run that can send data out
     // says it reads the whole vault, in the card, the digest and the remembered approval
@@ -1353,6 +1365,8 @@ mod tests {
         chat_run: Box<ChatRunFn>,
         /// The vault has a copy-on-write layer for scripts (`Env::layered`).
         layered: bool,
+        /// What a script can do (`Env::mode`), whatever this machine has.
+        mode: crate::pysandbox::Mode,
     }
 
     impl Fixture {
@@ -1373,6 +1387,7 @@ mod tests {
                 chat_run: Box::new(move |k| held.borrow().get(k).cloned()),
                 chat_held,
                 layered: false,
+                mode: crate::pysandbox::Mode::Online,
                 reviews: Reviews::default(),
                 secrets: Recording::default(),
                 allow: super::super::manifests::WithManifests::new(
@@ -1406,6 +1421,7 @@ mod tests {
                 owner: false,
                 auto,
                 layered: self.layered,
+                mode: self.mode.clone(),
                 data_writes: true,
                 chat_temp: false,
                 now: Instant::now(),
@@ -3987,13 +4003,11 @@ mod tests {
         let card = shown(&f, &first);
         assert!(card.online && !card.was_online && card.kind == "create");
         // the setting is off in this fixture: the card says so in one line
-        assert!(card.online_blocked.is_some());
-        if !cfg!(target_os = "linux") {
-            assert_eq!(
-                card.online_blocked.as_deref(),
-                Some("Online runs are off in Settings > Agent")
-            );
-        }
+        let why = card.online_blocked.as_deref().unwrap_or_default();
+        assert!(
+            why.contains("turn it on in Writer's Settings > Agent > Python"),
+            "{why}"
+        );
         assert!(!f.root.join(".agents/skills/net-one").exists());
         // approved with the network: written online, in the same call that took the ticket
         answer_net(&f, &first, false);
@@ -4833,6 +4847,20 @@ mod tests {
                 .any(crate::pysandbox::grants::is_whole_vault),
             "the card says it reads the whole vault"
         );
+    }
+
+    /// On a server whose sandbox runs offline only, approving an online skill could run nothing: it
+    /// is refused with the reason and no card. An offline one is asked as ever.
+    #[test]
+    fn where_scripts_run_offline_only_an_online_skill_is_refused_with_no_card() {
+        let mut f = Fixture::new();
+        f.mode = crate::pysandbox::Mode::OfflineOnly("the reason".into());
+        skill_with_script(&f, "net", ONLINE, "print(1)\n");
+        skill_with_script(&f, "local", "", "print(1)\n");
+        let refused = handle_run(&f.env(false), &f.root, run_args("net"));
+        let why = refused.err().expect("no card");
+        assert!(why.contains("`net`") && why.contains("the reason"), "{why}");
+        assert!(run_needs_card(&f, "local").is_some());
     }
 
     /// A run that can send the vault out is remembered for the project like any guarded

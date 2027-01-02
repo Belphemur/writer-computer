@@ -133,6 +133,16 @@ pub fn list(data_dir: &Path) -> Result<Vec<DeviceRecord>, String> {
     Ok(load_doc(data_dir)?.devices)
 }
 
+/// What the user calls a paired desktop.
+pub fn name_of(data_dir: &Path, device_id: &str) -> String {
+    list(data_dir)
+        .ok()
+        .and_then(|all| all.into_iter().find(|d| d.device_id == device_id))
+        .map(|d| d.name.trim().to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| "a desktop".into())
+}
+
 /// Authenticate a device token: the record whose stored hash matches (constant-time compare), or
 /// `None`. Every stored hash is compared so a hit does not short-circuit visibly.
 pub fn authenticate(data_dir: &Path, token: &str) -> Result<Option<DeviceRecord>, String> {
@@ -244,6 +254,14 @@ pub fn replaced_ids(data_dir: &Path, device_id: &str) -> Result<Vec<String>, Str
         IdOf::Current(at) => doc.devices.swap_remove(at).replaced_ids,
         _ => Vec::new(),
     })
+}
+
+/// Is the device that had `id` when it connected still paired, under that id or a newer one?
+pub fn is_paired(data_dir: &Path, id: &str) -> Result<bool, String> {
+    let _guard = DEVICES_LOCK.lock();
+    let doc = load_doc(data_dir)?;
+    let whose = id_of(data_dir, &doc, id);
+    Ok(matches!(whose, IdOf::Current(_) | IdOf::Replaced(_)))
 }
 
 /// The id the device that a note calls `id` is paired under now: `id` itself unless a record

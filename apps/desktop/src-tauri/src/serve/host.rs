@@ -18,6 +18,22 @@ use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, Weak};
 
+/// The secret store of one server.
+pub struct HostStore {
+    pub secrets: PluginSecrets,
+    /// The server's own secrets go in too (`host_secret`): it is not a plain file.
+    pub encrypted: bool,
+}
+
+impl From<PluginSecrets> for HostStore {
+    fn from(secrets: PluginSecrets) -> Self {
+        Self {
+            secrets,
+            encrypted: false,
+        }
+    }
+}
+
 /// The headless host of one vault. Cloneable (shared inner state).
 #[derive(Clone)]
 pub struct ServeHost {
@@ -30,7 +46,8 @@ pub type ServeIpcHost = ServeHost;
 struct ServeHostInner {
     data_dir: PathBuf,
     vault: PathBuf,
-    /// The one resolved host spawn identity (`Some` in container mode, `None` on a bare machine).
+    /// What this server's agent children start with (`None` with no `--agents-dir`, as outside the
+    /// image).
     identity: Option<crate::spawn_identity::SpawnIdentity>,
     /// The host-owned per-label workspace state (the desktop's `AppState` equivalent).
     state: AppState,
@@ -38,13 +55,22 @@ struct ServeHostInner {
     indices: IndexRegistry,
     /// The composition root's runtime, set once the features are composed (§2.2).
     features: RwLock<Option<Arc<Features>>>,
-    /// The host secret store: `run_host` passes the file-backed `FileBackend` through
-    /// [`ServeHost::with_secrets`]; `None` on a host built without one (tests).
+    /// The host secret store; `None` on a host built without one (tests).
     secrets: Option<Arc<PluginSecrets>>,
+    /// [`HostStore::encrypted`].
+    encrypted: bool,
     /// The host's in-process app link for agent tools (built lazily on first use).
-    app_link: OnceLock<Arc<dyn crate::agent::ports::AppLinkPort>>,
+    app_link: OnceLock<Arc<HostAppLink>>,
+    /// The socket of the agents' `writer` commands, the desktop's own (`commands/ipc.rs`), while the
+    /// host serves it.
+    socket: parking_lot::Mutex<Option<crate::ipc::server::ServerHandle>>,
+    /// Why there is no socket, in words for the person (`host.info`).
+    no_socket: OnceLock<String>,
     /// The host→desktop `Ask` hub shared with the control listener (`ownership.request`).
     ask_hub: Arc<crate::control::server::AskHub>,
+    /// What a test states about online runs, in place of this machine's sandbox.
+    #[cfg(test)]
+    runs_online: parking_lot::Mutex<Option<bool>>,
 }
 
 impl std::fmt::Debug for ServeHost {
@@ -62,36 +88,26 @@ impl ServeHost {
     /// settings layer is installed on the implicit [`crate::serve::SERVE_LABEL`] workspace state;
     /// the vault is opened later by [`crate::workspace::open_host`].
     pub fn new(data_dir: PathBuf, vault: PathBuf, settings: Settings) -> Result<Self, AppError> {
-        Self::build(data_dir, vault, settings, None)
+        Self::with_agents(data_dir, vault, settings, None, None)
     }
 
-    /// [`ServeHost::new`] with a secret store: `run_host` passes the host's `FileBackend` here
-    /// (tests use it too).
+    /// [`ServeHost::new`] with a secret store.
     pub fn with_secrets(
         data_dir: PathBuf,
         vault: PathBuf,
         settings: Settings,
         secrets: PluginSecrets,
     ) -> Result<Self, AppError> {
-        Self::build(data_dir, vault, settings, Some(Arc::new(secrets)))
+        Self::with_agents(data_dir, vault, settings, Some(secrets.into()), None)
     }
 
-    fn build(
+    /// The host as `run_host` makes it: with what its agent children start with, on a server that
+    /// has folders for them.
+    pub fn with_agents(
         data_dir: PathBuf,
         vault: PathBuf,
         settings: Settings,
-        secrets: Option<Arc<PluginSecrets>>,
-    ) -> Result<Self, AppError> {
-        let identity =
-            crate::spawn_identity::resolve_host_identity(&data_dir).map_err(AppError::Refused)?;
-        Self::build_with(data_dir, vault, settings, secrets, identity)
-    }
-
-    fn build_with(
-        data_dir: PathBuf,
-        vault: PathBuf,
-        settings: Settings,
-        secrets: Option<Arc<PluginSecrets>>,
+        store: Option<HostStore>,
         identity: Option<crate::spawn_identity::SpawnIdentity>,
     ) -> Result<Self, AppError> {
         // The host identity is pinned: one process, one data dir, never copied between
@@ -113,30 +129,23 @@ impl ServeHost {
                 state,
                 indices: IndexRegistry::default(),
                 features: RwLock::new(None),
-                secrets,
+                #[cfg(test)]
+                runs_online: Default::default(),
+                encrypted: store.as_ref().is_some_and(|s| s.encrypted),
+                secrets: store.map(|s| Arc::new(s.secrets)),
                 app_link: OnceLock::new(),
+                socket: parking_lot::Mutex::new(None),
+                no_socket: OnceLock::new(),
                 ask_hub: Arc::new(crate::control::server::AskHub::default()),
             }),
         })
     }
 
-    /// A host with an explicitly chosen spawn identity, for tests of the container-mode host
-    /// without the image's uid/capabilities.
-    #[cfg(test)]
-    pub(crate) fn with_spawn_identity_for_tests(
-        data_dir: PathBuf,
-        vault: PathBuf,
-        settings: Settings,
-        secrets: Option<PluginSecrets>,
-        identity: Option<crate::spawn_identity::SpawnIdentity>,
-    ) -> Result<Self, AppError> {
-        Self::build_with(data_dir, vault, settings, secrets.map(Arc::new), identity)
-    }
-
     /// The one composition of the host's features, for `writer serve` and its tests: what the
     /// settings say is applied (after `features::boot`, which may have switched a crashed feature
-    /// off), then the features this host runs are started. A host with no settings, or that cannot
-    /// give them to its agents, does not start: nothing would then say what is switched off.
+    /// off), the agents' socket is opened, then the features this host runs are started. A host with
+    /// no settings, or that cannot give them to its agents, does not start: nothing would then say
+    /// what is switched off. Nor does one whose data folder another Writer runs on.
     pub fn start_features(&self, boot: Boot) -> Result<Arc<Features>, String> {
         let features = Arc::new(Features::new(
             boot,
@@ -151,10 +160,54 @@ impl ServeHost {
             // before any feature starts a child
             self.publish_settings(settings)?;
             crate::features::apply_settings_host(settings);
+            self.open_socket()?;
             crate::features::install_roots(self, &features, settings);
             Ok(features)
         })
         .ok_or_else(|| "the host settings are not loaded".to_string())?
+    }
+
+    /// Opens the desktop's own socket for the agents' `writer` commands: the same registry, token and
+    /// checks, in the folder the agents can read, over the dispatcher of the in-process tools. Only
+    /// another live Writer on the folder is an error; without a socket for another reason (a path too
+    /// long for one, a file system that has none) the server runs, and says what its agents miss.
+    pub(super) fn open_socket(&self) -> Result<(), String> {
+        use crate::ipc::endpoint::EndpointError;
+        match self.start_socket() {
+            Ok(handle) => *self.inner.socket.lock() = Some(handle),
+            Err(EndpointError::InUse(_)) => {
+                return Err("another Writer is running on this data folder".to_string())
+            }
+            Err(other) => {
+                let why = format!(
+                    "The agents have only part of Writer's tools: their socket could not be opened ({other})."
+                );
+                log::error!("{why}");
+                let _ = self.inner.no_socket.set(why);
+            }
+        }
+        Ok(())
+    }
+
+    fn start_socket(
+        &self,
+    ) -> Result<crate::ipc::server::ServerHandle, crate::ipc::endpoint::EndpointError> {
+        use crate::ipc::endpoint::EndpointError;
+        let dir = crate::spawn_identity::child_readable_dir(
+            self.inner.identity.as_ref(),
+            &self.inner.data_dir,
+        )
+        .map_err(EndpointError::Io)?;
+        let link = self
+            .app_link()
+            .ok_or_else(|| EndpointError::Io("no thread for it".into()))?;
+        crate::ipc::server::start(link.runtime.handle(), &dir, Arc::clone(&link.dispatcher))
+    }
+
+    /// Closes the agents' socket, first of all when the host stops: no call begins in a feature that
+    /// is on its way out.
+    pub(super) fn close_socket(&self) {
+        self.inner.socket.lock().take();
     }
 
     /// Writes the copy of the settings the agent children read (`settings_snapshot`).
@@ -165,13 +218,58 @@ impl ServeHost {
         )?;
         let facts = crate::settings_snapshot::HostFacts {
             data_dir: self.inner.data_dir.clone(),
-            own_user: self.inner.identity.is_some(),
-            no_scripts: crate::pysandbox::on_host::note(
-                &self.inner.data_dir,
-                self.inner.identity.as_ref(),
-            ),
+            agents: self
+                .inner
+                .identity
+                .as_ref()
+                .and_then(|i| i.home.parent().map(Path::to_path_buf)),
+            protected: self
+                .inner
+                .identity
+                .as_ref()
+                .into_iter()
+                .flat_map(|i| &i.rule.protected)
+                .filter(|p| **p != self.inner.data_dir)
+                .cloned()
+                .collect(),
+            python: crate::pysandbox::app_run::mode_of(self),
         };
         crate::settings_snapshot::write(&dir, facts, settings)
+    }
+
+    /// Publishes the settings again when Python can do something else here than the agents were told:
+    /// the person may have changed the machine since.
+    fn renew_python(&self) {
+        let dir = crate::spawn_identity::child_readable_root(
+            self.inner.identity.as_ref(),
+            &self.inner.data_dir,
+        );
+        if crate::settings_snapshot::python_in(dir)
+            == Some(crate::pysandbox::app_run::mode_of(self))
+        {
+            return;
+        }
+        if let Some(Err(e)) = self.with_settings(|settings| self.publish_settings(settings)) {
+            log::warn!("{e}");
+        }
+    }
+
+    /// States for a test whether scripts run online here, and tells the agents.
+    #[cfg(test)]
+    pub(crate) fn state_online_runs(&self, online: bool) {
+        *self.inner.runs_online.lock() = Some(online);
+        self.renew_python();
+    }
+
+    /// This machine's engine with what the test stated, if it did.
+    #[cfg(test)]
+    fn stated_engine(&self) -> Option<Arc<crate::pysandbox::Engine>> {
+        let online = (*self.inner.runs_online.lock())?;
+        let (dir, identity) = (self.inner.data_dir.clone(), self.inner.identity.as_ref());
+        let mut engine = crate::pysandbox::Engine::system(dir, identity).ok()?;
+        let real = engine.sandbox;
+        engine.sandbox = Box::new(crate::pysandbox::testkit::Stated { real, online });
+        Some(Arc::new(engine))
     }
 
     /// The composition root's runtime, once composed.
@@ -211,11 +309,11 @@ impl ServeHost {
         })
     }
 
-    /// The app-link port for agent sessions: Writer's in-process tools dispatch through the same
-    /// `ipc::Host`/`Dispatcher` (and the same registry) the socket uses, without Tauri.
-    fn app_link(&self) -> Option<Arc<dyn crate::agent::ports::AppLinkPort>> {
-        if let Some(port) = self.inner.app_link.get() {
-            return Some(Arc::clone(port));
+    /// The host's one dispatcher and the runtime it runs on: Writer's in-process tools and the
+    /// agents' socket go through it, without Tauri.
+    fn app_link(&self) -> Option<Arc<HostAppLink>> {
+        if let Some(link) = self.inner.app_link.get() {
+            return Some(Arc::clone(link));
         }
         let link_host = self.ipc_host();
         let registry = crate::ipc::Registry::new(crate::features::ipc_commands());
@@ -226,12 +324,12 @@ impl ServeHost {
             .thread_name("host-app-link")
             .build()
             .ok()?;
-        let port: Arc<dyn crate::agent::ports::AppLinkPort> = Arc::new(HostAppLink {
+        let link = Arc::new(HostAppLink {
             dispatcher,
-            runtime,
+            runtime: HostRuntime(Some(runtime)),
         });
-        let _ = self.inner.app_link.set(Arc::clone(&port));
-        Some(self.inner.app_link.get().cloned().unwrap_or(port))
+        let _ = self.inner.app_link.set(Arc::clone(&link));
+        Some(self.inner.app_link.get().cloned().unwrap_or(link))
     }
 }
 
@@ -318,6 +416,11 @@ impl IpcHost for ServeLinkHost {
             .and_then(|h| h.features_arc().map(|f| f.points.clone()))
     }
 
+    #[cfg(test)]
+    fn python_engine(&self) -> Option<Arc<crate::pysandbox::Engine>> {
+        self.host()?.stated_engine()
+    }
+
     fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {
         self.host()
             .and_then(|h| crate::ipc::chat::python_spawner(h.features_arc().as_deref()))
@@ -348,7 +451,26 @@ impl IpcHost for ServeLinkHost {
 /// dispatcher's `call_in_app`, the same entry the desktop's `DirectLink` uses.
 struct HostAppLink {
     dispatcher: Arc<crate::ipc::server::Dispatcher>,
-    runtime: tokio::runtime::Runtime,
+    runtime: HostRuntime,
+}
+
+/// The runtime of the host's tool calls. A call holds the host while it runs, so the last hold may go
+/// on a worker of this very runtime, where waiting for it to end is a panic: it is told to end.
+struct HostRuntime(Option<tokio::runtime::Runtime>);
+
+impl HostRuntime {
+    fn handle(&self) -> &tokio::runtime::Handle {
+        let runtime = self.0.as_ref();
+        runtime.expect("taken only when it is dropped").handle()
+    }
+}
+
+impl Drop for HostRuntime {
+    fn drop(&mut self) {
+        if let Some(runtime) = self.0.take() {
+            runtime.shutdown_background();
+        }
+    }
 }
 
 impl crate::agent::ports::AppLinkPort for HostAppLink {
@@ -427,10 +549,14 @@ impl Host for ServeHost {
         self.inner.secrets.as_deref()
     }
 
+    fn encrypted_secrets(&self) -> Option<Arc<PluginSecrets>> {
+        self.inner.secrets.clone().filter(|_| self.inner.encrypted)
+    }
+
     fn skills_bundle_home(&self) -> Option<PathBuf> {
-        // Agent-readable artifacts live outside the 0700 data dir (SPECs/server-mode-spec.md §5.1):
+        // What an agent reads lies outside the data dir, which is closed to it (SPECs/server-mode-spec.md §5.1):
         // the bundle under `<data>/../agents/skills` (`/data/agents/skills` in the image).
-        // On a bare machine the agents run as the host's own user: the data dir, as on the desktop.
+        // With no folders of their own (a bare machine): the data dir, as on the desktop.
         Some(match &self.inner.identity {
             Some(identity) => identity.skills_dir.clone(),
             None => self.inner.data_dir.clone(),
@@ -486,7 +612,7 @@ impl Host for ServeHost {
     }
 
     fn app_link_port(&self) -> Option<Arc<dyn crate::agent::ports::AppLinkPort>> {
-        self.app_link()
+        Some(self.app_link()?)
     }
 
     fn write_global_setting(&self, key: &str, value: ConfigValue) -> Result<(), String> {
@@ -575,6 +701,11 @@ impl IpcHost for ServeHost {
             .unwrap_or_default()
     }
 
+    fn warnings(&self) -> Vec<String> {
+        self.renew_python();
+        self.inner.no_socket.get().cloned().into_iter().collect()
+    }
+
     fn command_panicked(&self, feature: Option<&'static str>) {
         if let Some(id) = feature {
             crate::features::fail_ipc_command_host(self, id);
@@ -623,6 +754,11 @@ impl IpcHost for ServeHost {
 
     fn points(&self) -> Option<crate::features::points::Points> {
         self.features_arc().map(|f| f.points.clone())
+    }
+
+    #[cfg(test)]
+    fn python_engine(&self) -> Option<Arc<crate::pysandbox::Engine>> {
+        self.stated_engine()
     }
 
     fn python_spawner(&self) -> Option<crate::features::scope::Spawner> {

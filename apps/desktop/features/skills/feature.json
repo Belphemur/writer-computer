@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "description": "Create, check and switch the skills of your vault and projects, and hand the ones that are on to every agent: skills live in .agents/skills, follow the Agent Skills spec, and lean on scripts.",
   "enabledByDefault": true,
-  "spawnsAgentChildren": true,
+  "spawnsAgentChildren": false,
   "host": true,
   "activation": ["onStartup"],
   "parent": "agent",
@@ -40,14 +40,20 @@
     "ipcCommands": ["skills:write", "skills:run"]
   },
   "extends": [
+    "agent.card-answer",
+    "agent.card-view",
     "agent.cards-open",
+    "agent.cards-stopped",
     "agent.chat-ended",
     "agent.skill-script",
     "agent.user-skills",
     "git.ignore-lines"
   ],
   "offNotes": {
-    "agent.chat-ended": "A skill review of a chat that ended is no longer dropped with it (it expires on its own)",
+    "agent.card-answer": "A skill review can no longer be answered from a chat's room or a desktop that follows a server",
+    "agent.card-view": "A skill review is no longer shown in a chat's room or on a desktop that follows a server",
+    "agent.cards-stopped": "A skill review is no longer closed when its chat is stopped",
+    "agent.chat-ended": "A skill review of a chat that ended is no longer dropped with it",
     "agent.cards-open": "A waiting skill review no longer holds back an automatic reload of its chat",
     "agent.user-skills": "Skills of your vault and projects are no longer given to chats; Claude still reads .claude/skills itself",
     "agent.skill-script": "A skill's script run through run_python is no longer held to the skill's switch, secrets and approval",

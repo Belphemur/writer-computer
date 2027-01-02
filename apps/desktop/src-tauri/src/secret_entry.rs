@@ -10,6 +10,15 @@
 //! nowhere else: not an event, not the opener, not a log. What the opener learns is a name and
 //! whether a value was replaced ([`Saved`]). The window is looked up by its own label, so a request
 //! can be answered only from the window it was opened for.
+//!
+//! The same window exports secrets to an encrypted file and imports one ([`transfer`], ADR
+//! 2026-12-31): the password is typed here, and the names, the file and what an import would do are
+//! shown here only. For a paired server ([`Receiver`]) it sends the chosen secrets, or those of a
+//! file, in the same steps.
+
+mod transfer;
+
+pub use transfer::{Destination, FileDialogs, Sealed};
 
 use crate::plugin_secrets::PluginSecrets;
 use crate::secret_confirm::{self, Confirm};
@@ -26,7 +35,8 @@ pub const LABEL_PREFIX: &str = "secret-entry-";
 /// The page the window loads (its own entry point, `secret-entry.html`).
 pub const PAGE: &str = "secret-entry.html";
 
-/// The event the opener hears when a value was stored: a name and a flag, never the value.
+/// The event the opener hears when something was stored: the name and a flag of a value ([`Saved`]), or
+/// the names of an import (`ImportPlan`). Never a value.
 pub const DONE_EVENT: &str = "secret-entry:done";
 
 /// The event the opener hears when a save failed after its window was cancelled: nobody else is
@@ -58,6 +68,64 @@ pub enum Purpose {
         replaces: bool,
         put: Put,
     },
+    /// Settings > Server > "MCP servers…": a value that goes to the paired server with the list it is
+    /// of, when the person sends that. Until then `put` keeps it in memory.
+    Held {
+        server: String,
+        address: String,
+        replaces: bool,
+        /// What the person should know of its form, or of the value Writer holds for it. Never a part
+        /// of a value.
+        note: Option<String>,
+        put: Put,
+    },
+    /// Settings > Secrets, "Export…": the chosen secrets go to an encrypted file.
+    Export,
+    /// Settings > Secrets, "Import…": the secrets of such a file come into this computer's keychain.
+    Import,
+    /// Settings > Server > Secrets, "Send secrets…": the chosen secrets go to a paired server.
+    SendTo(Receiver),
+    /// Settings > Server > Secrets, "Import file…": the secrets of such a file go to a paired server.
+    ImportTo(Receiver),
+}
+
+/// The paired server secrets go to. `destination` is bound to `address` and its certificate when the
+/// window opens.
+#[derive(Clone)]
+pub struct Receiver {
+    /// Which server it is: one window at a time sends to it.
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub destination: Arc<dyn Destination + Send + Sync>,
+}
+
+/// What a window does, and which form its page shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Task {
+    Save,
+    Export,
+    Import,
+    Send,
+}
+
+impl Purpose {
+    pub fn task(&self) -> Task {
+        match self {
+            Purpose::Export => Task::Export,
+            Purpose::Import | Purpose::ImportTo(_) => Task::Import,
+            Purpose::SendTo(_) => Task::Send,
+            _ => Task::Save,
+        }
+    }
+
+    pub fn receiver(&self) -> Option<&Receiver> {
+        match self {
+            Purpose::SendTo(to) | Purpose::ImportTo(to) => Some(to),
+            _ => None,
+        }
+    }
 }
 
 /// A value the window may be opened with (a token found in the composer). Its `Debug` and every
@@ -84,6 +152,20 @@ pub struct Request {
     pub done: Box<dyn FnOnce(&Saved) + Send>,
 }
 
+impl Request {
+    /// An export, an import or a send (`purpose`): it asks for no value of one name.
+    pub fn transfer(purpose: Purpose, opener: String) -> Self {
+        Self {
+            name: None,
+            suggested: None,
+            purpose,
+            opener,
+            prefill: None,
+            done: Box::new(|_| {}),
+        }
+    }
+}
+
 /// What a stored value tells the opener.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Saved {
@@ -91,10 +173,13 @@ pub struct Saved {
     pub replaced: bool,
 }
 
-/// What a save that failed after its window was cancelled tells the opener, never the value.
+/// What a save, an export, an import or a send that failed after its window was cancelled tells the
+/// opener, never a value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Failed {
-    pub name: String,
+    pub task: Task,
+    /// The secret of a save.
+    pub name: Option<String>,
     pub message: String,
 }
 
@@ -102,6 +187,11 @@ pub struct Failed {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Info {
+    pub task: Task,
+    /// The names an export or a send can choose from.
+    pub names: Vec<String>,
+    /// Those of them that are chosen when the window opens.
+    pub ticked: Vec<String>,
     /// The fixed name, or `None` when the window asks for it.
     pub name: Option<String>,
     pub suggested: Option<String>,
@@ -112,12 +202,16 @@ pub struct Info {
     pub folder: Option<String>,
     /// The value is a built-in feature's own secret (the feature's id).
     pub feature: Option<String>,
-    /// The value goes to this server (its name), for the server's agent.
+    /// The value, or what is sent, goes to this server (its name), for the server's agent.
     pub server: Option<String>,
     /// Where that server is: two servers can have the same name.
     pub server_address: Option<String>,
     /// A secret of this name is stored: saving replaces it.
     pub replaces: bool,
+    /// The value is kept in memory until the person sends it to that server.
+    pub held: bool,
+    /// What to know of its form, or of the value that is held. Never a part of a value.
+    pub note: Option<String>,
 }
 
 /// What a submit needs from the app: the store, the dialog and the agent's consumer.
@@ -135,10 +229,35 @@ pub struct Ctx<'a> {
 /// A request, and how far it is.
 struct Open {
     request: Request,
-    /// A save is under way: its result settles the request, also after a cancel.
-    saving: bool,
-    /// The window was cancelled or closed during the save.
+    /// Other windows that asked for the same server while this one was open: they hear what the opener
+    /// does.
+    joined: Vec<String>,
+    /// Work is under way (a save, a file dialog): its result settles the request, also after a cancel.
+    busy: bool,
+    /// The window was cancelled or closed during the work.
     cancelled: bool,
+    /// The file an import chose, and what the page was shown of it once its password opened it.
+    file: Option<Arc<[u8]>>,
+    previewed: Option<transfer::Previewed>,
+}
+
+impl Open {
+    fn new(request: Request) -> Self {
+        Self {
+            request,
+            joined: Vec::new(),
+            busy: false,
+            cancelled: false,
+            file: None,
+            previewed: None,
+        }
+    }
+
+    /// Every window that hears how it ends.
+    fn openers(&self) -> Vec<String> {
+        let opener = std::iter::once(&self.request.opener);
+        opener.chain(&self.joined).cloned().collect()
+    }
 }
 
 /// The windows that are open and what each was opened for.
@@ -151,7 +270,7 @@ pub struct Entries {
 /// the request stays until its result is known and the opener is told.
 fn cancel_in(open: &mut HashMap<String, Open>, label: &str) {
     match open.get_mut(label) {
-        Some(entry) if entry.saving => entry.cancelled = true,
+        Some(entry) if entry.busy => entry.cancelled = true,
         _ => {
             open.remove(label);
         }
@@ -159,7 +278,7 @@ fn cancel_in(open: &mut HashMap<String, Open>, label: &str) {
 }
 
 /// The message a window shows when the request is gone (answered, or not its own).
-const GONE: &str = "This window is no longer asking for a value";
+const GONE: &str = "This window is no longer in use";
 
 impl Entries {
     pub fn new_label() -> String {
@@ -178,15 +297,99 @@ impl Entries {
         for l in &stale {
             cancel_in(&mut open, l);
         }
-        open.insert(
-            label,
-            Open {
-                request,
-                saving: false,
-                cancelled: false,
-            },
-        );
+        open.insert(label, Open::new(request));
         stale
+    }
+
+    /// Registers `request` for the window `label`, unless its opener has a window open or is opening
+    /// one, or anybody has for the same server: then that one's label is returned, and its opener and
+    /// this one both hear how it ends. One step, so of two that ask at once one opens it. A window that
+    /// was cancelled is not one of them, also while its question is still up: a yes to it sends nothing.
+    pub fn open_for(&self, label: String, request: Request) -> Option<String> {
+        let server = request.purpose.receiver().map(|to| to.id.clone());
+        let mut open = self.open.lock();
+        let find = |is_it: &dyn Fn(&Request) -> bool| {
+            open.iter()
+                .find(|(_, o)| !o.cancelled && is_it(&o.request))
+                .map(|(label, _)| label.clone())
+        };
+        let found = find(&|r| r.opener == request.opener).or_else(|| {
+            let of = |r: &Request| r.purpose.receiver().map(|to| to.id.clone());
+            find(&|r| server.is_some() && of(r) == server)
+        });
+        let Some(found) = found else {
+            open.insert(label, Open::new(request));
+            return None;
+        };
+        if let Some(entry) = open.get_mut(&found) {
+            if !entry.openers().contains(&request.opener) {
+                entry.joined.push(request.opener);
+            }
+        }
+        Some(found)
+    }
+
+    /// Starts one piece of work for the window `label`: `accept` takes what it needs from the
+    /// request, which stays registered while a dialog is up and while the work can fail. Refused
+    /// while another is under way. Every start is followed by one [`Entries::end`].
+    fn begin<A>(
+        &self,
+        label: &str,
+        accept: impl FnOnce(&Open) -> Result<A, String>,
+    ) -> Result<A, String> {
+        let mut open = self.open.lock();
+        let entry = open
+            .get_mut(label)
+            .filter(|entry| !entry.cancelled && !entry.busy)
+            .ok_or(GONE)?;
+        let accepted = accept(entry)?;
+        entry.busy = true;
+        Ok(accepted)
+    }
+
+    /// Ends the work of [`Entries::begin`]. The request is given back when it is over: `done`, or
+    /// its window was cancelled meanwhile. Otherwise the window goes on asking, with what `keep`
+    /// leaves in it.
+    fn end(
+        &self,
+        label: &str,
+        done: bool,
+        keep: impl FnOnce(&mut Open),
+    ) -> Result<Option<Open>, String> {
+        let mut open = self.open.lock();
+        let mut entry = open.remove(label).ok_or(GONE)?;
+        if done || entry.cancelled {
+            return Ok(Some(entry));
+        }
+        entry.busy = false;
+        keep(&mut entry);
+        open.insert(label.to_string(), entry);
+        Ok(None)
+    }
+
+    /// [`Entries::end`] for work that closes the window when it did what was asked (`Ok(Some)`).
+    /// `Ok(None)` changed nothing. A failure keeps the window asking, or is told to its openers as
+    /// `failed` when the window is no longer there to show it.
+    fn settle<T>(
+        &self,
+        label: &str,
+        result: Result<Option<T>, String>,
+        ctx: &Ctx<'_>,
+        failed: impl FnOnce(String) -> Failed,
+    ) -> Result<Option<(T, Open)>, String> {
+        let over = self.end(label, matches!(result, Ok(Some(_))), |_| {})?;
+        match (result, over) {
+            (Ok(Some(what)), Some(open)) => Ok(Some((what, open))),
+            (Ok(_), _) => Ok(None),
+            (Err(message), Some(open)) => {
+                let failed = failed(message);
+                for opener in open.openers() {
+                    (ctx.failed)(&opener, &failed);
+                }
+                Err(failed.message)
+            }
+            (Err(message), None) => Err(message),
+        }
     }
 
     /// What the window `label` is asked to do. `Err` for any label that is not an open entry
@@ -206,7 +409,7 @@ impl Entries {
             )
         };
         let replaces = match (&name, &purpose) {
-            (_, Purpose::Server { replaces, .. }) => *replaces,
+            (_, Purpose::Server { replaces, .. } | Purpose::Held { replaces, .. }) => *replaces,
             (Some(n), Purpose::Feature { .. }) => !store
                 .feature_keys_set(std::slice::from_ref(n))
                 .map_err(|_| unreadable())?
@@ -214,7 +417,23 @@ impl Entries {
             (Some(n), _) => store.list_ids().map_err(|_| unreadable())?.contains(n),
             (None, _) => false,
         };
+        let (names, ticked) = match purpose.task() {
+            Task::Export => {
+                let names = store.list_ids().map_err(|_| unreadable())?;
+                (names.clone(), names)
+            }
+            Task::Send => {
+                let fit = store.fit_for_agent().map_err(|_| unreadable())?;
+                let granted = fit.iter().filter(|(_, granted)| *granted);
+                let ticked = granted.map(|(name, _)| name.clone()).collect();
+                (fit.into_iter().map(|(name, _)| name).collect(), ticked)
+            }
+            Task::Save | Task::Import => Default::default(),
+        };
         let mut info = Info {
+            task: purpose.task(),
+            names,
+            ticked,
             name,
             suggested,
             has_prefill,
@@ -224,18 +443,30 @@ impl Entries {
             server: None,
             server_address: None,
             replaces,
+            held: matches!(purpose, Purpose::Held { .. }),
+            note: None,
         };
+        if let Purpose::Held { note, .. } = &purpose {
+            info.note.clone_from(note);
+        }
         match purpose {
-            Purpose::Settings => {}
+            Purpose::Settings | Purpose::Export | Purpose::Import => {}
             Purpose::Agent { project } => {
                 info.folder = project.as_deref().map(secret_confirm::folder_of);
             }
             Purpose::Feature { id } => info.feature = Some(id),
             Purpose::Server {
                 server, address, ..
+            }
+            | Purpose::Held {
+                server, address, ..
             } => {
                 info.server = Some(server);
                 info.server_address = Some(address);
+            }
+            Purpose::SendTo(to) | Purpose::ImportTo(to) => {
+                info.server = Some(to.name);
+                info.server_address = Some(to.address);
             }
         }
         Ok(info)
@@ -254,14 +485,8 @@ impl Entries {
         typed_value: Option<String>,
         ctx: &Ctx<'_>,
     ) -> Result<Saved, String> {
-        // the request stays registered while the dialog is up and while the write can fail
-        let (name, value, purpose) = {
-            let mut open = self.open.lock();
-            let entry = open
-                .get_mut(label)
-                .filter(|entry| !entry.cancelled && !entry.saving)
-                .ok_or(GONE)?;
-            let r = &entry.request;
+        let (name, value, purpose) = self.begin(label, |open| {
+            let r = &open.request;
             let name = match (&r.name, typed_name) {
                 (Some(n), _) => n.clone(),
                 (None, Some(n)) if !n.trim().is_empty() => n.trim().to_string(),
@@ -272,35 +497,20 @@ impl Entries {
                 (None, Some(p)) => p.0.clone(),
                 (None, None) => return Err("Enter a value.".into()),
             };
-            let accepted = (name, value, r.purpose.clone());
-            entry.saving = true;
-            accepted
-        };
-        // a panic is a failed save too: the request must be settled whatever happens
-        let write = std::panic::AssertUnwindSafe(|| write(&name, &value, &purpose, ctx));
-        let written = std::panic::catch_unwind(write)
-            .unwrap_or_else(|_| Err("Writer could not save the value".into()));
-        let mut open = self.open.lock();
-        let mut entry = open.remove(label).ok_or(GONE)?;
-        match written {
-            Ok(replaced) => {
-                drop(open);
-                let saved = Saved { name, replaced };
-                (entry.request.done)(&saved);
-                Ok(saved)
-            }
-            Err(message) if entry.cancelled => {
-                drop(open);
-                let failed = Failed { name, message };
-                (ctx.failed)(&entry.request.opener, &failed);
-                Err(failed.message)
-            }
-            Err(message) => {
-                entry.saving = false;
-                open.insert(label.to_string(), entry);
-                Err(message)
-            }
-        }
+            Ok((name, value, r.purpose.clone()))
+        })?;
+        let written = contained("Writer could not save the value", || {
+            write(&name, &value, &purpose, ctx).map(Some)
+        });
+        let settled = self.settle(label, written, ctx, |message| Failed {
+            task: Task::Save,
+            name: Some(name.clone()),
+            message,
+        })?;
+        let (replaced, open) = settled.ok_or(GONE)?;
+        let saved = Saved { name, replaced };
+        (open.request.done)(&saved);
+        Ok(saved)
     }
 
     /// The window was cancelled or closed: the request goes, nothing is stored, and the value it
@@ -310,11 +520,17 @@ impl Entries {
         cancel_in(&mut self.open.lock(), label);
     }
 
-    #[cfg(test)]
+    /// Is the window `label` still asked for something?
     pub fn is_open(&self, label: &str) -> bool {
         let open = self.open.lock();
         open.get(label).is_some_and(|entry| !entry.cancelled)
     }
+}
+
+/// Runs `work`; a panic is a failure too (`broke`), as the request must be settled whatever happens.
+fn contained<T>(broke: &str, work: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .unwrap_or_else(|_| Err(broke.into()))
 }
 
 /// Stores the value where `purpose` says; returns whether it replaced one.
@@ -330,7 +546,7 @@ fn write(name: &str, value: &str, purpose: &Purpose, ctx: &Ctx<'_>) -> Result<bo
             (ctx.feature_set)(id, name, value)?;
             Ok(existed)
         }
-        Purpose::Server { replaces, put, .. } => {
+        Purpose::Server { replaces, put, .. } | Purpose::Held { replaces, put, .. } => {
             put(name, value)?;
             Ok(*replaces)
         }
@@ -347,6 +563,10 @@ fn write(name: &str, value: &str, purpose: &Purpose, ctx: &Ctx<'_>) -> Result<bo
                 consumer,
                 project.as_deref(),
             )
+        }
+        // they ask for no value
+        Purpose::Export | Purpose::Import | Purpose::SendTo(_) | Purpose::ImportTo(_) => {
+            Err(GONE.into())
         }
     }
 }
@@ -817,8 +1037,8 @@ mod tests {
             assert_eq!(failures.lock().len(), usize::from(!stored));
             for (opener, failed) in failures.lock().iter() {
                 assert_eq!(
-                    (opener.as_str(), failed.name.as_str()),
-                    ("main", "JIRA_TOKEN")
+                    (opener.as_str(), failed.task, failed.name.as_deref()),
+                    ("main", Task::Save, Some("JIRA_TOKEN"))
                 );
                 assert_eq!(Err(failed.message.clone()), answer.clone().map(|_| ()));
                 assert!(!format!("{failed:?}").contains(SENTINEL));

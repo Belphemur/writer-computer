@@ -269,8 +269,9 @@ pub struct Manifest {
     /// fragment even when its switch is on.
     #[serde(default)]
     pub host_only: bool,
-    /// The feature's children are agent CLIs or sandboxes and therefore run with the host spawn
-    /// identity (`writer-agent`); host-owned features such as `git` set it to `false`.
+    /// The feature's children are agent CLIs, and so get the agents' folders and confinement
+    /// (`spawn_identity`); host-owned features such as `git` set it to `false`, and so does one whose
+    /// children have a sandbox of their own.
     /// A `host: true` manifest must state it explicitly (safe by default when omitted).
     #[serde(default)]
     pub spawns_agent_children: Option<bool>,
@@ -534,12 +535,6 @@ pub trait Feature: Send + Sync {
     /// `BUNDLE_VERSION` bump, a test says so).
     fn skills(&self) -> &'static [BundledSkill] {
         &[]
-    }
-    /// Are [`Self::skills`] of use on `host`? `false` keeps them out of its bundle though the feature
-    /// is live: what they teach is refused there.
-    fn skills_apply(&self, host: &dyn Host) -> bool {
-        let _ = host;
-        true
     }
     /// SQL appended to the vault index schema; part of the index schema version.
     fn index_ddl(&self) -> Option<&'static str> {
@@ -1627,14 +1622,7 @@ pub fn held_skills_live<R: Runtime>(app: &AppHandle<R>) -> Vec<&'static str> {
 }
 
 fn held_skills_live_host(host: &dyn Host) -> Vec<&'static str> {
-    let refused = registry()
-        .iter()
-        .filter(|f| !f.skills_apply(host))
-        .flat_map(|f| f.skills())
-        .map(|s| s.name);
-    let mut held = held_skills(|m| is_live_host(host, &m.id));
-    held.extend(refused);
-    held
+    held_skills(|m| is_live_host(host, &m.id))
 }
 
 /// Where the app keeps Writer's skill bundle (`managed_skills::ensure_bundle`): managed by the
@@ -1833,8 +1821,9 @@ pub fn flush_host_chat(
     Ok(())
 }
 
-/// Notify whichever live host feature owns `chat_id` that a control-channel chat action changed
-/// its note (archive/delete, marked as Writer's own write). No feature names are read here.
+/// Notify whichever live host feature owns `chat_id` that a control command changed its note
+/// (archive, delete, a chat given to this host; marked as Writer's own write). No feature names are
+/// read here.
 pub fn host_chat_changed(host: &dyn Host, chat_id: &str) {
     let Some(features) = host.features() else {
         return;

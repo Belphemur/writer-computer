@@ -15,7 +15,7 @@
 //! (`vouch.rs`, [`Exec::run_git`]). A helper-carrying call is hardened first (`guard.rs`: the
 //! inherited `GIT_*` and proxy/TLS environment removed, `GIT_ALLOW_PROTOCOL=https`, `-c` pins) and
 //! not run at all when the repository's configuration runs programs or redirects requests.
-//! SSH is the user's agent, untouched.
+//! SSH is the user's agent, untouched; on a headless host it is Writer's own (`ssh.rs`).
 //!
 //! Errors are classified once ([`classify`]) into a short line and sanitized details: URLs lose
 //! their credentials, the vault path is hidden, known secrets are masked.
@@ -24,11 +24,15 @@ use super::config_write;
 use super::forge::{self, Forge};
 use super::guard;
 use super::location;
+use super::remote_url::{self, RemoteUrl, Scheme};
+use super::ssh;
 use super::vouch;
 use crate::features::scope::Spawner;
+use crate::features::secrets::SecretValue;
 use crate::features::HostKind;
 use crate::process_run::{run as run_bounded, RunOptions};
 pub use crate::process_run::{Output, RunError};
+use crate::ssh_text;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -76,6 +80,12 @@ pub struct Exec {
     /// The most a probe's output may be (git's own listing of the configuration): a probe that
     /// reaches it is refused, never read as a prefix.
     probe_cap: u64,
+    /// The key a headless host reaches an SSH remote with, instead of the one in use (one that is
+    /// being checked).
+    ssh_key: Option<ssh::Slot>,
+    /// A headless host keeps its agents from what this runner's children hold
+    /// ([`Exec::with_agents_confined`]).
+    agents_confined: bool,
 }
 
 impl Exec {
@@ -94,6 +104,8 @@ impl Exec {
             vouch_ports: None,
             vouch_allowed: true,
             probe_cap: PROBE_CAP,
+            ssh_key: None,
+            agents_confined: false,
         }
     }
 
@@ -109,6 +121,23 @@ impl Exec {
     pub fn without_vouch(mut self) -> Exec {
         self.vouch_allowed = false;
         self
+    }
+
+    /// A headless host reaches its SSH remote with this key.
+    pub fn with_ssh_key(mut self, slot: Option<ssh::Slot>) -> Exec {
+        self.ssh_key = slot;
+        self
+    }
+
+    /// The host's agents are confined: without it, a key that the user mounted is not used
+    /// ([`ssh::check_mounted`]).
+    pub fn with_agents_confined(mut self, confined: bool) -> Exec {
+        self.agents_confined = confined;
+        self
+    }
+
+    pub(super) fn agents_confined(&self) -> bool {
+        self.agents_confined
     }
 
     /// A smaller cap on a probe's output (tests).
@@ -195,20 +224,31 @@ impl Exec {
         )
     }
 
-    /// Where a headless host looks for `git` and `git-lfs`: the folders of its own `PATH` and the
-    /// system's, each one only its owner may write, and that owner is this user or root. The agent
-    /// is another user of the machine and has a folder of programs there too (its home's `bin`, the
-    /// vault at `root`): a `git` it puts in one is never the one that runs.
+    /// Where a headless host looks for `git`, `git-lfs` and OpenSSH's programs: the system's folders,
+    /// then those of its own `PATH`, each one root's and written by nobody else. Its agents run as its
+    /// own user, so a folder of that user (theirs for programs, the vault at `root`) is one they can put
+    /// a `git` in, and is not searched; the image also keeps theirs out of the server's `PATH`
+    /// (`packaging/docker/rootfs`). Only a runner that is not a host's takes such a folder, after all the
+    /// others: there the user is alone, and Homebrew's folders are theirs.
     fn host_dirs(&self, root: Option<&Path>) -> Vec<PathBuf> {
         let path = self.var("PATH").unwrap_or_default();
-        let mut dirs: Vec<PathBuf> = std::env::split_paths(&path)
-            .chain(SYSTEM_DIRS.map(PathBuf::from))
-            .filter(|d| {
-                d.is_absolute() && root.is_none_or(|r| !d.starts_with(r)) && nobody_elses(d)
-            })
+        let mut all: Vec<PathBuf> = SYSTEM_DIRS
+            .iter()
+            .map(PathBuf::from)
+            .chain(std::env::split_paths(&path))
+            .filter(|d| d.is_absolute() && root.is_none_or(|r| !d.starts_with(r)))
             .collect();
         let mut seen = std::collections::HashSet::new();
-        dirs.retain(|d| seen.insert(d.clone()));
+        all.retain(|d| seen.insert(d.clone()));
+        let (mut dirs, others): (Vec<_>, Vec<_>) =
+            all.into_iter().partition(|d| only_written_by(d, ROOT));
+        if self.kind == HostKind::Desktop {
+            dirs.extend(
+                others
+                    .into_iter()
+                    .filter(|d| only_written_by(d, this_user())),
+            );
+        }
         dirs
     }
 
@@ -306,23 +346,8 @@ impl Exec {
     fn host_git(&self, root: &Path, helper: Option<&Helper>, args: &[&str]) -> Command {
         let at = location::of(root);
         let folder = at.private().unwrap_or(Path::new("/"));
-        let mut dirs = self.prefix.clone();
-        if !self.only_prefix {
-            dirs.extend(self.host_dirs(Some(root)));
-        }
-        let program = crate::plugin_env::which_in("git", &dirs)
-            .ok()
-            .flatten()
-            // not found: a name that is not there either, never one the process's own PATH finds
-            .unwrap_or_else(|| Path::new("/nonexistent").join("git"));
-        let mut cmd = self.command(program.as_os_str(), Some(folder));
-        // cleared after it: nothing a desktop's child gets is left
-        cmd.env_clear()
-            .env("PATH", std::env::join_paths(&dirs).unwrap_or_default())
-            .env("HOME", folder)
-            .env("LC_ALL", "C")
-            .env("NO_COLOR", "1")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
+        let mut cmd = self.host_tool(root, "git", &[]);
+        cmd.env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_ATTR_NOSYSTEM", "1")
             .env("GIT_DIR", &at.git_dir)
@@ -340,8 +365,47 @@ impl Exec {
                 .args(["-c", "credential.helper="])
                 .args(guard::pin_args()),
         };
+        cmd.args(guard::HOST_PINS);
         cmd.args(["-c", "core.quotepath=off"]);
         cmd.args(args);
+        cmd
+    }
+
+    /// The folders a headless host's own programs are searched in, for the vault at `root`.
+    fn host_path(&self, root: &Path) -> Vec<PathBuf> {
+        let mut dirs = self.prefix.clone();
+        if !self.only_prefix {
+            dirs.extend(self.host_dirs(Some(root)));
+        }
+        dirs
+    }
+
+    /// Where the program `name` of a headless host is, by the rule of [`Exec::host_dirs`].
+    pub(crate) fn host_program(&self, root: &Path, name: &str) -> Option<PathBuf> {
+        crate::plugin_env::which_in(name, &self.host_path(root))
+            .ok()
+            .flatten()
+    }
+
+    /// A program of a headless host's own (`git`, `ssh` and its like), for the vault at `root`: found
+    /// by the rule of [`Exec::host_dirs`], in the private folder, with an environment that starts
+    /// empty.
+    pub(super) fn host_tool(&self, root: &Path, name: &str, args: &[&str]) -> Command {
+        let at = location::of(root);
+        let folder = at.private().unwrap_or(Path::new("/"));
+        let program = self
+            .host_program(root, name)
+            // not found: a name that is not there either, never one the process's own PATH finds
+            .unwrap_or_else(|| Path::new("/nonexistent").join(name));
+        let path = std::env::join_paths(self.host_path(root)).unwrap_or_default();
+        let mut cmd = self.command(program.as_os_str(), Some(folder));
+        // cleared after it: nothing a desktop's child gets is left
+        cmd.env_clear()
+            .env("PATH", path)
+            .env("HOME", folder)
+            .env("LC_ALL", "C")
+            .env("NO_COLOR", "1")
+            .args(args);
         cmd
     }
 
@@ -511,7 +575,7 @@ impl Exec {
         // really goes, and what the configuration holds
         let https = |args: &[&str]| -> Result<bool, TransportError> {
             let out = self.probe(root, Some(helper), args)?;
-            Ok(out.ok() && https_host(out.stdout.trim()).is_some())
+            Ok(out.ok() && remote_url::https_host(out.stdout.trim()).is_some())
         };
         if !(https(&["remote", "get-url", REMOTE])?
             && https(&["remote", "get-url", "--push", REMOTE])?)
@@ -536,7 +600,10 @@ impl Exec {
         args: &[&str],
     ) -> Result<guard::Watched, TransportError> {
         let (line, watched) = match self.read_config(root, helper)? {
-            Ok((listing, watched)) => (guard::refusal_from(listing.as_bytes()), watched),
+            Ok((listing, watched)) => {
+                let host = location::hosted(root);
+                (guard::refusal_from(listing.as_bytes(), host), watched)
+            }
             Err(line) => (Some(line), guard::Watched::default()),
         };
         match line {
@@ -550,7 +617,12 @@ impl Exec {
 
     /// [`Exec::run_git`] on a headless host: the same checks whether Writer has a login or not, since
     /// nothing there is anybody's own setup. The remote must be one a host talks to
-    /// ([`check_host_url`]) as git itself will use it, and the configuration must run nothing.
+    /// ([`RemoteUrl::for_server`]) as git itself will use it, the one address for both directions (git
+    /// pushes to every `pushurl` there is), and the configuration must run nothing. Over SSH the call is
+    /// given the key ([`ssh::Session`]) when everything else is ready; the configuration is looked at
+    /// again right before `git` starts, since the store may take a while to answer. (What changes after
+    /// that is read by `git`, whose `ssh` still knows only the accepted host and has the one
+    /// repository's key.)
     fn run_host_git(
         &self,
         root: &Path,
@@ -561,24 +633,76 @@ impl Exec {
         location::of(root)
             .writable()
             .map_err(|e| config_error(root, &e))?;
+        let mut over: Option<RemoteUrl> = None;
         for direction in [
-            &["remote", "get-url", REMOTE][..],
-            &["remote", "get-url", "--push", REMOTE][..],
+            &["remote", "get-url", "--all", REMOTE][..],
+            &["remote", "get-url", "--push", "--all", REMOTE][..],
         ] {
             let out = self.probe(root, helper, direction)?;
             if !out.ok() {
                 return Err(TransportError::new(Kind::Other, "No remote", String::new()));
             }
-            check_host_url(root, out.stdout.trim())
-                .map_err(|line| TransportError::new(Kind::Other, line, String::new()))?;
+            for line in out.stdout.lines() {
+                let url = check_host_url(root, line.trim())?;
+                if over.as_ref().is_some_and(|o| *o != url) {
+                    return Err(TransportError::line(TWO_ADDRESSES));
+                }
+                over.get_or_insert(url);
+            }
         }
+        let url =
+            over.ok_or_else(|| TransportError::new(Kind::Other, "No remote", String::new()))?;
         let watched = self.checked_config(root, helper, args)?;
+        if url.scheme == Scheme::Ssh {
+            let mut cmd = self.git(root, None, args);
+            let what = describe(&cmd);
+            let _session = self.ssh_session(root, &url, Some(&mut cmd))?;
+            if !watched.unchanged() {
+                let line = guard::refusal_line("config changed");
+                return Err(TransportError::line(&line));
+            }
+            return self.run_named(&what, cmd, timeout, None).map_err(run_error);
+        }
         let cmd = self.git(root, helper, args);
         let what = describe(&cmd);
         match helper {
             Some(helper) => self.run_vouched(cmd, &what, helper, timeout, watched),
             None => self.run_named(&what, cmd, timeout, None).map_err(run_error),
         }
+    }
+
+    /// An `ssh` of one call to `url` with the vault's key, for `cmd` when there is one.
+    fn ssh_session(
+        &self,
+        root: &Path,
+        url: &RemoteUrl,
+        cmd: Option<&mut Command>,
+    ) -> Result<ssh::Session, TransportError> {
+        let no_key = || TransportError::line("The server has no key for this remote");
+        let slot = match self.ssh_key {
+            Some(slot) => slot,
+            None => ssh::Known::read(root)?.in_use.ok_or_else(no_key)?,
+        };
+        let open = |key: &SecretValue| ssh::Session::open(self, root, url, key);
+        let session = match slot {
+            ssh::Slot::Mounted => open(&ssh::known_mounted(self, root)?.secret),
+            slot => {
+                let ports = self.vouch_ports.as_ref();
+                let key = ports.and_then(|p| p.secrets.deploy_key(slot));
+                open(&key.ok_or_else(no_key)?)
+            }
+        }?;
+        if let Some(cmd) = cmd {
+            session.apply(cmd);
+        }
+        Ok(session)
+    }
+
+    /// How the forge of `url` greets the vault's key ([`ssh::Session::greeting`]).
+    pub fn ssh_greeting(&self, root: &Path, url: &RemoteUrl) -> Option<String> {
+        self.ssh_session(root, url, None)
+            .ok()?
+            .greeting(self, root, url)
     }
 
     /// A read-only question to git through the hardened command of a helper-carrying call. Output
@@ -591,7 +715,8 @@ impl Exec {
     ) -> Result<Output, TransportError> {
         let cmd = self.git(root, helper, args);
         let what = describe(&cmd);
-        let timeout = self.budget(QUICK_TIMEOUT).map_err(run_error)?;
+        let limit = crate::process_run::answer_limit(QUICK_TIMEOUT);
+        let timeout = self.budget(limit).map_err(run_error)?;
         let started = Instant::now();
         let result = run_bounded(
             &self.spawner,
@@ -843,20 +968,31 @@ fn log_call(what: &str, took: Duration, result: &Result<Output, RunError>) {
 /// The system dirs a child's `PATH` keeps last ([`join_path`]).
 const SYSTEM_DIRS: [&str; 2] = ["/usr/bin", "/bin"];
 
-/// Is `dir` a folder that only this user or root may put a program in?
-fn nobody_elses(dir: &Path) -> bool {
+const ROOT: u32 = 0;
+
+fn this_user() -> u32 {
+    // SAFETY: `geteuid` has no preconditions.
+    #[cfg(unix)]
+    return unsafe { libc::geteuid() };
+    #[cfg(not(unix))]
+    ROOT
+}
+
+/// Is `dir` a folder of `user` that nobody else (but root) may put a program in?
+fn only_written_by(dir: &Path, user: u32) -> bool {
     let Ok(meta) = std::fs::metadata(dir) else {
         return false;
     };
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        // SAFETY: `geteuid` has no preconditions.
-        let owned = meta.uid() == 0 || meta.uid() == unsafe { libc::geteuid() };
-        meta.is_dir() && owned && meta.mode() & 0o022 == 0
+        meta.is_dir() && meta.uid() == user && meta.mode() & 0o022 == 0
     }
     #[cfg(not(unix))]
-    meta.is_dir()
+    {
+        let _ = user;
+        meta.is_dir()
+    }
 }
 
 fn join_path(prefix: &[PathBuf], dirs: Vec<PathBuf>, system: bool) -> std::ffi::OsString {
@@ -912,7 +1048,7 @@ pub struct Helper {
     pub host: Option<String>,
 }
 
-fn shell_quote(s: &str) -> String {
+pub(super) fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
 }
 
@@ -971,27 +1107,12 @@ impl Helper {
 /// and no vouch, since no token is involved.
 pub fn https_remote(root: &Path) -> bool {
     let https = |url: Result<Option<String>, _>| {
-        url.ok().flatten().is_some_and(|u| https_host(&u).is_some())
+        url.ok()
+            .flatten()
+            .is_some_and(|u| remote_url::https_host(&u).is_some())
     };
     https(config_write::remote_url(root, REMOTE))
         && https(config_write::remote_push_url(root, REMOTE))
-}
-
-/// The host of an `https` remote URL (lower case, no user, port kept), `None` for any other kind.
-pub fn https_host(url: &str) -> Option<String> {
-    let (scheme, _, host) = authority(url.trim())?;
-    (scheme == "https" && !host.is_empty()).then(|| host.to_ascii_lowercase())
-}
-
-/// The scheme, the user (with its password) and the host (with its port) of a URL with a scheme;
-/// `None` for any other text. The one reading of a URL's authority.
-fn authority(url: &str) -> Option<(&str, Option<&str>, &str)> {
-    let (scheme, rest) = url.split_once("://")?;
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    Some(match authority.rsplit_once('@') {
-        Some((user, host)) => (scheme, Some(user), host),
-        None => (scheme, None, authority),
-    })
 }
 
 /// What a helper-carrying call says where it cannot be vouched for (the headless CLI).
@@ -1026,6 +1147,15 @@ pub enum Kind {
     /// The remote only takes signed commits and refused the push (a branch rule: GitHub, GitLab,
     /// Forgejo).
     SignatureRequired,
+    /// The host's key is not one that is known or was accepted.
+    HostKey,
+    /// The remote lets the login read and not write.
+    ReadOnly,
+    /// A headless host without an SSH client.
+    NoSsh,
+    /// A mounted key that needs a passphrase, or that does not read.
+    Passphrase,
+    KeyFile,
     Other,
 }
 
@@ -1044,6 +1174,11 @@ impl Kind {
             Kind::LocalNetwork => "local-network",
             Kind::Taken => "taken",
             Kind::SignatureRequired => "signature-required",
+            Kind::HostKey => "host-key",
+            Kind::ReadOnly => "read-only",
+            Kind::NoSsh => "no-ssh",
+            Kind::Passphrase => "passphrase",
+            Kind::KeyFile => "key-file",
             Kind::Other => "other",
         }
     }
@@ -1067,11 +1202,26 @@ impl std::error::Error for TransportError {}
 
 impl TransportError {
     /// A refusal that is its line and nothing more.
-    pub(super) fn line(line: &str) -> TransportError {
+    pub fn line(line: &str) -> TransportError {
         TransportError::new(Kind::Other, line, String::new())
     }
 
-    fn new(kind: Kind, line: &str, details: String) -> TransportError {
+    /// Did the remote refuse the login itself, so that no other try with it can work? That is a 401 to a
+    /// request that had it, which git puts in these words of its own. [`Kind::Auth`] says less: a 403
+    /// is there too, where the remote knows the login and refuses this request (single sign-on or an
+    /// approval that is missing, no right on the repository, a limit), and so is a helper that gave
+    /// git no login. What the remote adds (`remote: …`) is anybody's text and is not read.
+    pub fn login_refused(&self) -> bool {
+        const SAID: [&str; 2] = ["authentication failed for", "returned error: 401"];
+        let of_git = |line: &str| !line.trim_start().starts_with("remote:");
+        self.kind == Kind::Auth
+            && self.details.lines().filter(|l| of_git(l)).any(|l| {
+                let line = l.to_ascii_lowercase();
+                SAID.iter().any(|said| line.contains(said))
+            })
+    }
+
+    pub(super) fn new(kind: Kind, line: &str, details: String) -> TransportError {
         TransportError {
             kind,
             line: line.to_string(),
@@ -1135,6 +1285,16 @@ pub fn classify(out: &Output, root: &Path, secrets: &[&str]) -> TransportError {
             Kind::SignatureRequired,
             "The remote only takes signed commits",
         )
+    } else if has(ssh_text::HOST_KEY_CHANGED) || has(ssh_text::HOST_KEY_UNKNOWN) {
+        // (before what ssh and git add to it: "could not read from remote repository")
+        (Kind::HostKey, "The host key is not the accepted one")
+    } else if has(&[
+        "marked as read only",
+        "not authorized to write",
+        "does not have write access",
+        "write access to repository not granted",
+    ]) {
+        (Kind::ReadOnly, "No write access")
     } else if has(&[
         "authentication failed",
         "permission denied",
@@ -1200,7 +1360,7 @@ pub(super) fn config_error(root: &Path, e: &super::repo::Error) -> TransportErro
     )
 }
 
-fn run_error(e: RunError) -> TransportError {
+pub(super) fn run_error(e: RunError) -> TransportError {
     match e {
         RunError::Absent => TransportError::new(Kind::NoGit, "Git is not installed", String::new()),
         RunError::Timeout => {
@@ -1228,7 +1388,49 @@ pub enum Fetched {
     BranchMissing,
 }
 
+/// The halves of [`Transport::check_access`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Access {
+    Read,
+    Write,
+}
+
+/// The line for a remote that is read at one address and written at another, or at several.
+pub(super) const TWO_ADDRESSES: &str =
+    "This remote has two addresses. Remove it and set it up again.";
+/// How long each of them has.
+const ACCESS_TIMEOUT: Duration = Duration::from_secs(30);
+/// The branch the check says it would push; it never does.
+const ACCESS_REF: &str = "refs/heads/writer-access-check";
+
 impl Transport<'_> {
+    /// Can this login read the remote, and write to it? Asked before a long download, `told` of each
+    /// half as it starts. Nothing is sent: the push is a dry run of an empty commit that nothing
+    /// refers to, which opens the writing side of the connection and no more. (A rule for one branch
+    /// is only met by the first push.)
+    pub fn check_access(&self, told: &dyn Fn(Access)) -> Result<(), TransportError> {
+        let failed = |e: super::Error| config_error(self.root, &e);
+        let limit = crate::process_run::answer_limit(ACCESS_TIMEOUT);
+        told(Access::Read);
+        let out = self.run(&["ls-remote", "--symref", REMOTE, "HEAD"], limit)?;
+        if !out.ok() {
+            return Err(self.fail(&out));
+        }
+        told(Access::Write);
+        let repo = super::Repo::open(self.root)
+            .and_then(|r| r.ok_or(super::Error::NotARepo))
+            .map_err(failed)?;
+        let commit = repo.write_empty_commit().map_err(failed)?;
+        let spec = format!("{commit}:{ACCESS_REF}");
+        // (forced: a branch of this name that is there says nothing about the key)
+        let args = ["push", "--dry-run", "--force", "--porcelain", REMOTE, &spec];
+        let out = self.run(&args, limit)?;
+        match out.ok() {
+            true => Ok(()),
+            false => Err(self.fail(&out)),
+        }
+    }
+
     fn secrets(&self) -> Vec<&str> {
         self.secrets.iter().map(String::as_str).collect()
     }
@@ -1262,7 +1464,7 @@ impl Transport<'_> {
     }
 
     /// Links `url` as the remote (adds it, or changes the one there), in the repository's own
-    /// config through gix. The URL is checked first ([`check_url`]).
+    /// config through gix. The URL is checked first ([`remote_for`]).
     pub fn set_remote(&self, url: &str) -> Result<(), TransportError> {
         let url = remote_for(self.root, url)?;
         config_write::set_remote(self.root, REMOTE, &url).map_err(|e| config_error(self.root, &e))
@@ -1327,7 +1529,16 @@ impl Transport<'_> {
     }
 
     fn lfs_run(&self, args: &[&str]) -> Result<(), TransportError> {
-        let endpoint = self.remote_url().as_deref().and_then(lfs_endpoint);
+        // (as it is written: an SSH one keeps its user)
+        let url = config_write::remote_url(self.root, REMOTE)
+            .map_err(|e| config_error(self.root, &e))?
+            .and_then(|u| RemoteUrl::read(&u));
+        let endpoint = url.and_then(|u| match u.scheme {
+            // a server's `.lfsconfig` is as much anybody's file for an SSH remote; on a desktop
+            // git-lfs finds its own way there
+            Scheme::Ssh if location::hosted(self.root) => Some(u.text().to_string()),
+            _ => u.lfs_endpoint(),
+        });
         let out = self.exec.run_git_lfs(
             self.root,
             self.helper,
@@ -1377,112 +1588,27 @@ impl Transport<'_> {
     }
 }
 
-/// The LFS server of an HTTPS remote, derived the way git-lfs derives it (`<remote>.git/info/lfs`).
-/// SSH remotes authenticate through `git-lfs-authenticate` and `file://` ones use git-lfs's own
-/// local transfer: neither gets an endpoint pinned.
-pub fn lfs_endpoint(remote: &str) -> Option<String> {
-    let url = remote.trim_end_matches('/');
-    url.starts_with("https://").then(|| {
-        if url.ends_with(".git") {
-            format!("{url}/info/lfs")
-        } else {
-            format!("{url}.git/info/lfs")
-        }
-    })
-}
-
-/// A remote URL Writer accepts, normalised: SSH (`git@host:owner/repo`, `ssh://`), HTTPS, a
-/// `file://` URL or an absolute path. Refused: an option (leading `-`), a password in the URL (the
-/// token goes in Sign in, not in the vault's `.git/config`), whitespace and other schemes.
-pub fn check_url(url: &str) -> Result<String, &'static str> {
-    let url = url.trim();
-    if url.is_empty() {
-        return Err("Enter a remote URL");
-    }
-    if url.starts_with('-') || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("That is not a remote URL");
-    }
-    if let Some((scheme, user, _)) = authority(url) {
-        if !matches!(scheme, "https" | "ssh" | "file" | "git") {
-            return Err("Use an https, ssh or git@ URL");
-        }
-        if scheme != "file" && user.is_some_and(|u| u.contains(':')) {
-            return Err("Remove the password from the URL; add a token under Sign in");
-        }
-        return Ok(url.to_string());
-    }
-    // scp-like `git@host:owner/repo.git`
-    if let Some((host, path)) = url.split_once(':') {
-        if host.contains('@') && !host.contains('/') && !path.is_empty() {
-            return Ok(url.to_string());
-        }
-    }
-    if url.starts_with('/') {
-        return Ok(url.to_string());
-    }
-    Err("Use an https, ssh or git@ URL")
-}
-
-/// `url` as the vault at `root` may have it for its remote: what [`check_url`] says, and on a headless
-/// host [`check_host_url`] too.
+/// `url` as the vault at `root` may have it for its remote: what a desktop accepts, or on a headless
+/// host what a server does ([`check_host_url`]).
 pub(super) fn remote_for(root: &Path, url: &str) -> Result<String, TransportError> {
-    let url = check_url(url).map_err(TransportError::line)?;
-    if location::hosted(root) {
-        check_host_url(root, &url).map_err(TransportError::line)?;
-    }
-    Ok(url)
+    let url = match location::hosted(root) {
+        true => check_host_url(root, url.trim())?,
+        false => RemoteUrl::parse(url).map_err(TransportError::line)?,
+    };
+    Ok(url.text().to_string())
 }
 
-/// The one line for a remote a headless host does not talk to.
-pub const HOST_NEEDS_HTTPS: &str = "A server syncs over https only: use an https:// URL";
-
-/// Is `url` one a headless host talks to, for the vault at `root`? `https` with a host name, and no
-/// user or password in it (a login is the token's, which is never written down here). `file` and a path
-/// would read the server's own disk, `ssh` needs a client the image has not, and everything else is a
-/// program git would start.
-pub fn check_host_url(root: &Path, url: &str) -> Result<(), &'static str> {
+/// [`RemoteUrl::for_server`] for the vault at `root` (a test's may have its remote on this disk).
+pub fn check_host_url(root: &Path, url: &str) -> Result<RemoteUrl, TransportError> {
     #[cfg(test)]
-    if guard::file_remotes(root) && url.starts_with("file://") {
-        return Ok(());
+    if let Some(url) = RemoteUrl::read(url)
+        .filter(|u| u.scheme == super::remote_url::Scheme::File && guard::file_remotes(root))
+    {
+        return Ok(url);
     }
     #[cfg(not(test))]
     let _ = root;
-    let (_, user, host) = authority(url)
-        .filter(|(scheme, ..)| *scheme == "https")
-        .ok_or(HOST_NEEDS_HTTPS)?;
-    if user.is_some() {
-        return Err("Remove the login from the URL; add a token instead");
-    }
-    let name = host.split(':').next().unwrap_or("");
-    let named = name.starts_with(|c: char| c.is_ascii_alphanumeric())
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.');
-    let whole = !url
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || c == '\\');
-    if named && whole {
-        Ok(())
-    } else {
-        Err("That is not a remote URL")
-    }
-}
-
-/// A short, display-safe name for a remote URL: the host and path, no scheme and no user.
-pub fn display_url(url: &str) -> String {
-    let clean = sanitize(url, Path::new(""), &[]);
-    let schemed = ["https://", "ssh://", "file://"]
-        .into_iter()
-        .find_map(|p| clean.strip_prefix(p));
-    let s = schemed.unwrap_or(&clean);
-    let s = s.rsplit_once('@').map_or(s, |(_, r)| r);
-    let s = s.trim_end_matches(".git");
-    // `host:path` (scp style) reads `host/path`; in a URL the colon is a port and stays
-    if schemed.is_some() {
-        s.to_string()
-    } else {
-        s.replacen(':', "/", 1)
-    }
+    RemoteUrl::for_server(url).map_err(|line| TransportError::line(&line))
 }
 
 #[cfg(test)]

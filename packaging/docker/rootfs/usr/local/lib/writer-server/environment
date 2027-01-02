@@ -1,0 +1,20 @@
+# The variables of `docker run -e` that the server is given, one name a line. The rest stay with s6:
+# WRITER_PASS_PASSPHRASE above all, which no process of the server's user may have.
+TZ
+LANG
+LC_ALL
+WRITER_LOG
+HTTP_PROXY
+HTTPS_PROXY
+ALL_PROXY
+NO_PROXY
+http_proxy
+https_proxy
+all_proxy
+no_proxy
+SSL_CERT_FILE
+SSL_CERT_DIR
+UV_PYTHON_INSTALL_DIR
+UV_PYTHON_DOWNLOADS
+UV_TOOL_BIN_DIR
+UV_TLS_CA_STORE

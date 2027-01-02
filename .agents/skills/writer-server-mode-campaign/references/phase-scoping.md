@@ -15,7 +15,7 @@ The two numberings do not line up:
   parser pieces itemised in §9.2's Phase-1 bullet.
 - Campaign Phase 8 is spec **"Phase 2 — Live follow and ownership handoff on the desktop"**
   (§3.4, §3.6, §4.3 `follow.*`/`chat.*`/`ownership.*` rows, §4.4, §4.5, plus the desktop Matrix
-  setup step of §5.2 step 5, which closes the deviation the gateway phase left in §6.10).
+  setup step of §5.2 step 7, which closes the deviation the gateway phase left in §6.10).
 
 - Campaign **Phase 9** (the last phase before the PR) is spec **"Phase 4 — Project-scoped default agent"**
   (small): the Writer-only `writer-project-agent` key in `project.md`, the desktop project settings select,
@@ -116,11 +116,15 @@ touch (the earlier phase's residuals are follow-ups, not part of the new phase) 
 The first pull request (#122) closed campaign phases 1 to 11. Later phases are appended, each with its
 own ADR, spec §9.2 bullet, ledger row and bullet in SKILL.md:
 
-| Phase | What                                                                           | Issue             | Ledger row | State on 2026-12-30                                                                                                                                                                                                                                                     |
-| ----- | ------------------------------------------------------------------------------ | ----------------- | ---------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| 12    | Host capability parity: the whole host feature plan, Git included              | #124              | 20         | lanes B, C, D, I merged into PR #127 (#129, #132, #128, #131), whole-branch review done; left for later lanes: cards in the room (G), tools for agent children (H), gateway conflict notice (D2), setup dialog Git step (E), two-user copy-back for Python on the image |
-| 13    | Matrix gateway onboarding: copy the pairing command, welcome, `!help` anywhere | #125              | 21         | merged, #126                                                                                                                                                                                                                                                            |
-| 14    | Sync over SSH with a deploy key, set up from the desktop, GitHub included      | owner, in session | 22         | ADR accepted (2026-12-30), not started; the image already carries the SSH client                                                                                                                                                                                        |
+| Phase | What                                                                                                    | Issue             | Ledger row | State on 2027-01-01                                                                                                      |
+| ----- | ------------------------------------------------------------------------------------------------------- | ----------------- | ---------- | ------------------------------------------------------------------------------------------------------------------------ |
+| 12    | Host capability parity: the whole host feature plan, Git included                                       | #124              | 20         | merged, PR #127 (#129, #132, #128, #131); what it left for later lanes is phase 15                                       |
+| 13    | Matrix gateway onboarding: copy the pairing command, welcome, `!help` anywhere                          | #125              | 21         | merged, #126                                                                                                             |
+| 14    | Sync over SSH with a deploy key, set up from the desktop, GitHub included                               | owner, in session | 22         | built as lane 4 of phase 15 (#136, #147)                                                                                 |
+| 15    | A server does what the desktop does: one user under s6-overlay, `pass`, every tool, cards, Git over SSH | owner, in session | 23         | built, in PR #134: #138, #144, #139, #136, #147, #150, review threads #151, test fixes #141; `phase-15-server-parity.md` |
+| 16    | Secrets export and import in one encrypted file, and through it the desktop's secrets on a server       | owner, in session | 24         | built, in PR #134: #135, #140                                                                                            |
+| 17    | Images in a server's chats, from the Matrix room and from the desktop                                   | owner, in session | 25         | built, in PR #134: #137, #142, #143, #146, #149                                                                          |
+| 18    | A server has the desktop's MCP servers, and the desktop signs in to them for it                         | owner, in session | 26         | built, in PR #134: #145, #148; the line in the Matrix room is not built                                                  |
 
 Check `state.py show` for the next free row: issue texts guess it and are wrong once another phase
 was appended first (issue #124 said row 17, the next free one was 20).

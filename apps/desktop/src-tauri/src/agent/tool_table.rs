@@ -90,9 +90,24 @@ pub struct Row {
     pub args: Option<Args>,
 }
 
+impl Row {
+    fn takes_a_path(&self) -> bool {
+        self.args.as_ref().is_some_and(|a| {
+            !a.paths.is_empty()
+                || a.primary
+                    .iter()
+                    .any(|k| k == "path" || k.ends_with("_path"))
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct Raw {
     tools: Vec<Row>,
+    /// What a permission request can be for that is no tool and is about files.
+    #[serde(default)]
+    file_actions: Vec<String>,
     #[serde(default)]
     mcp: Option<Mcp>,
 }
@@ -121,6 +136,7 @@ impl Mcp {
 #[derive(Debug)]
 pub struct ToolTable {
     rows: Vec<Row>,
+    file_actions: Vec<String>,
     pub mcp: Option<Mcp>,
 }
 
@@ -139,6 +155,17 @@ impl ToolTable {
             if m.server_prefix.matches(SERVER_SLOT).count() != 1 {
                 return Err("tool table: mcp.serverPrefix needs one {server}".into());
             }
+        }
+        // the denies of a server's protected folders go by kind: a tool that takes a path is of one
+        if let Some(r) = raw
+            .tools
+            .iter()
+            .find(|r| r.takes_a_path() && !Self::FILE_KINDS.contains(&r.kind))
+        {
+            return Err(format!(
+                "tool table: {} takes a path, so its kind is read, search or edit",
+                r.name
+            ));
         }
         // every launch tool, and every hand-back tool, names its arguments alike:
         // `launch_args` and `handback_args` are the first one's
@@ -159,6 +186,7 @@ impl ToolTable {
         }
         Ok(ToolTable {
             rows: raw.tools,
+            file_actions: raw.file_actions,
             mcp: raw.mcp,
         })
     }
@@ -189,6 +217,21 @@ impl ToolTable {
     /// A tool that edits a file (its end is when the session's counts change).
     pub fn is_edit(&self, tool: &str) -> bool {
         self.kind(tool) == Kind::Edit
+    }
+
+    /// The kinds of the tools that open, list, search or change files by their path: what the
+    /// denies of a server's protected folders are about.
+    pub const FILE_KINDS: [Kind; 3] = [Kind::Read, Kind::Search, Kind::Edit];
+
+    /// Does a request for `tool` name files or folders: a tool that opens, lists, searches or changes
+    /// files by their path, or one of [`Self::file_actions`]? The one answer for every backend.
+    pub fn opens_files(&self, tool: &str) -> bool {
+        Self::FILE_KINDS.contains(&self.kind(tool)) || self.file_actions.iter().any(|a| a == tool)
+    }
+
+    /// The permission actions of the backend that are about files and are no tool.
+    pub fn file_actions(&self) -> &[String] {
+        &self.file_actions
     }
 
     /// A tool that starts a sub-agent.
@@ -308,6 +351,23 @@ mod tests {
     const MINI: &str = r#"{
         "tools":[{"name":"sh","kind":"execute","role":"shell"},
                  {"name":"ed","kind":"edit","role":"replace","args":{"primary":["path"],"old":"o"}}]}"#;
+
+    /// A new file tool cannot be forgotten: the denies of a server's protected folders go by kind.
+    #[test]
+    fn a_tool_that_takes_a_path_must_be_of_a_file_kind() {
+        for (args, kind, ok) in [
+            (r#"{"primary":["file_path"]}"#, "other", false),
+            (r#"{"primary":["path"]}"#, "execute", false),
+            (r#"{"paths":["target"]}"#, "fetch", false),
+            (r#"{"primary":["path"]}"#, "read", true),
+            (r#"{"primary":["path"]}"#, "search", true),
+            (r#"{"paths":["target"]}"#, "edit", true),
+            (r#"{"primary":["query"]}"#, "other", true),
+        ] {
+            let json = format!(r#"{{"tools":[{{"name":"new","kind":"{kind}","args":{args}}}]}}"#);
+            assert_eq!(ToolTable::parse(&json).is_ok(), ok, "{json}");
+        }
+    }
 
     #[test]
     fn the_primary_argument_is_the_first_primary_key_holding_a_string() {

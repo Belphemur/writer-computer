@@ -19,11 +19,11 @@
 //! What the runner does with a stale chat is in `runner.rs` (`Session::config_changed`, `settle`).
 
 use super::backend::HelperCtx;
+use super::binary::helper_command;
 use super::events::{McpServerStatus, McpState};
 use super::session::{Shared, Timing};
 use crate::features::scope::Spawner;
 use std::collections::{BTreeSet, HashMap};
-use std::ffi::OsString;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -323,6 +323,18 @@ pub trait McpProbe: Send + Sync {
         timeout: Duration,
         spawner: &Spawner,
     ) -> Result<Vec<McpServerStatus>, String>;
+
+    /// What the CLI says of the one server `name` (`<program> mcp get <name>`): it can hold a secret,
+    /// so it goes to its parser and nowhere else.
+    fn definition(
+        &self,
+        _target: &ProbeTarget,
+        _name: &str,
+        _timeout: Duration,
+        _spawner: &Spawner,
+    ) -> Result<String, String> {
+        Err("the program does not say".into())
+    }
 }
 
 /// How long `<program> mcp list` may take: it starts every server the user has.
@@ -338,21 +350,39 @@ impl McpProbe for CliMcpProbe {
         timeout: Duration,
         spawner: &Spawner,
     ) -> Result<Vec<McpServerStatus>, String> {
-        let mut cmd = std::process::Command::new(&t.program);
-        cmd.args(["mcp", "list"])
-            .current_dir(&t.cwd)
-            .env_clear()
-            .envs(
-                t.env
-                    .iter()
-                    .map(|(k, v)| (OsString::from(k), OsString::from(v))),
-            )
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
+        let (_, text) = Self::run(t, &["mcp", "list"], timeout, spawner)?;
+        Ok(parse_mcp_list(&text))
+    }
+
+    fn definition(
+        &self,
+        t: &ProbeTarget,
+        name: &str,
+        timeout: Duration,
+        spawner: &Spawner,
+    ) -> Result<String, String> {
+        if name.starts_with('-') {
+            return Err("the name cannot be asked for".into());
+        }
+        let (ok, text) = Self::run(t, &["mcp", "get", name], timeout, spawner)?;
+        ok.then_some(text)
+            .ok_or_else(|| "mcp get failed".to_string())
+    }
+}
+
+impl CliMcpProbe {
+    /// `<program> mcp ...` within `timeout`: did it end well, and its output.
+    fn run(
+        t: &ProbeTarget,
+        args: &[&str],
+        timeout: Duration,
+        spawner: &Spawner,
+    ) -> Result<(bool, String), String> {
+        let what = args[..2].join(" ");
+        let mut cmd = helper_command(spawner, &t.program, args, &t.cwd, t.env.clone());
         let mut child = spawner
             .process(&mut cmd)
-            .map_err(|e| format!("could not run mcp list: {e}"))?;
+            .map_err(|e| format!("could not run {what}: {e}"))?;
         let mut out = child.take_stdout().ok_or("no stdout")?;
         let (tx, rx) = std::sync::mpsc::channel();
         spawner
@@ -362,28 +392,28 @@ impl McpProbe for CliMcpProbe {
                 let _ = (&mut out).take(256 * 1024).read_to_string(&mut text);
                 let _ = tx.send(text);
             })
-            .map_err(|e| format!("could not read mcp list: {e}"))?;
+            .map_err(|e| format!("could not read {what}: {e}"))?;
         let deadline = Instant::now() + timeout;
-        loop {
+        let ok = loop {
             match child.try_wait() {
-                Ok(Some(_)) => break,
+                Ok(Some(status)) => break status.success(),
                 Ok(None) if Instant::now() < deadline => {
                     if !spawner.sleep(Duration::from_millis(50)) {
                         child.kill();
-                        return Err("mcp list stopped".into());
+                        return Err(format!("{what} stopped"));
                     }
                 }
                 Ok(None) => {
                     child.kill();
-                    return Err("mcp list timed out".into());
+                    return Err(format!("{what} timed out"));
                 }
-                Err(e) => return Err(format!("mcp list failed: {e}")),
+                Err(e) => return Err(format!("{what} failed: {e}")),
             }
-        }
+        };
         let text = rx
             .recv_timeout(Duration::from_secs(5))
-            .map_err(|_| "mcp list output was lost".to_string())?;
-        Ok(parse_mcp_list(&text))
+            .map_err(|_| format!("{what} output was lost"))?;
+        Ok((ok, text))
     }
 }
 

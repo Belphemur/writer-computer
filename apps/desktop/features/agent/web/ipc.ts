@@ -44,6 +44,15 @@ type Opt<T> = T | null | undefined;
 
 type Command<K extends string, A extends object> = { args: A; result: Ret<K> };
 
+type SentMessage = {
+  chatId: string;
+  messageId: string;
+  text: string;
+  context: ContextRef[];
+  /** Its files were taken for the chat's model while it waited: that is not asked again. */
+  accepted?: Opt<boolean>;
+};
+
 export interface AgentCommands {
   agent_detect_binary: Command<"agent_detect_binary", { binaryOverride?: Opt<string> }>;
   /** The models the backend's program lists (null: Claude's). */
@@ -64,21 +73,12 @@ export interface AgentCommands {
       appendSystemPrompt: string | null;
     }
   >;
-  agent_send: Command<
-    "agent_send",
-    { chatId: string; messageId: string; text: string; context: ContextRef[] }
-  >;
+  agent_send: Command<"agent_send", SentMessage>;
   /** `agent_send` into the running turn at once, never queued (an ordinary send when idle). */
-  agent_steer: Command<
-    "agent_steer",
-    { chatId: string; messageId: string; text: string; context: ContextRef[] }
-  >;
+  agent_steer: Command<"agent_steer", SentMessage>;
   /** A plain line into the running turn at once (Enter): the CLI injects it after the next tool
    *  result or runs it after the turn; `message-received` is the receipt. */
-  agent_queue: Command<
-    "agent_queue",
-    { chatId: string; messageId: string; text: string; context: ContextRef[] }
-  >;
+  agent_queue: Command<"agent_queue", SentMessage>;
   /** Takes a waiting `agent_queue` line back: true when it will never run, false when the CLI
    *  already took it. */
   agent_unqueue: Command<"agent_unqueue", { chatId: string; messageId: string }>;

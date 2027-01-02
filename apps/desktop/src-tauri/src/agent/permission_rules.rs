@@ -9,7 +9,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
-pub const SETTINGS_REL: &str = ".claude/settings.local.json";
+pub const SETTINGS_REL: &str = vault_ops::CLAUDE_SETTINGS[1];
 const MAX_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, specta::Type)]

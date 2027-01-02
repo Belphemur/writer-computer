@@ -30,6 +30,9 @@ pub struct ControlError {
     /// frame's error is decoded.
     #[serde(skip)]
     pub answered: bool,
+    /// Whether the call is known not to have left this computer. Never on the wire.
+    #[serde(skip)]
+    pub unsent: bool,
 }
 
 impl ControlError {
@@ -40,11 +43,32 @@ impl ControlError {
         self
     }
 
+    /// Marks an error of a call that never left this computer. What is not marked may have left.
+    pub fn unsent(mut self) -> Self {
+        self.unsent = true;
+        self
+    }
+
+    /// Whether the host may have done what was asked all the same: the call may have left, and the
+    /// host did not refuse it. Its own timeout is no refusal: the work can go on there.
+    pub fn may_be_done(&self) -> bool {
+        let refused = self.answered && self.code != ControlErrorCode::Timeout;
+        !self.unsent && !refused
+    }
+
+    /// [`Self::may_be_done`] for a call that the host does in steps (a message to a chat, the answer to
+    /// a card): `internal` is its word for a failure between two of them too. A write in one step says
+    /// `internal` only when nothing was written.
+    pub fn may_be_half_done(&self) -> bool {
+        self.may_be_done() || (self.answered && self.code == ControlErrorCode::Internal)
+    }
+
     pub fn new(code: ControlErrorCode, message: impl Into<String>) -> Self {
         Self {
             code,
             message: message.into(),
             answered: false,
+            unsent: false,
         }
     }
 
@@ -90,6 +114,7 @@ impl From<IpcError> for ControlError {
             code: error.code,
             message: error.message,
             answered: false,
+            unsent: false,
         }
     }
 }
@@ -155,7 +180,6 @@ pub struct ConfigView {
     pub default_model: String,
     pub default_model_backend: String,
     pub command_approvals: bool,
-    pub approval_timeout: u64,
     /// The host's `agent.permission-mode` in force. `None` only from a host older than the field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permission_mode: Option<String>,
@@ -183,7 +207,9 @@ pub struct ConfigSet {
     pub default_model_backend: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_approvals: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// No card ends by time any more: taken from a desktop older than that, and ignored.
+    #[serde(default, skip_serializing)]
+    #[specta(skip)]
     pub approval_timeout: Option<u64>,
     /// One of the `agent.permission-mode` options of the agent settings schema. A host older
     /// than the field refuses the whole call, so it is sent only when it changes.
@@ -251,7 +277,79 @@ pub enum HostGitKind {
     Clone,
 }
 
-/// The `git.status` facts. No file path, no title and no URL as it was typed.
+/// How a server reaches its vault's remote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "kebab-case")]
+pub enum GitAuth {
+    /// `https` with the stored token.
+    Token,
+    /// SSH with a key the server made.
+    DeployKey,
+    /// SSH with a key file the user mounted.
+    MountedKey,
+}
+
+/// Where a key comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "kebab-case")]
+pub enum GitKeySource {
+    Made,
+    Mounted,
+}
+
+/// What a server's Git does right now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "kebab-case")]
+pub enum HostGitStep {
+    Key,
+    HostKey,
+    Read,
+    Write,
+    Sync,
+}
+
+/// The public half of a key. There is no type here for the private one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HostGitKey {
+    pub source: GitKeySource,
+    pub public: String,
+    pub fingerprint: String,
+    /// The forge greeted it as an account's key (a mounted key on GitHub).
+    #[serde(default)]
+    pub opens_account: bool,
+}
+
+/// A key that the remote's host showed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct HostGitHostKey {
+    /// `ED25519`.
+    pub algorithm: String,
+    /// `SHA256:...`.
+    pub fingerprint: String,
+}
+
+/// The SSH setup of a server's vault, from the first `git.ssh.prepare` on.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct HostGitSsh {
+    /// The address it is for: `git@host:owner/repo.git`, never with a password.
+    pub url: String,
+    pub host: String,
+    pub port: u16,
+    /// The key in use, or the one that is to be.
+    pub key: Option<HostGitKey>,
+    /// One that takes its place once it was seen to read and write.
+    pub next_key: Option<HostGitKey>,
+    /// What the last scan of the host showed, ED25519 first.
+    pub scanned: Vec<HostGitHostKey>,
+    /// The user accepted all of it.
+    pub host_key_accepted: bool,
+    /// The key in use was seen to read and to write.
+    pub verified: bool,
+}
+
+/// The `git.status` facts. No file path, no title and no URL with a login.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase", default)]
 pub struct HostGitStatus {
@@ -275,14 +373,46 @@ pub struct HostGitStatus {
     /// One line about the vault that needs the user's eye: a clone that is only shown, a folder that
     /// came up empty, ignore rules that keep notes out of versions.
     pub attention: Option<String>,
+    pub auth: Option<GitAuth>,
+    pub ssh: Option<HostGitSsh>,
+    /// The server has an SSH client. `None`: it is too old to know SSH.
+    pub ssh_ready: Option<bool>,
+    /// The user mounted a key file.
+    pub key_file: bool,
+    /// What it does right now, while it says so.
+    pub step: Option<HostGitStep>,
+    /// What `error` is, as `transport::Kind::name`.
+    pub error_kind: Option<String>,
+}
+
+/// The arguments of `git.ssh.prepare`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct GitSshPrepareArgs {
+    /// `git@host:owner/repo.git` or `ssh://`.
+    pub url: String,
+    pub key: GitKeySource,
+    /// Make another key also when there is one for this repository.
+    #[serde(default)]
+    pub new_key: bool,
+}
+
+impl std::fmt::Debug for GitSshPrepareArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GitSshPrepareArgs")
+            .field("url", &"<redacted>")
+            .field("key", &self.key)
+            .field("new_key", &self.new_key)
+            .finish()
+    }
 }
 
 /// The arguments of `git.setup`. The token never travels here: `secrets.put` has it.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct GitSetupArgs {
-    /// An `https://` remote without a login in it; absent, the history stays on the server (or the
-    /// remote there is, stays).
+    /// An `https://` remote without a login in it, or an SSH one; absent, the history stays on the
+    /// server (or the remote there is, stays).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
     /// The name and email of the versions; absent, the ones there are stay.
@@ -293,6 +423,13 @@ pub struct GitSetupArgs {
     /// The stored token (`features.git.token`) is for the host of `url`, or of the remote there is.
     #[serde(default)]
     pub token_for_url: bool,
+    /// How the remote is reached; absent, as it is now, or as its address says. (A server from before
+    /// SSH refuses this and the next: they are sent when they say something.)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth: Option<GitAuth>,
+    /// The fingerprints the user accepted: all of the last scan's.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_keys: Vec<String>,
 }
 
 impl std::fmt::Debug for GitSetupArgs {
@@ -302,6 +439,8 @@ impl std::fmt::Debug for GitSetupArgs {
             .field("name", &self.name.as_ref().map(|_| "<redacted>"))
             .field("email", &self.email.as_ref().map(|_| "<redacted>"))
             .field("token_for_url", &self.token_for_url)
+            .field("auth", &self.auth)
+            .field("host_keys", &self.host_keys.len())
             .finish()
     }
 }
@@ -338,6 +477,42 @@ pub struct FollowSnapshot {
     /// the next). Absent when the chat has no session.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stream: Option<String>,
+    /// The cards that wait for the user now, each as the event that opened it. It is read after
+    /// `events`: a card a follower shows that is not in it is over. Absent from a host older than the
+    /// field, and when it does not fit in a frame.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_cards: Option<Vec<crate::agent::events::AgentEvent>>,
+    /// What a desktop can send to this chat. Absent from a host older than `chat.send` only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub takes: Option<ChatTakes>,
+}
+
+/// What cannot be sent to the chat, each as the sentence the user gets: nothing at all now, or what its
+/// model says it does not read. Absent: it can, or nobody knows (it is then offered, and a refusal
+/// shown).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatTakes {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_images: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_pdfs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_messages: Option<String>,
+}
+
+impl ChatTakes {
+    pub fn nothing(why: impl Into<String>) -> Self {
+        Self {
+            no_messages: Some(why.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Of a snapshot that only says "read the note again": a server that takes messages sent it.
+    pub fn not_known_now() -> Self {
+        Self::nothing("The chat is not live now.")
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -384,6 +559,168 @@ pub struct ChatActionArgs {
 pub struct ChatActionReply {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<crate::agent::events::ChatSummary>,
+}
+
+/// `chat.card.view`: what an open card shows.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatCardArgs {
+    pub chat_id: String,
+    pub card_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatCardReply {
+    /// `None`: the card waits for nobody any more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view: Option<crate::agent::cards::CardView>,
+}
+
+/// `chat.card.answer`: the user's answer to an open card, from the paired desktop that sends it.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatCardAnswerArgs {
+    pub chat_id: String,
+    pub card_id: String,
+    pub reply: crate::agent::cards::CardReply,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatCardAnswerReply {
+    pub end: crate::agent::cards::CardEnd,
+}
+
+/// `chat.file.put`: the next piece of a file for the message `message_id` of this chat, at most
+/// `uploads::PIECE_BYTES`. The pieces of a file follow each other, and one file is on its way at a
+/// time; a piece at offset 0 starts the file (over).
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatFilePutArgs {
+    pub chat_id: String,
+    pub message_id: String,
+    pub upload_id: String,
+    pub name: String,
+    /// What the whole file has.
+    pub size: u64,
+    pub offset: u64,
+    #[serde(with = "serde_bytes")]
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for ChatFilePutArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatFilePutArgs")
+            .field("chat_id", &self.chat_id)
+            .field("message_id", &self.message_id)
+            .field("upload_id", &self.upload_id)
+            .field("name", &"<redacted>")
+            .field("size", &self.size)
+            .field("offset", &self.offset)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum ChatFilePutReply {
+    /// The next piece is awaited.
+    More,
+    /// The file is whole and waits for its `chat.send`.
+    #[serde(rename_all = "camelCase")]
+    Whole { file_id: String },
+    /// The chat does not take this file. `message` is for the user.
+    Refused { message: String },
+}
+
+/// `chat.file.drop`: the message is not sent, so the files that wait for it can go. Nothing waits: fine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatFileDropArgs {
+    pub chat_id: String,
+    pub message_id: String,
+}
+
+/// `chat.send`: a message from a paired desktop. `message_id` is a UUID: the same one again is
+/// answered what the first was, and sends nothing. `files` are the ids of `chat.file.put`; they are
+/// in neither `context` nor `prompt`.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatSendArgs {
+    pub chat_id: String,
+    pub message_id: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub context: Vec<crate::agent::events::ContextRef>,
+    #[serde(default)]
+    pub files: Vec<String>,
+}
+
+impl std::fmt::Debug for ChatSendArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatSendArgs")
+            .field("chat_id", &self.chat_id)
+            .field("message_id", &self.message_id)
+            .field("text", &"<redacted>")
+            .field("prompt", &self.prompt.as_ref().map(|_| "<redacted>"))
+            .field("context", &self.context.len())
+            .field("files", &self.files.len())
+            .finish()
+    }
+}
+
+/// What became of the message. A file that is not here (any more) is the error `conflict`: the
+/// desktop brings the files again.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "camelCase")]
+pub enum ChatSendReply {
+    Taken,
+    /// `message` is for the user. Trying again on purpose takes a new `message_id`.
+    Refused {
+        message: String,
+    },
+}
+
+/// `chat.file.get`: a piece of a picture or PDF that the chat's note names.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ChatFileGetArgs {
+    pub chat_id: String,
+    /// The path as the note has it.
+    pub path: String,
+    pub offset: u64,
+}
+
+impl std::fmt::Debug for ChatFileGetArgs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatFileGetArgs")
+            .field("chat_id", &self.chat_id)
+            .field("path", &"<redacted>")
+            .field("offset", &self.offset)
+            .finish()
+    }
+}
+
+/// At most `uploads::PIECE_BYTES` from `offset`; the file has `size`.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChatFileGetReply {
+    pub size: u64,
+    #[serde(with = "serde_bytes")]
+    pub bytes: Vec<u8>,
+}
+
+impl std::fmt::Debug for ChatFileGetReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChatFileGetReply")
+            .field("size", &self.size)
+            .field("bytes", &self.bytes.len())
+            .finish()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
@@ -1440,6 +1777,36 @@ mod tests {
     }
 
     #[test]
+    fn the_git_arguments_survive_the_wire() {
+        use crate::ipc::protocol::{from_wire, to_wire};
+        for auth in [GitAuth::Token, GitAuth::DeployKey, GitAuth::MountedKey] {
+            let setup = GitSetupArgs {
+                auth: Some(auth),
+                host_keys: vec!["SHA256:x".into()],
+                ..Default::default()
+            };
+            assert!(from_wire::<GitSetupArgs>(to_wire(&setup).unwrap()) == Ok(setup));
+        }
+        for key in [GitKeySource::Made, GitKeySource::Mounted] {
+            let prepare = GitSshPrepareArgs {
+                url: "git@forge.test:a/b.git".into(),
+                key,
+                new_key: true,
+            };
+            assert!(from_wire::<GitSshPrepareArgs>(to_wire(&prepare).unwrap()) == Ok(prepare));
+        }
+        // a server from before SSH refuses a field it does not know: a token's setup has none
+        let plain = GitSetupArgs {
+            url: Some("https://forge.test/a/b.git".into()),
+            token_for_url: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&plain).unwrap();
+        let fields: Vec<&String> = json.as_object().unwrap().keys().collect();
+        assert_eq!(fields, ["url", "tokenForUrl"]);
+    }
+
+    #[test]
     fn reply_outcome_encodes_ok_and_err_as_named_maps() {
         let frame = ControlFrame::Call(Call {
             id: 1,
@@ -1615,5 +1982,28 @@ mod tests {
                 assert!(waits < 20, "the idle limit started again with every wait");
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod may_be_done_tests {
+    use super::{ControlError, ControlErrorCode as Code};
+
+    /// The one rule and its wider form differ in the host's own `internal` alone.
+    #[test]
+    fn a_call_in_steps_may_be_half_done_when_the_host_failed_in_it() {
+        let error = |code| ControlError::new(code, "why");
+        let said = |e: ControlError| (e.may_be_done(), e.may_be_half_done());
+        for code in [Code::Internal, Code::Timeout, Code::Unavailable] {
+            assert_eq!(said(error(code)), (true, true), "{code:?}: no answer came");
+            assert_eq!(
+                said(error(code).unsent()),
+                (false, false),
+                "{code:?}: never left"
+            );
+        }
+        assert_eq!(said(error(Code::Timeout).answered()), (true, true));
+        assert_eq!(said(error(Code::Internal).answered()), (false, true));
+        assert_eq!(said(error(Code::Conflict).answered()), (false, false));
     }
 }

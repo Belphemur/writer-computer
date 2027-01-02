@@ -171,6 +171,32 @@ impl Rpc for Slow {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+enum Pick {
+    First,
+    Nth(u8),
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PickArgs {
+    pick: Pick,
+    also: Option<Pick>,
+}
+
+struct Picks;
+impl Rpc for Picks {
+    type Args = PickArgs;
+    type Reply = PickArgs;
+    fn name(&self) -> &'static str {
+        "test:picks"
+    }
+    fn call(&self, _: Call, args: PickArgs) -> BoxFuture<'static, Result<PickArgs, IpcError>> {
+        boxed(async { Ok(args) })
+    }
+}
+
 struct Holds;
 impl Rpc for Holds {
     type Args = EmptyArgs;
@@ -240,7 +266,11 @@ static PANIC: Adapted<Panic> = Adapted::new(
 );
 static BIG: Adapted<Big> = Adapted::new(Big, test_descriptor(VaultRule::Optional, 5_000, None));
 
+static PICKS: Adapted<Picks> =
+    Adapted::new(Picks, test_descriptor(VaultRule::Optional, 5_000, None));
+
 static TEST_COMMANDS: &[IpcCommand] = &[
+    IpcCommand { endpoint: &PICKS },
     IpcCommand { endpoint: &SLOW },
     IpcCommand { endpoint: &HOLDS },
     IpcCommand { endpoint: &PANIC },
@@ -704,6 +734,26 @@ fn a_command_that_overruns_its_deadline_times_out_and_one_that_panics_fails_its_
     });
 }
 
+/// A client writes an enum as its name, or as its name over its value: that is what a command reads.
+#[test]
+fn an_enum_in_a_commands_arguments_round_trips() {
+    rt().block_on(async {
+        let s = shared_with(Arc::new(FakeHost::default()), TEST_COMMANDS);
+        for (pick, also) in [
+            (Pick::First, Some(Pick::Nth(3))),
+            (Pick::Nth(7), None),
+            (Pick::Nth(1), Some(Pick::First)),
+        ] {
+            let args = serde_json::to_value(PickArgs { pick, also }).unwrap();
+            let answer = ask(&s, "test:picks", None, args.clone()).await;
+            assert_eq!(answer["ok"], true, "{answer}");
+            assert_eq!(answer["result"], args);
+        }
+        let answer = ask(&s, "test:picks", None, json!({ "pick": "last" })).await;
+        assert_eq!(code_of(&answer), "invalid_args");
+    });
+}
+
 // ---------- the commands ----------
 
 #[test]
@@ -1056,6 +1106,7 @@ fn the_commands_served_on_the_token_alone_are_the_ones_the_adr_lists() {
             "excalidraw:preview",
             "git:resolve",
             "git:sync",
+            "git:tool",
             "open",
             "reveal",
             "status",
@@ -1791,6 +1842,33 @@ mod unix {
         let text = r.unwrap_err().to_string();
         assert!(!text.contains("restart"), "{text}");
         keep.join().unwrap();
+    }
+
+    /// A client that connected before the stop and sends its request after it gets no command run.
+    #[test]
+    fn a_connection_made_before_the_stop_begins_no_command_after_it() {
+        use std::io::{Read, Write};
+        let data = tempfile::tempdir().unwrap();
+        let f = fixture();
+        let rt = Runtime::new();
+        let handle = serve(data.path(), FakeHost::with_vault(&f.root), &rt);
+        let token = endpoint::read_token(data.path()).unwrap();
+        let socket = endpoint::socket_path(data.path());
+        let frame =
+            client::encode_request(&token, "status", None, &Routing::default(), wire(json!({})))
+                .unwrap();
+        let connect = || std::os::unix::net::UnixStream::connect(&socket).unwrap();
+        let ask = |mut s: std::os::unix::net::UnixStream| {
+            s.write_all(&frame).unwrap();
+            let mut out = Vec::new();
+            s.read_to_end(&mut out).unwrap();
+            decode_response_bytes(&out).0
+        };
+        let early = connect();
+        // connections are taken in order: once this one is answered, the first is taken
+        assert_eq!(ask(connect())["ok"], true);
+        handle.stop();
+        assert_eq!(code_of(&ask(early)), "unavailable");
     }
 
     #[test]

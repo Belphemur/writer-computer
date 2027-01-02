@@ -29,11 +29,6 @@ pub const CARD_COMMAND_TIMEOUT: Duration = Duration::from_secs(CARD_WAIT.as_secs
 /// that releases it and the waiter whose sender went away.
 pub const CHAT_ENDED_TEXT: &str = "The chat ended";
 
-/// What a call that would open a card is told where nobody can answer it: a headless host shows
-/// none yet (ADR 2026-12-30). Said by the one `CardsPort` of a host (`features/agent`), at once.
-pub const NO_CARDS_TEXT: &str =
-    "This needs the user's approval on a card, which a Writer server cannot show: don't retry.";
-
 /// What every call waiting on a card is told when the user stops the turn.
 pub const STOPPED_TEXT: &str = "Cancelled: the user stopped the turn";
 
@@ -73,32 +68,24 @@ impl Drop for LateRun {
     }
 }
 
-/// The most a continuation waits for a card that has no lifetime of its own (a run's card), so
-/// the task ends instead of waiting for ever; a skill's review passes its own (30 minutes).
 /// What a repeat of a request hears while a call that waited on its card holds the approval and
 /// does the work: no second card, no second run.
 pub const CARD_HELD_TEXT: &str = "Writer is running it; you get the output in a message.";
-
-/// What the agent hears when the card it was told to wait for expired unanswered.
-pub const CARD_EXPIRED_TEXT: &str =
-    "The card expired without an answer; nothing was done. Ask the user what they want instead.";
-
-pub const LATE_WAIT: Duration = Duration::from_secs(60 * 60);
 
 /// What a call leaves behind when it answers "still waiting" (the card stays open, the call is
 /// over), or when the user approved with too little of the route's time left to do the work in
 /// the call: the work itself. The chat's agent hears its outcome as a note that continues the
 /// chat (`ChatHandle::note_late`), never "approved, call again" (skill `writer-cards`).
 ///
-/// With a `wait` (the card's waiter and how long the card stays open; `on_expire` runs if it ran
-/// out, to close a card that has no lifetime of its own), the continuation does the
-/// work only if the user approves; a refusal or the chat's end is the note. The waiter is the
-/// call's own, still registered ([`CardWaiter::wait_keeping`]) or one made now for the card, so
-/// an answer that lands next is taken by it and no "call again" note is queued for the agent.
+/// With a `wait` (the card's waiter), the continuation does the work only if the user approves; a
+/// refusal or the chat's end is the note, and a Stop says nothing (who stopped it knows). It waits
+/// for as long as the card is open: no card ends by time (ADR 2026-12-31), only by an answer, Stop or
+/// the end of its chat, and each of them ends the wait. The waiter is the call's own, still
+/// registered ([`CardWaiter::wait_keeping`]) or one made now for the card, so an answer that lands
+/// next is taken by it and no "call again" note is queued for the agent.
 pub fn finish_later<Fut>(
     chat: &std::sync::Arc<dyn super::host::ChatHandle>,
-    wait: Option<(CardWaiter, Duration)>,
-    on_expire: impl FnOnce() + Send + 'static,
+    wait: Option<CardWaiter>,
     work: impl FnOnce() -> Fut + Send + 'static,
 ) where
     // `None`: nothing to tell (a run the user stopped)
@@ -108,15 +95,9 @@ pub fn finish_later<Fut>(
     tokio::spawn(async move {
         let text = match wait {
             None => work().await,
-            Some((w, open_for)) => match w.wait(open_for).await {
-                Waited::Answered(CardAnswer::Approved) => work().await,
-                Waited::Answered(CardAnswer::Said { text, .. }) => Some(text),
-                // the card expired unanswered: the agent is told nothing was done
-                // (`on_expire` closes the card itself when nothing else expires it)
-                Waited::StillWaiting => {
-                    on_expire();
-                    Some(CARD_EXPIRED_TEXT.to_string())
-                }
+            Some(w) => match w.answer().await {
+                CardAnswer::Approved => work().await,
+                CardAnswer::Said { text, .. } => (text != STOPPED_TEXT).then_some(text),
             },
         };
         if let Some(text) = text {
@@ -239,22 +220,9 @@ pub struct CardWaiter {
     /// Told when this wait ends without an answer (timed out, or dropped): the session shows the
     /// card as no longer waited on by a call.
     gone: Option<Box<dyn FnOnce() + Send>>,
-    /// The card this wait is on, when its maker knows it (the session sets it).
-    card: Option<String>,
 }
 
 impl CardWaiter {
-    /// The wait is on card `id`.
-    pub fn on_card(mut self, id: &str) -> CardWaiter {
-        self.card = Some(id.to_string());
-        self
-    }
-
-    /// The card this wait is on: what a continuation that gives up closes, and only that.
-    pub fn card(&self) -> Option<&str> {
-        self.card.as_deref()
-    }
-
     pub fn new(gone: Box<dyn FnOnce() + Send>) -> (CardSignal, CardWaiter) {
         let (tx, rx) = oneshot::channel();
         (
@@ -262,7 +230,6 @@ impl CardWaiter {
             CardWaiter {
                 rx,
                 gone: Some(gone),
-                card: None,
             },
         )
     }
@@ -271,11 +238,7 @@ impl CardWaiter {
     pub fn answered(answer: CardAnswer) -> CardWaiter {
         let (tx, rx) = oneshot::channel();
         let _ = tx.send(answer);
-        CardWaiter {
-            rx,
-            gone: None,
-            card: None,
-        }
+        CardWaiter { rx, gone: None }
     }
 
     /// Waits for the answer for at most `limit` and, when the bound passes, hands the waiter back
@@ -292,6 +255,16 @@ impl CardWaiter {
             }
             Err(_) => Err(self),
         }
+    }
+
+    /// Waits for the answer for as long as it takes.
+    pub async fn answer(mut self) -> CardAnswer {
+        let got = (&mut self.rx).await;
+        self.gone = None;
+        got.unwrap_or(CardAnswer::Said {
+            text: CHAT_ENDED_TEXT.into(),
+            ok: false,
+        })
     }
 
     /// Waits for the answer for at most `limit`. An answer that lands as the bound passes is not

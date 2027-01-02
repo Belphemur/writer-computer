@@ -32,7 +32,12 @@
 // A user message written while a turn runs is taken after it (the real CLI's no-tool-boundary
 // case, fixture steer-deferred), echoed with `isReplay` when `--replay-user-messages` is set.
 //
-// Env: FAKE_CLAUDE_LOG (JSON lines: spawn, stdin, exit), FAKE_CLAUDE_FIXTURES (capture dir),
+// The MCP servers of `--mcp-config` answer `mcp_status`, `mcp_authenticate`, `mcp_oauth_callback_url`
+// and `mcp_reconnect` in the shapes of fixtures/k-k11-mcp-sign-in.json, with no network: a server at an
+// address needs a sign-in until one is made, which is kept in $FAKE_CLAUDE_HOME by its name and its
+// whole definition, as Claude does. One called `no-client` cannot register a client.
+//
+// Env: FAKE_CLAUDE_LOG (JSON lines: spawn, stdin with what a user message holds, exit), FAKE_CLAUDE_FIXTURES (capture dir),
 // FAKE_CLAUDE_DELAY_MS (ms between lines, default 0), FAKE_CLAUDE_VERSION (default 2.1.325).
 const fs = require("node:fs");
 const os = require("node:os");
@@ -290,6 +295,71 @@ function adapt(line, turn, reply) {
 // ---------------------------------------------------------------------------------------------
 // stdin
 
+// The servers as this process sees them: its first look at each finds it connecting.
+const mcpLooked = new Set();
+const mcpWaiting = new Map();
+
+function mcpControl(requestId, request) {
+  // a provider that takes its time: while this file is there, a code is not exchanged
+  const held = path.join(HOME, "mcp-hold");
+  if (request.subtype === "mcp_oauth_callback_url" && fs.existsSync(held)) {
+    setTimeout(mcpControl, 20, requestId, request);
+    return;
+  }
+  const answer = (o) =>
+    out({ type: "control_response", response: { ...o, request_id: requestId } });
+  const good = (response) => answer({ subtype: "success", response });
+  const bad = (error, code) => answer({ subtype: "error", error, error_code: code });
+  const config = flag("mcp-config");
+  const servers = config ? JSON.parse(fs.readFileSync(config, "utf8")).mcpServers : {};
+  const signedIn = (name) => {
+    const whole = JSON.stringify([name, servers[name]]);
+    const key = require("node:crypto").createHash("sha256").update(whole).digest("hex");
+    return path.join(HOME, `mcp-${key}.json`);
+  };
+  if (request.subtype === "mcp_status") {
+    const status = (name) => {
+      if (!mcpLooked.has(name)) {
+        mcpLooked.add(name);
+        return "pending";
+      }
+      const open = !servers[name].url || servers[name].oauth === false;
+      return open || fs.existsSync(signedIn(name)) ? "connected" : "needs-auth";
+    };
+    good({
+      mcpServers: Object.keys(servers).map((name) => ({ name, status: status(name) })),
+    });
+    return;
+  }
+  const name = request.serverName;
+  if (!servers[name]) return bad(`Server not found: ${name}`);
+  if (request.subtype === "mcp_authenticate") {
+    if (name === "no-client") {
+      return bad("SDK auth failed", "mcp_client_registration_unavailable");
+    }
+    fs.rmSync(signedIn(name), { force: true });
+    const state = require("node:crypto").randomUUID();
+    mcpWaiting.set(name, state);
+    const url = new URL("https://login.example.test/authorize?response_type=code");
+    url.searchParams.set("redirect_uri", request.redirectUri);
+    url.searchParams.set("state", state);
+    good({ authUrl: url.href, requiresUserAction: true, callbackExpected: true, state });
+  } else if (request.subtype === "mcp_oauth_callback_url") {
+    const query = new URL(request.callbackUrl).searchParams;
+    if (!mcpWaiting.has(name)) return bad(`No active OAuth flow for server: ${name}`);
+    if (query.get("state") !== mcpWaiting.get(name) || !query.get("code")) {
+      return bad("Callback URL not accepted");
+    }
+    mcpWaiting.delete(name);
+    fs.writeFileSync(signedIn(name), "{}");
+    good();
+  } else if (request.subtype === "mcp_reconnect") {
+    good();
+  } else {
+    bad("Unsupported control request subtype", "unsupported_request");
+  }
+}
+
 const inbox = [];
 let wake = null;
 let stdinClosed = false;
@@ -308,7 +378,12 @@ rl.on("line", (raw) => {
     type: msg.type,
     subtype: msg.request?.subtype ?? msg.response?.subtype,
     behavior: msg.response?.response?.behavior,
+    content: msg.type === "user" ? msg.message?.content : undefined,
   });
+  if (msg.type === "control_request" && msg.request?.subtype?.startsWith("mcp_")) {
+    mcpControl(msg.request_id, msg.request);
+    return;
+  }
   if (msg.type === "control_request" && msg.request?.subtype === "set_model") {
     // Shape recorded from the real CLI: success carries the resolved model id.
     out({

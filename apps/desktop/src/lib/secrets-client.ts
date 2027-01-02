@@ -7,22 +7,27 @@ import codes from "@shared/secret-errors.json";
 import rules from "@shared/secret-rules.json";
 import { errorMessage } from "@/lib/error-message";
 
-/** The event the secret-entry window's opener hears when a value was stored (`secret_entry.rs`
- *  `DONE_EVENT`): a name and a flag. */
+/** The event the secret-entry window's opener hears when something was stored (`secret_entry.rs`
+ *  `DONE_EVENT`): the name and a flag of a value, or the names of an import. Never a value. */
 export const SECRET_ENTRY_DONE = "secret-entry:done";
 
-/** The event the opener hears when a save the user had cancelled meanwhile failed: the window that
- *  would have shown it is closed. Never the value. */
+/** What the secret-entry window does (Rust `Task`). */
+export type SecretEntryTask = "save" | "export" | "import" | "send";
+
+/** The event the opener hears when a save, an export, an import or a send the user had cancelled meanwhile
+ *  failed: the window that would have shown it is closed. Never a value. */
 export const SECRET_ENTRY_FAILED = "secret-entry:failed";
 export interface SecretEntryFailed {
-  name: string;
+  task: SecretEntryTask;
+  /** The secret of a save. */
+  name: string | null;
   message: string;
 }
 
 const withoutClass = (e: unknown): string => errorMessage(e).replace(/^IO error:\s*/i, "");
 
 /** Whether a server did not answer a value it was sent: it may have stored it. Rust puts the code in
- *  front (`shared/secret-errors.json`, read by both); only a put ends so. */
+ *  front (`shared/secret-errors.json`, read by both); only a write to a server ends so. */
 const maybeSaved = (e: unknown): boolean => withoutClass(e).startsWith(`${codes.maybeStored}:`);
 
 /** What to show of a secret or folder command's rejection: its words, without the error class or the
@@ -34,11 +39,24 @@ export const secretErrorText = (e: unknown): string => withoutClass(e).replace(/
 export const sentSecretErrorText = (e: unknown): string =>
   maybeSaved(e) ? "It may have been saved: check the server." : secretErrorText(e);
 
+/** The same where many were sent. */
+export const sentSecretsErrorText = (e: unknown): string =>
+  maybeSaved(e) ? "The secrets may have been saved: check the server." : secretErrorText(e);
+
 /** The same for a save that is over and whose window is gone: it names the secret. */
 export const secretSaveFailedText = (name: string, e: unknown): string =>
   maybeSaved(e)
     ? `"${name}" may have been saved: check the server.`
     : `"${name}" was not saved: ${secretErrorText(e)}`;
+
+const DONE_WORD = { export: "exported", import: "imported", send: "sent" } as const;
+
+/** What to show of a `SECRET_ENTRY_FAILED`. */
+export function secretEntryFailedText({ task, name, message }: SecretEntryFailed): string {
+  if (task === "save") return secretSaveFailedText(name ?? "", message);
+  const why = sentSecretsErrorText(message);
+  return maybeSaved(message) ? why : `The secrets were not ${DONE_WORD[task]}: ${why}`;
+}
 
 /** The rules for a secret's name and value are one shared file, `shared/secret-rules.json`, read
  *  by Rust (`secret_consumers.rs`) and here; its cases pin both. */
@@ -62,6 +80,9 @@ export const isValidSettingsSecretName = (id: string): boolean =>
 /** A name the sandbox sets in a run's environment itself: never handed to a run. */
 export const isReservedSecretName = (id: string): boolean =>
   rules.reservedNames.includes(id) || rules.reservedPrefixes.some((p) => id.startsWith(p));
+
+/** The least characters of an export's password (Rust checks it; this is for the hint). */
+export const EXPORT_PASSWORD_MIN_CHARS: number = rules.exportPasswordMinChars;
 
 /** The agent's rule for a secret it may use (Rust `check_agent_secret`): the reason it cannot be
  *  granted, or null. Never quotes the value. */
@@ -114,9 +135,14 @@ export interface SecretsClient {
   /** Opens the secret-entry window for `id` (a new secret or a replaced value): the value is
    *  typed there, in a window that loads no plugin code, and this client never sees one. */
   openEntry(id: string): Promise<void>;
+  /** Opens the same window to export secrets to an encrypted file: the names, the password and the
+   *  file are chosen there. */
+  openExport(): Promise<void>;
+  /** Opens it to import such a file; `SECRET_ENTRY_DONE` says when the secrets are stored. */
+  openImport(): Promise<void>;
   /** Makes the agent's use of `id` cover every project (asks in a native dialog). */
   widenAgent(id: string): Promise<void>;
-  /** Hears that the window stored a value (a name and a flag, never the value); returns the
+  /** Hears that the window stored something (names, never a value); returns the
    *  unsubscribe. */
   onEntryDone(cb: () => void): Promise<() => void>;
   delete(id: string): Promise<void>;
@@ -129,6 +155,8 @@ export const tauriSecretsClient: SecretsClient = {
   approvals: () => invoke("secrets_approvals"),
   revokeApproval: (secret, project) => invoke("secrets_revoke_approval", { secret, project }),
   openEntry: (id) => invoke("secrets_entry_open", { id }),
+  openExport: () => invoke("secrets_export_open"),
+  openImport: () => invoke("secrets_import_open"),
   widenAgent: (id) => invoke("secrets_widen_agent", { id }),
   onEntryDone: (cb) => listen(SECRET_ENTRY_DONE, () => cb()),
   delete: (id) => invoke("secrets_delete", { id }),

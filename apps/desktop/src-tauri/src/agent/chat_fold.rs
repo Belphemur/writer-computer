@@ -882,6 +882,8 @@ pub struct AgentBackends {
     pub session_backend_ids: Vec<String>,
     /// The backends whose blank model is the program's own default.
     pub own_default_model_ids: Vec<String>,
+    /// What a person calls the built-in backend.
+    pub claude_name: String,
     /// The settings of the built-in backend.
     pub claude_keys: super::backend::SettingKeys,
 }
@@ -1181,6 +1183,15 @@ pub fn mark_undelivered(note: &mut NoteState, message_id: &str) -> bool {
 pub fn unrecord_send(mut note: NoteState, message_id: &str) -> NoteState {
     note.messages.retain(|m| m.id != message_id);
     note.steers.retain(|m| m.id != message_id);
+    note
+}
+
+/// [`unrecord_send`] for a turn that is marked unsent only. A host's own: the pane keeps no message id
+/// across its runs.
+pub fn forget_unsent(mut note: NoteState, message_id: &str) -> NoteState {
+    let stays = |m: &ChatNoteMessage| m.id != message_id || !m.unsent;
+    note.messages.retain(stays);
+    note.steers.retain(stays);
     note
 }
 

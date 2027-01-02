@@ -539,7 +539,6 @@ impl Approver for AppApprover {
                 *self.parked.lock().unwrap_or_else(|p| p.into_inner()) = Some(waiter);
                 Err(Denied::Waiting)
             }
-            Err(why) if why == crate::ipc::NO_CARDS_TEXT => Err(Denied::Refused(why)),
             Err(_) => Err(app_run::unavailable("run_python")),
         }
     }
@@ -683,7 +682,7 @@ async fn run_online(call: Call, args: RunOnlineArgs) -> Result<RunOnlineReply, I
     };
     if too_long && !asks_the_user(network, &request) {
         // nothing to ask: the whole run goes on after the call
-        finish_later(&chat, None, || {}, {
+        finish_later(&chat, None, {
             let pass = pass.clone();
             move || late_text(move || pass(false, false))
         });
@@ -699,7 +698,7 @@ async fn run_online(call: Call, args: RunOnlineArgs) -> Result<RunOnlineReply, I
             let (result, waiter) = pass(attempt == 1, attempt == 0 && too_long).await;
             // granted with no card, but too long for this call: it runs after it, on that grant
             if matches!(&result, Err(e) if e.message == DEFERRED) {
-                finish_later(&chat, None, || {}, {
+                finish_later(&chat, None, {
                     let pass = pass.clone();
                     move || late_text(move || pass(false, false))
                 });
@@ -720,7 +719,7 @@ async fn run_online(call: Call, args: RunOnlineArgs) -> Result<RunOnlineReply, I
                     // the ticket is minted; a run that would not finish inside the shell's limit
                     // goes on after this call and the agent hears its output
                     if !budget.covers(run_worst_case(&request)) {
-                        finish_later(&chat, None, || {}, {
+                        finish_later(&chat, None, {
                             let pass = pass.clone();
                             move || late_text(move || pass(true, false))
                         });
@@ -733,24 +732,10 @@ async fn run_online(call: Call, args: RunOnlineArgs) -> Result<RunOnlineReply, I
                 // the card stays and the call is over: the user's later approval runs the script
                 // and the agent hears the output (writer-cards: the answer is the result)
                 Err(waiter) => {
-                    let card = waiter.card().map(str::to_string);
-                    finish_later(
-                        &chat,
-                        Some((waiter, crate::ipc::LATE_WAIT)),
-                        {
-                            // the run card has no lifetime of its own: it closes with the expiry note
-                            let chat = chat.clone();
-                            move || {
-                                if let Some(card) = card {
-                                    chat.expire_run_card(&card);
-                                }
-                            }
-                        },
-                        {
-                            let pass = pass.clone();
-                            move || late_text(move || pass(true, false))
-                        },
-                    );
+                    finish_later(&chat, Some(waiter), {
+                        let pass = pass.clone();
+                        move || late_text(move || pass(true, false))
+                    });
                     return Err(IpcError::new(ErrorCode::Unavailable, e.message.clone()));
                 }
             }

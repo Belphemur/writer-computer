@@ -20,9 +20,9 @@ use super::chat_store::{self, id8};
 use super::config_sync::{self, Decision, McpWatch, Msg, Reason, StaleView};
 use super::events::*;
 use super::files::Outgoing;
-use super::mcp_menu::Switches;
-use super::permission_update::{allow_rules, updated_permissions};
-use super::ports::{AgentPorts, CardAsk, CardKind, ChatSessionInfo, FreshStart};
+use super::kept_rules::{KeptRules, Request};
+use super::permission_update::{self, allow_rules, tool_rules, updated_permissions, Offered};
+use super::ports::{AgentPorts, ChatSessionInfo, FreshStart};
 use super::route_memory;
 use super::session::{EventLog, Shared, Sink, Timing};
 use super::sub_tracker::{Author, Decided, SubTracker};
@@ -230,6 +230,7 @@ impl SubModels {
 }
 
 struct PendingPerm {
+    tool: String,
     input: Value,
     suggestions: Vec<Value>,
     /// A `Bash` call waiting for approval: it is not running yet, so its command window
@@ -919,6 +920,7 @@ impl Session {
             spawner: spawner.clone(),
             inbound: inbound_tx,
             app_link: shared.ports.app_link(),
+            approvals: shared.ports.approvals(),
         })?;
         let log =
             EventLog::new(init.chat_id.clone(), init.sink, &spawner).map_err(|e| e.to_string())?;
@@ -1055,6 +1057,13 @@ impl Session {
 
     pub fn is_live(&self) -> bool {
         self.live.load(Ordering::SeqCst)
+    }
+
+    /// Someone signed in to `server`, an MCP server of this chat's backend ([`Transport::reconnect_mcp`]).
+    pub(crate) fn reconnect_mcp(&self, server: &str) {
+        if self.is_live() {
+            self.transport.reconnect_mcp(server);
+        }
     }
 
     /// The chat runs a process of its own, counted against the window's limit
@@ -1386,7 +1395,7 @@ impl Session {
                 gen,
                 session_id,
                 resume: used_resume,
-                launch: &self.with_mcp_denies(launch, &shared),
+                launch: &self.with_mcp_servers(launch, &shared),
             })
         };
         let mut res = start();
@@ -1569,21 +1578,31 @@ impl Session {
 
     /// `launch` with the MCP servers the user switched off denied: read from the settings at each
     /// spawn (a restart included), appended after the user's own `agent.disallowed-tools`. Nothing
-    /// is added while the list is empty, so the argv stays what it was.
-    fn with_mcp_denies<'a>(
+    /// is added while the list is empty, so the argv stays what it was. On a Writer server, the ones a
+    /// desktop gave it are added, less those that are off: a denied server would still start. Their
+    /// values are in this start's environment and in no other child's (`Session::injected_env` is the
+    /// login alone).
+    fn with_mcp_servers<'a>(
         &self,
         launch: &'a LaunchConfig,
         shared: &Shared,
     ) -> std::borrow::Cow<'a, LaunchConfig> {
-        let Some(spec) = self.backend.ops().mcp_switches() else {
+        let Some(switches) = shared.mcp_switches(&self.label, &self.backend) else {
             return std::borrow::Cow::Borrowed(launch);
         };
-        let switched = shared.ports.settings().list(&self.label, spec.setting);
-        let denied = Switches::new(&spec, switched).denied();
-        if denied.is_empty() {
+        let denied = switches.denied();
+        let port = shared.ports.mcp_servers();
+        // the chat starts without them where that fails: the port says so in the log
+        let given = port.launch(&self.backend, &|name| switches.on(name));
+        let given = given.unwrap_or_default();
+        if denied.is_empty() && given.is_none() {
             return std::borrow::Cow::Borrowed(launch);
         }
         let mut with = launch.clone();
+        if let Some((servers, env)) = given {
+            with.mcp_servers = Some(servers);
+            with.injected_env.extend(env);
+        }
         with.settings
             .disallowed_tools
             .extend(denied.iter().map(|k| self.backend.mcp().deny_server(k)));
@@ -1695,6 +1714,9 @@ impl Session {
         let mut edit_ended = false;
         // an answer to a card came while the turn ran: the agent hears it now that the turn ended
         let mut resume = false;
+        // requests a kept rule answers, with no card (after the snapshots: the tool runs then)
+        let covered = self.covered_by_kept_rules(&out.events);
+        let mut answers: Vec<(String, Value)> = Vec::new();
         {
             let mut g = self.inner.lock();
             if g.live_gen != Some(gen) {
@@ -1903,7 +1925,12 @@ impl Session {
                 for r in resumes {
                     self.apply(&mut g, r, &mut started);
                 }
-                self.apply(&mut g, ev, &mut started);
+                match ev {
+                    AgentEvent::PermissionRequest {
+                        request_id, input, ..
+                    } if covered.contains(&request_id) => answers.push((request_id, input)),
+                    ev => self.apply(&mut g, ev, &mut started),
+                }
                 for ev in extra {
                     self.apply(&mut g, ev, &mut started);
                 }
@@ -1919,6 +1946,19 @@ impl Session {
                 &input,
                 by.as_ref(),
             );
+        }
+        if !answers.is_empty() {
+            let g = self.inner.lock();
+            for (request_id, input) in answers.iter().filter(|_| g.live_gen == Some(gen)) {
+                log::info!(target: "agent", "agent: a saved rule allowed a tool call");
+                let reply = PermissionReply::Allow {
+                    input,
+                    persist: None,
+                    rules: None,
+                    suggestions: &[],
+                };
+                self.transport.answer_permission(request_id, reply);
+            }
         }
         let ended_turn = closed.is_some();
         let mut finished_summary = None;
@@ -2164,6 +2204,7 @@ impl Session {
                 g.pending.insert(
                     request_id.clone(),
                     PendingPerm {
+                        tool: tool.clone(),
                         input: input.clone(),
                         suggestions: suggestions.clone(),
                         command_call: tool_call_id
@@ -2185,6 +2226,7 @@ impl Session {
                 g.pending.insert(
                     request_id.clone(),
                     PendingPerm {
+                        tool: String::new(),
                         // the mapper keeps the CLI's own input, the answer is built from it
                         input: Value::Null,
                         suggestions: vec![],
@@ -2472,15 +2514,8 @@ impl Session {
             return;
         };
         let backend = self.backend.id;
-        self.spawn_helper("agent-cli-version", move |spawner| {
-            let identity = spawner.identity();
-            route_memory::known_version(
-                identity.as_deref(),
-                &dir,
-                backend,
-                Some(&program),
-                Some(version),
-            );
+        self.spawn_helper("agent-cli-version", move |_| {
+            route_memory::known_version(&dir, backend, Some(&program), Some(version));
         });
     }
 
@@ -2981,7 +3016,7 @@ impl Session {
             command,
             tool_call_id: tool_call,
         });
-        waiter.on_card(card)
+        waiter
     }
 
     /// A call stopped waiting on `card` without an answer (its bound passed, or the call ended):
@@ -3042,6 +3077,23 @@ impl Session {
         taken
     }
 
+    /// Asks a point of the agent (`api.rs`) for this chat. Never with the state lock held, unless the
+    /// point says so.
+    pub(crate) fn ask<A: 'static, T: 'static>(
+        &self,
+        provider: &crate::features::points::Provider<A, T>,
+        args: &A,
+    ) -> Option<T> {
+        self.points.ask(provider, args)
+    }
+
+    fn cards_ask(&self) -> api::CardsAsk {
+        api::CardsAsk {
+            root: self.root.clone(),
+            chat_id: self.chat_id.clone(),
+        }
+    }
+
     /// Every waiting call is answered `text` (Stop, the chat's end): none is left holding a wait.
     fn release_waits(&self, g: &mut Inner, text: &str) {
         for (card, waits) in std::mem::take(&mut g.card_waits) {
@@ -3083,10 +3135,11 @@ impl Session {
         }
     }
 
-    /// The chat ended with a request for a secret or an approval of a run still open: both
-    /// resolve as declined, so the card says why it is closed instead of waiting for ever.
-    fn drop_open_cards(&self, g: &mut Inner) {
-        self.release_waits(g, crate::ipc::CHAT_ENDED_TEXT);
+    /// Stop or the chat's end closes a request for a secret and an approval of a run: the waiting
+    /// calls hear `text`, and both cards resolve as declined, so they say why they are closed
+    /// instead of waiting for ever.
+    fn close_own_cards(&self, g: &mut Inner, text: &str) {
+        self.release_waits(g, text);
         let ids = [
             g.secret_open.take().map(|o| o.request_id),
             g.run_open.take().map(|o| o.request_id),
@@ -3097,6 +3150,10 @@ impl Session {
                 outcome: SecretOutcome::Declined,
             });
         }
+    }
+
+    fn drop_open_cards(&self, g: &mut Inner) {
+        self.close_own_cards(g, crate::ipc::CHAT_ENDED_TEXT);
         // the chat's allowances end with it (addendum D7), and the line says so
         if !g.chat_allows.is_empty() {
             g.chat_allows.clear();
@@ -3172,10 +3229,7 @@ impl Session {
         // the runs give their places back after the log closes: the pane hears "none" now
         self.live_runs.end();
         self.drop_pending(g);
-        self.drop_open_cards(g);
-        // the chat has ended: so has its temp folder (its process is gone, or never was), removed
-        // off the chat's lock
-        self.delete_temp();
+        // a feature's cards first, so the end of their wait finds them gone (as Stop does)
         self.points.emit(
             &api::CHAT_ENDED,
             &api::ChatEnded {
@@ -3183,6 +3237,10 @@ impl Session {
                 chat_id: self.chat_id.clone(),
             },
         );
+        self.drop_open_cards(g);
+        // the chat has ended: so has its temp folder (its process is gone, or never was), removed
+        // off the chat's lock
+        self.delete_temp();
         // Leave the shared map before saying so: whoever acts on `SessionEnded` (a second stop,
         // a new start) must not find this session still listed.
         if let Some(shared) = self.shared.upgrade() {
@@ -3800,13 +3858,7 @@ impl Session {
             || g.run_open.is_some()
             || self
                 .points
-                .ask(
-                    &api::CARDS_OPEN,
-                    &api::CardsAsk {
-                        root: self.root.clone(),
-                        chat_id: self.chat_id.clone(),
-                    },
-                )
+                .ask(&api::CARDS_OPEN, &self.cards_ask())
                 .unwrap_or(false)
     }
 
@@ -3969,9 +4021,19 @@ impl Session {
     pub(crate) fn cancel(self: &Arc<Self>) -> HandOff {
         // Stop stops everything: the runs of this turn and any late run still going
         self.stop_turn_runs();
+        // Stop ends every card: a feature's first, so the end of its wait finds it gone
+        self.points.emit(&api::CARDS_STOPPED, &self.cards_ask());
         let mut g = self.inner.lock();
-        // Stop answers every call that waits on a card; the cards stay as they are
-        self.release_waits(&mut g, crate::ipc::STOPPED_TEXT);
+        self.close_own_cards(&mut g, crate::ipc::STOPPED_TEXT);
+        // a feature's card whose call went away before has no wait to end: it is said here
+        for card_id in self.log.stop_cards() {
+            self.log.push(AgentEvent::CardWaiting {
+                card_id,
+                waiting: false,
+                command: None,
+                tool_call_id: None,
+            });
+        }
         g.stops += 1;
         let queued = g.queue.len();
         let Emptied { ids, owed } = self.drop_queue(&mut g);
@@ -4046,6 +4108,83 @@ impl Session {
         answer(true)
     }
 
+    /// The rules Writer keeps for this project (`kept_rules`), `None` on the desktop. Reads the store
+    /// and what it decides reads the disk, so not under the session's lock.
+    fn kept_rules(&self) -> Option<KeptRules<'_>> {
+        let mode = self.inner.lock().launch.settings.permission_mode;
+        let approvals = self.ports.approvals();
+        let tools = self.backend.tools();
+        KeptRules::of(&*approvals, tools, &self.root, &self.cwd, mode)
+    }
+
+    /// The requests of `events` that those rules answer.
+    fn covered_by_kept_rules(&self, events: &[AgentEvent]) -> HashSet<String> {
+        let tools = self.backend.tools();
+        let mut asks = events
+            .iter()
+            .filter_map(|ev| match ev {
+                AgentEvent::PermissionRequest {
+                    request_id,
+                    tool,
+                    input,
+                    suggestions,
+                    ..
+                } if !tools.is_shell(tool) => Some((
+                    request_id,
+                    Request {
+                        tool,
+                        input,
+                        suggestions,
+                    },
+                )),
+                _ => None,
+            })
+            .peekable();
+        let Some(kept) = asks.peek().is_some().then(|| self.kept_rules()).flatten() else {
+            return HashSet::new();
+        };
+        asks.filter(|(_, ask)| kept.answers(ask))
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
+    /// A rule was saved: the requests that were open already and that it answers are answered too.
+    fn answer_covered(&self) {
+        let open: Vec<(String, String, Value, Vec<Value>)> = {
+            let g = self.inner.lock();
+            let asks = g.pending.iter();
+            asks.filter(|(_, p)| !p.shell && p.question.is_none())
+                .map(|(id, p)| {
+                    let (input, suggestions) = (p.input.clone(), p.suggestions.clone());
+                    (id.clone(), p.tool.clone(), input, suggestions)
+                })
+                .collect()
+        };
+        let Some(kept) = (!open.is_empty()).then(|| self.kept_rules()).flatten() else {
+            return;
+        };
+        for (id, tool, input, suggestions) in &open {
+            let ask = Request {
+                tool,
+                input,
+                suggestions,
+            };
+            if kept.answers(&ask) {
+                // one that ended or was answered meanwhile is over: nothing is left to do
+                let _ = self.permission(id, PermissionDecision::Allow, None, None, None);
+            }
+        }
+    }
+
+    /// The lasting answers a card of this chat offers for a request.
+    pub(crate) fn offered(&self, ask: &Request<'_>) -> Offered {
+        let tools = self.backend.tools();
+        match self.kept_rules() {
+            Some(kept) => kept.offered(ask),
+            None => permission_update::offered(ask.suggestions, &|t| tools.is_shell(t)),
+        }
+    }
+
     pub(crate) fn permission(
         &self,
         request_id: &str,
@@ -4054,6 +4193,9 @@ impl Session {
         rules: Option<Vec<String>>,
         message: Option<String>,
     ) -> Result<(), String> {
+        // on a server every tool's "Always allow" is Writer's own, not the shell's alone
+        let keeps_all = persist == Some(PermissionPersist::Project)
+            && self.ports.approvals().tool_rules(&self.cwd).is_some();
         let mut g = self.inner.lock();
         if g.live_gen.is_none() {
             return Err("this chat has no running process".into());
@@ -4077,14 +4219,26 @@ impl Session {
         // memory, matched by Writer's one matcher, the command answered once. Neither Claude's
         // settings file, nor its session rules, nor OpenCode's saved rules hold them, and a later
         // call still meets the gate first. The store is written outside the lock; one that cannot
-        // be written leaves the card open.
+        // be written leaves the card open. On a server the same holds for the "Always allow" of every
+        // other tool: what the backend would keep it in is a file its agents can write.
+        let shell = pending.shell;
         let own_rule = decision == PermissionDecision::Allow
-            && pending.shell
-            && matches!(
-                persist,
-                Some(PermissionPersist::Project | PermissionPersist::Session)
-            );
-        if own_rule {
+            && match persist {
+                Some(PermissionPersist::Project) => shell || keeps_all,
+                Some(PermissionPersist::Session) => shell,
+                _ => false,
+            };
+        if own_rule && !shell {
+            let tools = self.backend.tools();
+            let saved = tool_rules(&perms, &|t| tools.is_shell(t));
+            drop(g);
+            self.ports
+                .approvals()
+                .allow_tools(&self.cwd, &saved)
+                .map_err(approval_error("always", &saved))?;
+            log::info!(target: "agent", "agent: saved {} tool rule(s) for a project", saved.len());
+            g = self.live_request(request_id)?;
+        } else if own_rule {
             let tools = self.backend.tools();
             // only rules of the shell tool (a suggestion may carry another's)
             let saved: Vec<String> = allow_rules(&perms)
@@ -4109,13 +4263,7 @@ impl Session {
                     log::info!(target: "agent", "agent: saved {} shell rule(s) for a project", saved.len());
                 }
             }
-            g = self.inner.lock();
-            if g.live_gen.is_none() {
-                return Err("this chat has no running process".into());
-            }
-            if !g.pending.contains_key(request_id) {
-                return Err("unknown or already resolved permission request".into());
-            }
+            g = self.live_request(request_id)?;
             if persist == Some(PermissionPersist::Session) {
                 let mut added = false;
                 for rule in saved {
@@ -4178,7 +4326,23 @@ impl Session {
         if g.pending.is_empty() && g.state == AgentSessionState::AwaitingPermission {
             self.set_state(&mut g, AgentSessionState::Running, "permission");
         }
+        drop(g);
+        if own_rule && !shell {
+            self.answer_covered();
+        }
         Ok(())
+    }
+
+    /// The session with the request `request_id` still open, after its rule was saved off the lock.
+    fn live_request(&self, request_id: &str) -> Result<StateGuard<'_>, String> {
+        let g = self.inner.lock();
+        if g.live_gen.is_none() {
+            return Err("this chat has no running process".into());
+        }
+        if !g.pending.contains_key(request_id) {
+            return Err("unknown or already resolved permission request".into());
+        }
+        Ok(g)
     }
 
     /// Answers an open question card: `answers` `None` declines it. The reply is the transport's
@@ -4243,7 +4407,6 @@ impl Session {
         if rows.is_empty() {
             return Err("no secret named".into());
         }
-        self.can_open(&g, CardKind::Secret)?;
         // the same request again while its card is open (the agent repeats it, or two calls ask
         // at once): it waits on that card and takes no slot of the limits, as a repeated approval
         // of a run keeps one card
@@ -4439,7 +4602,6 @@ impl Session {
             });
             return Ok(Approval::Granted { read_only, sockets });
         }
-        self.can_open(&g, CardKind::Run)?;
         let same = g
             .run_open
             .as_ref()
@@ -4908,18 +5070,6 @@ impl Session {
             .capture_paths(&self.chat_id, self.root_dir(), rels, None)
     }
 
-    /// The run card `request_id`'s call gave up for good (a newer card of another call stays): the card is closed in the same step as the
-    /// expiry note, so a later answer is refused as unknown and no fallback note is queued.
-    pub(crate) fn expire_run_card(&self, request_id: &str) {
-        let mut g = self.inner.lock();
-        if let Some(open) = g.run_open.take_if(|o| o.request_id == request_id) {
-            self.log.push(AgentEvent::SecretResolved {
-                request_id: open.request_id,
-                outcome: SecretOutcome::Declined,
-            });
-        }
-    }
-
     /// The outcome of a call that answered "still waiting" (`ipc::finish_later`): the agent hears
     /// it as a message of its own on an idle chat, or with the next message of a turn that runs.
     /// `false` for a chat that has ended.
@@ -4937,16 +5087,6 @@ impl Session {
         true
     }
 
-    /// Asks who shows this chat's cards ([`super::ports::CardsPort`]) before one is opened.
-    fn can_open(&self, g: &Inner, kind: CardKind) -> Result<(), String> {
-        let ask = CardAsk {
-            chat_id: &self.chat_id,
-            origin: g.launch.origin,
-            kind,
-        };
-        self.ports.cards().open(&ask).map_err(str::to_string)
-    }
-
     /// A call of a feature waits on its card `card` (a skill's review): registered now, and the
     /// pane told which card the running call waits on. The answer reaches it through
     /// [`Self::note_card`].
@@ -4962,9 +5102,6 @@ impl Session {
                 text: crate::ipc::CHAT_ENDED_TEXT.into(),
                 ok: false,
             });
-        }
-        if let Err(text) = self.can_open(&g, CardKind::Review) {
-            return CardWaiter::answered(CardAnswer::Said { text, ok: false });
         }
         self.register_wait(&mut g, card, Some(command.to_string()), tool_call)
     }
@@ -5001,6 +5138,11 @@ impl Session {
             return;
         }
         self.transport.set_permission_mode(mode);
+    }
+
+    /// The model the chat runs on (`None`: the backend's own default).
+    pub(crate) fn model(&self) -> Option<String> {
+        self.inner.lock().launch.settings.model.clone()
     }
 
     /// The session's configured effort (tests: `/model` keeps the host's `agent.effort`).

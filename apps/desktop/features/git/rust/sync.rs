@@ -17,11 +17,12 @@
 //!   `done: true` and the files it did write, so the editors that have them open hold their saves,
 //!   claim the watcher's events and apply them after the typing idle (`web/lib/remote-apply.ts`).
 
-use super::runtime::{self, SyncFailure, Vaults};
+use super::runtime::{self, Needs, SyncFailure, Vaults};
+use crate::agent_confinement::Confinement;
 use crate::features::scope::FeatureScope;
 use crate::features::{lifecycle, Host};
 use crate::git::sync::{self as engine, Options};
-use crate::git::transport::{Exec, Helper, Kind};
+use crate::git::transport::{self, Exec, Helper, Kind};
 use crate::git::{self, device, state as local_state, vouch};
 use std::path::Path;
 use std::sync::mpsc;
@@ -43,7 +44,7 @@ pub const CLOSE_BUDGET: Duration = crate::close::FEATURE_BUDGET;
 /// the network).
 pub const CLOSE_GRACE: Duration = crate::close::FEATURE_GRACE;
 /// The secret the token source answers from.
-pub const TOKEN_KEY: &str = "features.git.token";
+pub const TOKEN_KEY: &str = vouch::TOKEN;
 
 /// May this vault sync: set up, a remote linked, no merge or rebase under way, and (for the
 /// cadence) not paused. `explicit` is "Sync now".
@@ -51,6 +52,7 @@ pub fn ready(root: &Path, explicit: bool) -> bool {
     git::is_set_up(root)
         && git::operation(root).is_none()
         && (explicit || !local_state::sync_paused(root))
+        && !super::host_ssh::waits(root)
         && git::Repo::open(root)
             .ok()
             .flatten()
@@ -83,11 +85,18 @@ pub(super) fn token_in(store: &crate::plugin_secrets::PluginSecrets) -> bool {
         .is_ok_and(|keys| keys.iter().any(|k| k == TOKEN_KEY))
 }
 
+/// Does something keep the agents of this host from what its other children hold?
+pub(super) fn agents_confined(host: &dyn Host) -> bool {
+    host.spawn_identity()
+        .is_some_and(|agents| agents.rule.by != Confinement::None)
+}
+
 /// The children runner of the running feature (its scope's), `None` while it is off.
 pub fn exec_of(host: &dyn Host) -> Option<Exec> {
     let exec = Exec::new(scope_of(host)?.spawner())
         .on(host.features()?.host_kind)
-        .with_vouch_ports(vouch::Ports::of(host));
+        .with_vouch_ports(vouch::Ports::of(host))
+        .with_agents_confined(agents_confined(host));
     // tests never read the user's git configuration (a global `commit.gpgsign` would call the
     // user's signer)
     #[cfg(test)]
@@ -160,9 +169,37 @@ pub(super) fn failure(e: &engine::Error) -> SyncFailure {
     }
 }
 
-/// The remote refused the login, or asked for one there is not.
-fn is_auth(e: &engine::Error) -> bool {
-    matches!(e, engine::Error::Transport(t) if t.kind == Kind::Auth)
+/// What the user has to put right after `e`. Unknown while the remote is out of reach: what was true
+/// stays true.
+pub(super) fn needs_after(e: &engine::Error, before: Needs) -> Needs {
+    let kind = match e {
+        engine::Error::Transport(t) => Some(t.kind),
+        _ => None,
+    };
+    Needs {
+        login: before.login || kind == Some(Kind::Auth),
+        host_key: before.host_key || kind == Some(Kind::HostKey),
+    }
+}
+
+/// A refused login in words that say what to do about it: that of a CLI whose saved login expires; and
+/// on a server there is no other setup git could have used, so without a helper there was no login.
+pub(super) fn said(
+    mut e: transport::TransportError,
+    root: &Path,
+    helper: Option<&Helper>,
+) -> transport::TransportError {
+    if e.kind != Kind::Auth {
+        return e;
+    }
+    let line = match helper {
+        Some(h) => h.sign_in_again(),
+        None if !git::location::hosted(root) => None,
+        None if super::host_ssh::over_ssh(root) => Some("The remote does not know this key".into()),
+        None => Some("This remote needs a token".into()),
+    };
+    e.line = line.unwrap_or(e.line);
+    e
 }
 
 /// Why a requested sync did not run.
@@ -320,24 +357,13 @@ fn run_begun(
     );
     runtime::emit_applying(host, label, &outcome.report.written, true);
     let ms = started.elapsed().as_millis();
-    let failed = outcome.error.as_ref().map(|e| {
-        let mut f = failure(e);
-        // a refused login of a CLI whose saved login expires says what to do about it; on a server
-        // there is no other setup git could have used, so without a helper there was no login
-        if is_auth(e) {
-            match helper.as_ref() {
-                Some(h) => f.line = h.sign_in_again().unwrap_or(f.line),
-                None if git::location::hosted(root) => f.line = "This remote needs a token".into(),
-                None => {}
-            }
-        }
-        f
+    let failed = outcome.error.as_ref().map(|e| match e {
+        engine::Error::Transport(t) => failure(&said(t.clone(), root, helper.as_ref()).into()),
+        e => failure(e),
     });
-    // unknown while the remote is out of reach: what was true stays true
-    let needs_login = match &outcome.error {
-        None => false,
-        Some(e) => is_auth(e) || v.record_of(label).needs_login,
-    };
+    let needs = outcome.error.as_ref().map_or(Needs::default(), |e| {
+        needs_after(e, v.record_of(label).needs)
+    });
     match &outcome.error {
         None => log::info!(
             target: "git",
@@ -366,11 +392,11 @@ fn run_begun(
             r.pulled = outcome.report.pulled;
         }
         r.failure = failed;
-        r.needs_login = needs_login;
+        r.needs = needs;
     });
     v.identity.forget(root);
     drop(write);
-    runtime::attend(host, v, root, needs_login);
+    runtime::attend(host, v, root, needs);
     runtime::announce_changed(host, label);
     Ran::Done(result)
 }

@@ -59,8 +59,8 @@ export const toBackendModel = (m: OpencodeModel): BackendModel => ({
   context: m.context,
   inputCost: m.inputCost,
   outputCost: m.outputCost,
-  image: m.image,
-  pdf: m.pdf,
+  image: m.image ?? undefined,
+  pdf: m.pdf ?? undefined,
   tools: m.tools,
   reasoning: m.reasoning,
 });

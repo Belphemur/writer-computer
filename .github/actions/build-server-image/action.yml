@@ -119,17 +119,20 @@ runs:
           exit 1
         fi
         echo "Image runtime libraries and writer serve health verified"
-    - name: Verify the container privilege boundary and vault contract
-      # Required gate before the push: the host's uid/capability split, agent spawns with
-      # cleared capabilities and a refused setuid(1001), /data/writer EACCES, pairing-file
-      # ownership/mode, no file capabilities, identity across a container recreate, and the
-      # vault group-write contract (packaging/docker/verify-container.sh).
+    - name: Verify the server's user, its secrets and the vault contract
+      # Required gate before the push: one ordinary user for everything but s6, what an agent
+      # reaches of the server's folders and secrets, a secret that is encrypted and still there in
+      # a new container, a start that fails and says why, the vault's owner, and Writer's tools for an
+      # agent with a Python script in its sandbox (packaging/docker/verify-container.sh).
       shell: bash
       env:
         IMAGE: ${{ inputs.image }}
         TAGS: ${{ inputs.tags }}
+        WRITER_VERIFY_ONLINE: "1"
       run: |
         primary="${TAGS%%$'\n'*}"
+        # Ubuntu keeps an ordinary user from a namespace of its own; a server there runs scripts offline
+        sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
         bash packaging/docker/verify-container.sh "${IMAGE}:${primary}"
     - name: Push the server image tags
       # Publishes exactly the image the gates verified (the daemon image from the load build);

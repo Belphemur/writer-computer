@@ -215,6 +215,10 @@ fn fixture(name: &str) -> PathBuf {
         .join(format!("{name}.jsonl"))
 }
 
+/// The cards of a chat, answered from a room and from a desktop that follows it.
+#[path = "runner_card_tests.rs"]
+mod card_tests;
+
 struct Harness {
     _dir: tempfile::TempDir,
     root: PathBuf,
@@ -5438,6 +5442,10 @@ struct ListingOps(Arc<std::sync::atomic::AtomicUsize>, Option<TransportSlot>);
 type TransportSlot = Arc<Mutex<Option<Arc<super::stdio_transport::StdioTransport>>>>;
 
 impl super::backend::BackendOps for ListingOps {
+    fn label(&self) -> &'static str {
+        "A test"
+    }
+
     fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
         crate::agent::backend::SettingKeys::of_a_test()
     }
@@ -5709,6 +5717,10 @@ fn a_process_that_goes_away_ends_its_running_sub_agent_cards_as_interrupted() {
 pub(super) struct FakeBackendOps;
 
 impl super::backend::BackendOps for FakeBackendOps {
+    fn label(&self) -> &'static str {
+        "A test"
+    }
+
     fn setting_keys(&self) -> &'static crate::agent::backend::SettingKeys {
         crate::agent::backend::SettingKeys::of_a_test()
     }
@@ -5837,6 +5849,9 @@ fn a_chat_starts_on_the_backend_it_asked_for_and_is_judged_by_its_session_id_rul
 // Calls that use stored secrets (ADR 2026-12-02): the card, "Always allow" per secret and per
 // project, and the agent's request for a secret.
 
+/// Saved rules, by project.
+type KeptRules = Vec<(PathBuf, Vec<String>)>;
+
 /// An [`ApprovalsPort`](super::ports::ApprovalsPort) over a list, recording what was approved.
 #[derive(Default)]
 struct FakeApprovals {
@@ -5850,6 +5865,8 @@ struct FakeApprovals {
     decline_chat: std::sync::atomic::AtomicBool,
     /// The saved shell rules of each project.
     shell: parking_lot::Mutex<Vec<(PathBuf, Vec<String>)>>,
+    /// The saved rules of the other tools, on a server; `None`: a desktop, the backend keeps them.
+    tools: parking_lot::Mutex<Option<KeptRules>>,
     /// The native dialog of the shell rules refuses (project and chat alike).
     decline_shell: std::sync::atomic::AtomicBool,
     /// The user's folder choices, as the store would answer when a card is answered.
@@ -5879,6 +5896,10 @@ impl super::ports::ApprovalsPort for FakeApprovals {
             .lock()
             .push((project.to_path_buf(), names.to_vec()));
         Ok(())
+    }
+
+    fn grant_secret(&self, project: &Path, name: &str) -> Result<(), String> {
+        self.approve(project, &[format!("grant:{name}")])
     }
 
     fn shell_rules(&self, project: &Path) -> Vec<String> {
@@ -5913,6 +5934,22 @@ impl super::ports::ApprovalsPort for FakeApprovals {
         self.shell
             .lock()
             .push((project.to_path_buf(), rules.to_vec()));
+        Ok(())
+    }
+
+    fn tool_rules(&self, project: &Path) -> Option<Vec<String>> {
+        let kept = self.tools.lock().clone()?;
+        let of = kept.into_iter().filter(|(p, _)| p == project);
+        Some(of.flat_map(|(_, rules)| rules).collect())
+    }
+
+    fn allow_tools(&self, project: &Path, rules: &[String]) -> Result<(), String> {
+        if self.fail_write.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err("keychain locked".into());
+        }
+        let mut kept = self.tools.lock();
+        let kept = kept.as_mut().expect("asked on a server only");
+        kept.push((project.to_path_buf(), rules.to_vec()));
         Ok(())
     }
 
@@ -7464,45 +7501,6 @@ fn an_approval_a_waiting_call_took_is_held_for_it_and_a_retry_opens_no_second_ca
     no_note(&h);
 }
 
-/// A run card whose continuation gave up closes with the expiry: the card is resolved, a later
-/// answer is refused as unknown and no fallback note is queued.
-#[test]
-fn an_expired_run_card_is_closed_and_a_later_answer_is_refused() {
-    let mut h = Harness::new(&FOUR_TURNS, "normal");
-    let session = idle_session(&mut h);
-    let w = waiting(approve_call(&session, &["JIRA_TOKEN"], "d"));
-    let (id, _) = run_request_id(&mut h);
-    session.expire_run_card(&id);
-    h.next(
-        CHAT,
-        "card resolved",
-        |e| matches!(e, AgentEvent::SecretResolved { request_id, .. } if *request_id == id),
-    );
-    assert!(
-        answer(&h, &id, SecretRunAnswer::Once).is_err(),
-        "unknown request"
-    );
-    assert_eq!(session.secret_note_count(), 0);
-    no_note(&h);
-    drop(w);
-}
-
-/// Card A's continuation expiring does not close a newer card B of another call.
-#[test]
-fn an_expired_run_card_never_closes_a_newer_one() {
-    let mut h = Harness::new(&FOUR_TURNS, "normal");
-    let session = idle_session(&mut h);
-    let a = waiting(approve_call(&session, &["JIRA_TOKEN"], "a"));
-    let (id_a, _) = run_request_id(&mut h);
-    assert_eq!(a.card(), Some(id_a.as_str()), "the waiter knows its card");
-    // another call's card replaces A's (A is settled), then A's continuation expires
-    let _b = waiting(approve_call(&session, &["JIRA_TOKEN"], "b"));
-    let (id_b, _) = run_request_id(&mut h);
-    session.expire_run_card(&id_a);
-    // B is still open: answering it works
-    assert!(answer(&h, &id_b, SecretRunAnswer::Deny).is_ok());
-}
-
 /// A caller that went away (its wait dropped: the socket closed) takes no answer: the approval
 /// that follows is the note, once, and the card no longer says a call waits.
 #[test]
@@ -7737,8 +7735,7 @@ fn the_same_request_asked_twice_while_open_keeps_one_card_and_counts_once() {
     assert!(refused.contains("already asked"), "{refused}");
 }
 
-/// Stop answers every waiting call (the cards stay as they are today); the chat's end answers them
-/// and resolves the cards.
+/// Stop answers every waiting call and closes its card; so does the chat's end.
 #[test]
 fn stop_and_the_chats_end_release_the_waiting_calls() {
     let mut h = Harness::new(&FOUR_TURNS, "normal");
@@ -7754,10 +7751,8 @@ fn stop_and_the_chats_end_release_the_waiting_calls() {
             other => panic!("{other:?}"),
         }
     }
-    assert!(
-        session.open_secret_id_any().is_some(),
-        "Stop leaves the card"
-    );
+    assert!(session.open_secret_id_any().is_none());
+    assert!(h.sessions.open_cards("w", CHAT).is_empty());
     // the chat ends
     let w = waiting(approve_call(&session, &["OTHER_TOKEN"], "d3"));
     h.sessions.close("w", CHAT).unwrap();
@@ -7767,7 +7762,7 @@ fn stop_and_the_chats_end_release_the_waiting_calls() {
         }
         other => panic!("{other:?}"),
     }
-    for _ in 0..2 {
+    for _ in 0..3 {
         h.next(CHAT, "secret-resolved", |e| {
             matches!(e, AgentEvent::SecretResolved { .. })
         });
@@ -8621,7 +8616,7 @@ impl super::shell_gate::GateSource for TestGate {
                 folders: Vec::new(),
             }],
             network_on: true,
-            protected_data_dir: false,
+            protected: Vec::new(),
             launcher_dir: None,
             gateway_command_approvals: false,
             policy: super::shell_gate::ShellPolicy::Normal,
@@ -9015,6 +9010,34 @@ fn a_send_during_the_respawn_joins_the_held_queue_in_order() {
     );
 }
 
+/// A mode picked before or while the chat starts again without the hook is the new process's.
+#[test]
+fn a_mode_picked_around_the_respawn_is_the_new_processs() {
+    use super::events::AgentPermissionMode;
+    use super::transport::Transport;
+    for during in [false, true] {
+        let (h, t) = gated_chat("init-silent", &["ok-turn"]);
+        h.wait_until("the first process is up", || {
+            !h.lines("pids.log").is_empty() && !h.log("init.log").is_empty()
+        });
+        if !during {
+            t.set_permission_mode(AgentPermissionMode::Plan);
+        }
+        let restart = t
+            .begin_refusal(t.serial(), super::stdio_transport::StartLost::Hooks)
+            .expect("the registration was open");
+        if during {
+            t.set_permission_mode(AgentPermissionMode::Plan);
+        }
+        h.set_mode("normal");
+        t.finish_refusal(restart);
+        h.wait_until("the new process is up", || h.lines("argv.log").len() == 2);
+        let argv = h.lines("argv.log");
+        assert!(!argv[0].contains("--permission-mode plan"), "{}", argv[0]);
+        assert!(argv[1].contains("--permission-mode plan"), "{}", argv[1]);
+    }
+}
+
 /// A CLI older than the verified one is not asked for the hooks, and Writer's server goes only with
 /// the hook on its tools (review F2): no start request at all, the server withheld, the shell the
 /// route with no `mcp__writer__` allow rule on the argv; the Python patterns stay as the guard
@@ -9047,7 +9070,6 @@ fn a_version_probe_that_reads_nothing_uses_the_last_version_of_the_same_file() {
         if remembered {
             // what an earlier run of the app read from this same file
             super::route_memory::known_version(
-                None,
                 &h.app_data(),
                 "claude",
                 Some(&h.fake),
@@ -9085,7 +9107,7 @@ fn the_version_init_reports_is_remembered_for_the_program_file() {
     h.send(CHAT, "x");
     assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
     let remembered =
-        || super::route_memory::known_version(None, &h.app_data(), "claude", Some(&h.fake), None);
+        || super::route_memory::known_version(&h.app_data(), "claude", Some(&h.fake), None);
     h.wait_until("init's version is remembered", || {
         remembered().as_deref() == Some("2.1.325")
     });
@@ -10564,7 +10586,7 @@ impl super::shell_gate::GateSource for GatewayTestGate {
         super::shell_gate::GateData {
             data_dir: Some(PathBuf::from("/data/writer")),
             home: Some(PathBuf::from("/data/agents/home")),
-            protected_data_dir: true,
+            protected: vec![PathBuf::from("/data/writer")],
             gateway_command_approvals: self.approvals,
             policy: super::shell_gate::ShellPolicy::Gateway {
                 command_approvals: self.approvals,
@@ -10591,7 +10613,18 @@ fn hook_round_host(
     approvals: bool,
     set: impl FnOnce(&mut serde_json::Value),
 ) -> (Harness, Option<serde_json::Value>) {
+    hook_round_host_with(mode, approvals, set, |_| {})
+}
+
+/// [`hook_round_host`] on a harness `before` prepares.
+fn hook_round_host_with(
+    mode: super::events::AgentPermissionMode,
+    approvals: bool,
+    set: impl FnOnce(&mut serde_json::Value),
+    before: impl FnOnce(&Harness),
+) -> (Harness, Option<serde_json::Value>) {
     let mut h = Harness::new(&["ok-turn"], "hook");
+    before(&h);
     std::fs::write(h.fdir.join("version.txt"), "2.1.335").unwrap();
     std::fs::create_dir_all(h.root.join(".git")).unwrap();
     #[cfg(unix)]
@@ -10643,6 +10676,88 @@ fn gateway_policy_asks_for_shell_calls_in_the_claude_hook_when_approvals_are_on(
     assert_eq!(hook_output(&reply)["permissionDecision"], "deny");
 }
 
+/// In auto a shell command of a host chat follows the gate alone, whatever the approvals setting: a
+/// refused one is refused, and Writer's hook says nothing of the others, which leaves them to the
+/// CLI's own auto mode, as on the desktop.
+#[test]
+fn a_host_chats_shell_command_in_auto_is_refused_by_the_gate_or_runs() {
+    let auto = super::events::AgentPermissionMode::Auto;
+    for approvals in [true, false] {
+        for (command, denied) in [
+            ("ls", false),
+            ("make all", false),
+            ("cat /data/writer/secrets.json", true),
+            ("echo x > .git/config", true),
+        ] {
+            let (_h, reply) = hook_round_host(auto, approvals, |call| {
+                call["request"]["input"]["tool_input"]["command"] = command.into();
+            });
+            let reply = reply.expect("a reply");
+            if denied {
+                assert_eq!(
+                    hook_output(&reply)["permissionDecision"],
+                    "deny",
+                    "{command}"
+                );
+                continue;
+            }
+            let said = &reply["response"]["response"];
+            let decision = &said["hookSpecificOutput"]["permissionDecision"];
+            assert!(
+                decision.is_null() || decision == "allow",
+                "{command}: {reply}"
+            );
+        }
+    }
+}
+
+/// The same where the CLI asks after the hook (its auto mode was not sure): the gate answers, and no
+/// card opens, whatever the approvals setting.
+#[test]
+fn a_host_chats_shell_command_the_cli_asks_about_in_auto_runs_with_no_card() {
+    for approvals in [true, false] {
+        let mut h = Harness::new(&["permission-allow"], "normal");
+        h.sessions
+            .ports()
+            .set_shell_gate(Arc::new(GatewayTestGate { approvals }));
+        let mut p = h.params(CHAT, "w", None);
+        p.cli_dir = Some(h.launcher());
+        p.origin = super::session::SessionOrigin::HostGateway;
+        p.request.settings.permission_mode = super::events::AgentPermissionMode::Auto;
+        h.sessions.start(p).unwrap();
+        h.send(CHAT, "run it");
+        // the fixture's first ask is a file write, which the gate says nothing about
+        let asked = h.next(CHAT, "the write's card", |e| {
+            matches!(e, AgentEvent::PermissionRequest { .. })
+        });
+        let AgentEvent::PermissionRequest {
+            request_id, tool, ..
+        } = asked
+        else {
+            unreachable!()
+        };
+        assert_eq!(tool, "Write");
+        let allow = PermissionDecision::Allow;
+        h.sessions
+            .permission("w", CHAT, &request_id, allow, None, None, None)
+            .unwrap();
+        // its second is the shell command: nobody answers it here, and the turn ends
+        assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+        let stdin = h.log("stdin.log");
+        let answers: Vec<serde_json::Value> = stdin
+            .lines()
+            .filter_map(|l| serde_json::from_str(l).ok())
+            .filter(|l: &serde_json::Value| l["type"] == "control_response")
+            .collect();
+        assert_eq!(answers.len(), 2, "{stdin}");
+        for answer in &answers {
+            let response = &answer["response"];
+            assert_eq!(response["subtype"], "success", "{stdin}");
+            assert_eq!(response["response"]["behavior"], "allow", "{stdin}");
+        }
+    }
+}
+
 /// The vault's configuration stays out of reach of a host chat in every permission mode: the CLI
 /// asks Writer's hook before each edit, also where the mode itself would let the edit through.
 #[test]
@@ -10686,6 +10801,12 @@ fn a_host_chat_cannot_edit_the_vault_configuration_in_any_permission_mode() {
             init.contains("\"matcher\":\"Edit|MultiEdit|Write|NotebookEdit\""),
             "{init}"
         );
+    }
+    // who writes Claude's own settings allows itself tools, here and in a project
+    for path in [".claude/settings.local.json", "P/.Claude/settings.json"] {
+        let (_h, reply) = ask("auto", "Write", serde_json::json!({"file_path": path}));
+        let out = hook_output(&reply);
+        assert_eq!(out["permissionDecision"], "deny", "{path}: {reply}");
     }
     // a note is left to the mode
     let note = serde_json::json!({"file_path": "notes/How .git works.md"});

@@ -342,7 +342,9 @@ Planned, not built. A "Clone from Git…" button on the welcome screen and the p
 
 On a headless host (`writer serve`) the feature runs with the same engine, cadence, messages and merge, set up over the control channel. Where its repository is, how its `git` child is hardened, the clone and the control commands are [Server mode](server-mode-spec.md) §5.5 and §4.3. What differs from a desktop for this spec:
 
-- Nothing is set up by itself when a vault opens: `git.setup` does it, once.
+- Nothing is set up by itself when a vault opens: `git.setup` does it, once. The desktop sends it from the Git step of Settings > Server ([Server mode](server-mode-spec.md) §5.2): the same repository as the desktop's vault, over SSH with a deploy key or over `https` with a token. The desktop's own login never goes to the server.
+- SSH uses the server's own key and the host keys the user accepted, never the machine's `~/.ssh` (§5.5).
+- Before its first sync a new way in is checked: one read, and one write that changes nothing (`git push --dry-run`). A key that cannot write says so there, not at the first push.
 - "Not set up" means that the host's private repository is not there. The managed block of `.gitignore` says nothing about it (on a desktop it does).
 - `writer git:sync` and `git:resolve` as an agent's tools run in the host: there is no window to ask. `git_resolve` settles a conflict that no merge view can.
 
@@ -353,7 +355,7 @@ On a headless host (`writer serve`) the feature runs with the same engine, caden
 - A rule outside the block is obeyed: it may be the user's. `git.status` says one of these, the first that holds: the root rules hide every new note; how many files of the last agent turn a rule kept out; how many notes (`.md`, no dot file or folder) the last look at the vault found in no version because a rule, in any folder, hides them. Other files that a rule hides are not counted. A note that has a version already keeps being versioned whatever the rules say, as in Git.
 - A folder with a `.git` of its own: what has a version keeps being versioned (on a desktop such a folder is left alone), new files in it are not, and `git.status` counts its notes.
 - A `.gitignore` in the vault's folder that is a link or a pipe is removed and written again as a file. One in another folder, and a `.gitattributes`, holds no rules. One over 1 MiB stops the versions, and is said: without its rules what the user keeps out would be versioned.
-- What the host may not read (the agent is another user, and can make a file or a folder only it may open) is left out of versions and counted in `git.status`; the rest of the vault has its versions. It is never taken for deleted, and a sync that brings another version of such a file leaves it and records a conflict. A `.gitignore` in the vault's folder that cannot be read stops the versions, and is said.
+- What the host may not read (a mount with several owners, a mode the agent took away) is left out of versions and counted in `git.status`; the rest of the vault has its versions. It is never taken for deleted, and a sync that brings another version of such a file leaves it and records a conflict. A `.gitignore` in the vault's folder that cannot be read stops the versions, and is said.
 - With `git.lfs` off a rule of `.gitattributes` sends no file to the host's large-file store, and the size limit holds for every file. A file that is in LFS already stays there, up to the limit. With it on, the `.gitattributes` files on disk count as they do for git, also the ones that the same version adds.
 
 ## Privacy and logging

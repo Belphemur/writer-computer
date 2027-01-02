@@ -6,6 +6,7 @@
 use super::adapter::{self, OpencodeAdapter};
 use super::client::{ApiError, Client, SHORT};
 use super::config;
+use super::models::OpencodeModel;
 use super::modes::{Disabled, ModePolicy};
 use super::opencode_api::{self as api, CreateSessionBody, GenerateBody, Location, ModelRef};
 use super::server::{version_ok, OpencodeServer};
@@ -18,14 +19,18 @@ use crate::agent::backend::{
 use crate::agent::binary::{self, AgentBinaryInfo};
 use crate::agent::config_sync::McpProbe;
 use crate::agent::events::{McpServerStatus, McpState};
+use crate::agent::mcp_auth::{Begun, Failure, NotBegun, SignInAsk};
 use crate::agent::mcp_menu::SwitchSpec;
+use crate::agent::mcp_servers::ReadServer;
+use crate::agent::model_cache;
 use crate::agent::title::{sanitize_title, TitleAsker, TitleFailure};
 use crate::agent::transport::{Transport, TransportInit};
 use crate::features::host_list;
 use crate::features::scope::Spawner;
+use crate::features::Feature as _;
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::{Duration, Instant};
 
 /// The id of the backend: the chat note's `writer-chat-backend`, the settings' namespace.
@@ -104,7 +109,43 @@ pub fn session_id_ok(id: &str) -> bool {
         .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|c| c.is_ascii_alphanumeric()))
 }
 
+/// The rows of the server as the agent knows a model, less the ones it has off.
+fn agent_models(rows: &[OpencodeModel]) -> Vec<AgentModel> {
+    let on = rows.iter().filter(|m| m.available).cloned();
+    on.map(|m| AgentModel {
+        id: m.id,
+        resolves_to: None,
+        label: m.name,
+        description: Some(m.provider),
+        supports_effort: m.reasoning,
+        effort_levels: m.variants,
+        images: m.image,
+        pdfs: m.pdf,
+    })
+    .collect()
+}
+
+/// The models of the window's server for the pane and Settings, kept as the last known list on the
+/// way: a send checks a chat's files against that one (`files::refuse_unreadable`).
+pub fn models_kept(
+    servers: &Servers,
+    label: &str,
+    root: &Path,
+) -> Result<Vec<OpencodeModel>, String> {
+    let rows = servers.models(label, root)?;
+    model_cache::keep(servers.app_data(), ID, &agent_models(&rows));
+    Ok(rows)
+}
+
 impl BackendOps for Driver {
+    fn label(&self) -> &'static str {
+        static NAME: LazyLock<String> = LazyLock::new(|| {
+            let manifest = super::Opencode.manifest();
+            manifest.expect("the manifest is valid").name
+        });
+        &NAME
+    }
+
     fn setting_keys(&self) -> &'static SettingKeys {
         config::setting_keys()
     }
@@ -179,6 +220,32 @@ impl BackendOps for Driver {
         Ok(rows)
     }
 
+    fn mcp_definitions(
+        &self,
+        ctx: &HelperCtx<'_>,
+        _probe: &dyn McpProbe,
+    ) -> Result<Vec<ReadServer>, String> {
+        let server = self.servers.ensure_up(ctx.label, ctx.root)?;
+        server.mcp_definitions()
+    }
+
+    fn mcp_can_check(&self) -> bool {
+        true
+    }
+
+    fn mcp_auth_start(&self, ctx: &HelperCtx<'_>, ask: &SignInAsk<'_>) -> Result<Begun, NotBegun> {
+        let server = self.servers.ensure_up(ctx.label, ctx.root);
+        // nothing is lost by it, begun or not
+        Ok(super::mcp_signin::start(
+            server.map_err(|_| Failure::NoAnswer)?,
+            ask,
+        )?)
+    }
+
+    fn mcp_replaced(&self, label: &str) {
+        self.servers.mcp_replaced(label);
+    }
+
     /// A switch changed: the config is rendered again and read again when no turn runs.
     fn mcp_apply(&self, ctx: &HelperCtx<'_>) -> Result<(), String> {
         self.servers.reapply(ctx.label)
@@ -203,18 +270,12 @@ impl BackendOps for Driver {
         };
         let (label, root) = ctx.vault.ok_or_else(|| failed("no vault is open"))?;
         let rows = self.servers.models(label, root).map_err(|e| failed(&e))?;
-        Ok(rows
-            .into_iter()
-            .filter(|m| m.available)
-            .map(|m| AgentModel {
-                id: m.id,
-                resolves_to: None,
-                label: m.name,
-                description: Some(m.provider),
-                supports_effort: m.reasoning,
-                effort_levels: m.variants,
-            })
-            .collect())
+        Ok(agent_models(&rows))
+    }
+
+    /// Its server swaps a file the model does not read for a note to the model.
+    fn models_say_what_they_read(&self) -> bool {
+        true
     }
 
     /// The rule of a chat's start.

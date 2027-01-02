@@ -1,7 +1,7 @@
-// The setup dialog (SPECs/server-mode-spec.md §5.2): Docker target → start and pair → agents →
-// logins → Matrix gateway → done, and for a server that already exists the same steps from Agents
-// on. One pending state at a time (a repeated click does nothing), failures show a reason and "Show
-// logs", and closing never waits on an unreachable host.
+// The setup dialog (SPECs/server-mode-spec.md §5.2): Docker target → start and pair → Git → agents →
+// logins → MCP servers → Matrix gateway → done, and for a server that already exists the same steps from Agents
+// (or the one its row names) on. One pending state at a time (a repeated click does nothing),
+// failures show a reason and "Show logs", and closing never waits on an unreachable host.
 import { useCallback, useEffect, useRef, useState } from "react";
 import { MODAL_PANEL, ModalShell } from "@/components/modal-shell";
 import { Dropdown, DROPDOWN_SETTINGS_CLASS } from "@/components/dropdown/dropdown";
@@ -26,6 +26,8 @@ import { ANOTHER_ACTION, BUTTON, INPUT, MUTED } from "../lib/ui";
 import { useUnusedContexts } from "../hooks/use-server-work";
 import { contextMade, contextSettled } from "../stores/server-work-store";
 import { GatewayStep } from "./gateway-step";
+import { McpStep } from "./mcp-step";
+import { GitStep } from "./git-step";
 import { RemoteTarget } from "./remote-target";
 import { StartFailure } from "./start-failure";
 import { DataPlace, TargetChoice, UnusedContext, VaultPlace } from "./target-facts";
@@ -33,14 +35,21 @@ import { DataPlace, TargetChoice, UnusedContext, VaultPlace } from "./target-fac
 const STEPS = [
   "Docker target",
   "Start and pair",
+  "Git",
   "Agents",
   "Logins",
+  "MCP servers",
   "Matrix gateway",
   "Done",
 ] as const;
+const at = (name: (typeof STEPS)[number]) => STEPS.indexOf(name);
 /** Where a server that already exists enters the dialog. */
-export const AGENTS_STEP = 2;
-export const GATEWAY_STEP = 4;
+export const GIT_STEP = at("Git");
+export const AGENTS_STEP = at("Agents");
+const LOGINS_STEP = at("Logins");
+export const MCP_STEP = at("MCP servers");
+export const GATEWAY_STEP = at("Matrix gateway");
+const DONE_STEP = at("Done");
 
 type LoginJob = "send" | "token" | `sign-out:${string}`;
 
@@ -93,6 +102,7 @@ export function ServerSetupDialog({
   const target = contextName(context);
   const [vaultPath, setVaultPath] = useState("");
   const [vaultVolume, setVaultVolume] = useState<string>(ipc.vaultVolume);
+  const [secretsSource, setSecretsSource] = useState("");
   const [port, setPort] = useState("8443");
   const [bind, setBind] = useState(LOCAL_BIND);
   const [bindEdited, setBindEdited] = useState(false);
@@ -247,6 +257,7 @@ export function ServerSetupDialog({
           context: target,
           vaultPath: vaultPath.trim() || null,
           vaultVolume: vaultPath.trim() ? null : vaultVolume.trim() || null,
+          secretsSource: secretsSource.trim() || null,
           dataVolume: null,
           port: portNumber,
           bind: bind.trim() || (local ? LOCAL_BIND : REMOTE_BIND),
@@ -260,7 +271,7 @@ export function ServerSetupDialog({
       }
       contextSettled(target);
       setHost(record);
-      setStep(AGENTS_STEP);
+      setStep(GIT_STEP);
       onHostsChanged?.();
       await refreshInfo(record.id);
     } catch (e) {
@@ -630,8 +641,8 @@ export function ServerSetupDialog({
                 />
                 {vaultPath.trim() && (
                   <p className="text-[12px] text-[var(--text-muted)]" data-test="server-vault-note">
-                    Writer sets this folder's group to writer-agent and makes it group-writable. You
-                    stay its owner; a note the server rewrites belongs to the server's user.
+                    Runs as this folder's owner (1000 if root). Files of other owners become its
+                    own.
                   </p>
                 )}
               </label>
@@ -646,6 +657,19 @@ export function ServerSetupDialog({
                   />
                 </label>
               )}
+              <label className="block space-y-1">
+                <span className={MUTED}>Secrets folder</span>
+                <input
+                  className={INPUT}
+                  value={secretsSource}
+                  placeholder="Blank: in the data volume"
+                  onChange={(e) => setSecretsSource(e.target.value)}
+                  data-test="server-secrets-source"
+                />
+                <p className="text-[12px] text-[var(--text-muted)]">
+                  Not the data volume. Who has this and the passphrase has the server's secrets.
+                </p>
+              </label>
               <DataPlace context={context} local={contextLocal(context)} />
               <div className="flex gap-3">
                 <label className="block flex-1 space-y-1">
@@ -764,7 +788,11 @@ export function ServerSetupDialog({
         </div>
       )}
 
-      {step === 2 && host && (
+      {step === GIT_STEP && host && (
+        <GitStep host={host} onNext={() => setStep(AGENTS_STEP)} onClose={onClose} />
+      )}
+
+      {step === AGENTS_STEP && host && (
         <div className="space-y-3" data-test="server-step-agents">
           {infoError && (
             <p role="alert" className="text-[13px]">
@@ -828,7 +856,7 @@ export function ServerSetupDialog({
               type="button"
               className={BUTTON}
               data-test="server-agents-next"
-              onClick={() => setStep(3)}
+              onClick={() => setStep(LOGINS_STEP)}
             >
               Next
             </button>
@@ -836,7 +864,7 @@ export function ServerSetupDialog({
         </div>
       )}
 
-      {step === 3 && host && (
+      {step === LOGINS_STEP && host && (
         <div className="space-y-3" data-test="server-step-logins">
           {backends
             .filter((id) => !skipped[id])
@@ -961,7 +989,7 @@ export function ServerSetupDialog({
               type="button"
               className={BUTTON}
               data-test="server-logins-next"
-              onClick={() => setStep(GATEWAY_STEP)}
+              onClick={() => setStep(MCP_STEP)}
             >
               Next
             </button>
@@ -969,21 +997,41 @@ export function ServerSetupDialog({
         </div>
       )}
 
+      {step === MCP_STEP && host && infoError && (
+        // without it only the agent every server has is offered
+        <div className="flex items-center justify-between gap-3" data-test="server-mcp-info-error">
+          <p role="alert" className="text-[13px]">
+            {infoError}
+          </p>
+          <button type="button" className={BUTTON} onClick={() => void refreshInfo(host.id)}>
+            Try again
+          </button>
+        </div>
+      )}
+      {step === MCP_STEP && host && (
+        <McpStep
+          host={host}
+          backends={backends.filter((id) => !skipped[id])}
+          onBack={() => setStep(LOGINS_STEP)}
+          onNext={() => setStep(GATEWAY_STEP)}
+        />
+      )}
+
       {step === GATEWAY_STEP && host && (
         <GatewayStep
           host={host}
           info={info}
-          onBack={() => setStep(3)}
+          onBack={() => setStep(MCP_STEP)}
           onNext={() => {
             // what was read before this step does not know what it changed
             setInfo(null);
             void refreshInfo(host.id);
-            setStep(5);
+            setStep(DONE_STEP);
           }}
         />
       )}
 
-      {step === 5 && host && (
+      {step === DONE_STEP && host && (
         <div className="space-y-3" data-test="server-step-done">
           <p className="text-[13px] text-[var(--text-primary)]">
             {host.name} · {infoError ? "Not connected" : info ? "Connected" : "Connecting…"}

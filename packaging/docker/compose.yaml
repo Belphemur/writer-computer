@@ -1,0 +1,79 @@
+# A Writer server with Docker Compose, for a server you start yourself. How to use it:
+# https://writer.computer/docs/server-with-docker-compose/
+#
+# It is the container Writer's own setup makes (`ContainerRun` in
+# apps/desktop/features/server/rust/commands.rs; a test compares the two). Start it with
+# `docker compose up -d`, then pair a computer:
+#
+#   docker compose exec --user writer-host:writer-agent -e WRITER_PASS_PASSPHRASE= writer \
+#     writer serve pair --data-dir /data/writer
+
+name: writer-server
+
+services:
+  writer:
+    # The version of the Writer app you use, such as 0.17.0. `latest` is the newest release.
+    image: ghcr.io/belphemur/writer-server:latest
+    container_name: writer-server
+    hostname: writer-server
+    restart: unless-stopped
+    # Longer than the server needs to save every open chat.
+    stop_grace_period: 30s
+    # In memory: the passphrase of the secrets is here while the server runs.
+    tmpfs:
+      - /run:exec
+    ports:
+      # Only this machine: 127.0.0.1:8443:8443. The image checks its own health on this port.
+      - "0.0.0.0:8443:8443"
+    volumes:
+      # Settings, the agents' folders and, without the secrets folder below, the secrets.
+      - writer-data:/data
+      # Your notes: a folder that exists on this machine.
+      - type: bind
+        source: ./vault
+        target: /data/vault
+        bind:
+          create_host_path: false
+      # Your secrets, encrypted, with their key: a folder of your own, best on another disk or in a
+      # backup of its own. Who has this folder and the passphrase has the secrets.
+      # - type: bind
+      #   source: ./secrets
+      #   target: /data/pass
+      #   bind:
+      #     create_host_path: false
+      # An SSH deploy key for the vault's Git remote, when you do not let Writer keep it. No program in
+      # the container can read this file but the server, which reads it once at its start.
+      # - type: bind
+      #   source: ./git-key
+      #   target: /run/writer-mounts/git-key
+      #   read_only: true
+      #   bind:
+      #     create_host_path: false
+    environment:
+      # "Today" for the agents.
+      TZ: Etc/UTC
+      # The user the server runs as. Without them it is the owner of the vault folder (1000 if root).
+      # PUID: "1000"
+      # PGID: "1000"
+      # A passphrase of your own for the secrets, from the file below. Without it the server makes one
+      # and keeps it beside them.
+      # WRITER_PASS_PASSPHRASE_FILE: /run/secrets/writer-passphrase
+    # secrets:
+    #   - writer-passphrase
+    # What lets the server put each agent, and each Python script of one, in a sandbox of its own
+    # (bubblewrap). The first line allows the seven system calls that needs: get seccomp.json from the
+    # same place as this file and put it beside it. The second shows the container all of /proc, which
+    # the sandbox then hides. The third is for Debian and Ubuntu, whose Docker also uses AppArmor:
+    # Docker's profile refuses every mount. Without them scripts run offline only, and agents are still
+    # kept from the server's own folders, where the kernel has Landlock.
+    security_opt:
+      - seccomp=./seccomp.json
+      - systempaths=unconfined
+      - apparmor=unconfined
+
+volumes:
+  writer-data:
+    name: writer-data
+# secrets:
+#   writer-passphrase:
+#     file: ./passphrase.txt

@@ -13,6 +13,14 @@ const ipc = vi.hoisted(() => ({
   listenFollowResync: vi.fn(),
   chatRead: vi.fn(),
   chatAction: vi.fn(),
+  chatCardView: vi.fn(),
+  chatCardAnswer: vi.fn(),
+  secretEnter: vi.fn(),
+  chatSend: vi.fn(),
+  chatSendCancel: vi.fn(),
+  chatPicture: vi.fn(),
+  chatFileStamps: vi.fn(),
+  listenChatSendProgress: vi.fn(),
   ownershipTake: vi.fn(),
   ownershipTakeCancel: vi.fn(),
   moveChatToHost: vi.fn(),
@@ -21,7 +29,10 @@ const ipc = vi.hoisted(() => ({
   canMoveChat: vi.fn(),
 }));
 vi.mock("../web/ipc", () => ipc);
+const editor = vi.hoisted(() => ({ openSettings: vi.fn() }));
+vi.mock("@/hooks/editor-api", async (real) => ({ ...(await real<object>()), ...editor }));
 
+import { logger } from "@/lib/logger";
 import type { RemoteFollowSnapshot } from "@/lib/features/remote-chats";
 import {
   agentRemoteChatContributions,
@@ -31,6 +42,7 @@ import { hasMoveHost } from "@features/agent/web/stores/remote-chat";
 import { relative } from "node:path";
 import { DESKTOP, staticGraph } from "@tests/helpers/import-graph";
 import { relayDisconnect, serverRemoteChats } from "../web/remote-chats";
+import { mcpAskSeen, useAskedMcp } from "../web/stores/asked-step-store";
 
 const HOST = {
   id: "h1",
@@ -268,6 +280,102 @@ describe("server agentRemoteChats contribution", () => {
     expect(ipc.ownershipTakeCancel).toHaveBeenCalledWith("h1", "c1", "req-1");
     expect(ipc.moveChatToHost).toHaveBeenCalledWith("h1", "c1");
     expect(await serverRemoteChats.moveTarget()).toMatchObject({ ownerDeviceId: OWNER });
+  });
+
+  it("shows the sign-in to the MCP servers of the host that runs the chat", async () => {
+    const target = await ownerTarget();
+    target.signInToMcp!();
+    expect(useAskedMcp.getState().hostId).toBe("h1");
+    expect(editor.openSettings).toHaveBeenCalledWith("server");
+    mcpAskSeen();
+  });
+
+  it("shows and answers the cards of a chat, and opens the window for a secret", async () => {
+    const target = await ownerTarget();
+    const view = { title: "Permission: Edit", blocks: [], offers: [], wants: ["KEY"] };
+    ipc.chatCardView.mockResolvedValueOnce({ view }).mockResolvedValueOnce({});
+    expect(await target.viewCard("c1", "k1")).toEqual(view);
+    expect(await target.viewCard("c1", "k1")).toBeNull();
+    ipc.chatCardAnswer.mockResolvedValue({ state: "taken" });
+    expect(await target.answerCard("c1", "k1", { chose: "always" })).toEqual({ state: "taken" });
+    expect(ipc.chatCardAnswer).toHaveBeenCalledWith("h1", "c1", "k1", { chose: "always" });
+    await target.enterSecret("KEY");
+    expect(ipc.secretEnter).toHaveBeenCalledWith("h1", "KEY");
+    // the open cards come with the snapshot; a host that does not list them says so
+    const lists: unknown[] = [];
+    const handlers = {
+      onSnapshot: (s: RemoteFollowSnapshot) => lists.push(s.openCards),
+      onEvent: () => {},
+      onResync: () => {},
+    };
+    await target.follow({ chatId: "c1" }, handlers);
+    const openCards = [{ type: "permission-request", requestId: "k1" }];
+    ipc.followSubscribe.mockResolvedValue({
+      subscriptionId: 9,
+      snapshot: { ...RAW_SNAPSHOT, openCards },
+    });
+    await target.follow({ chatId: "c1" }, handlers);
+    expect(lists).toEqual([null, openCards]);
+  });
+
+  it("sends a message with its progress, takes it back, and fetches a picture", async () => {
+    const target = await ownerTarget();
+    const message = {
+      chatId: "c1",
+      messageId: "m1",
+      text: "look",
+      context: [],
+      files: ["a.png"],
+      again: false,
+    };
+    let progress: (p: { messageId: string; sent: number; total: number }) => void = () => {};
+    const off = vi.fn();
+    ipc.listenChatSendProgress.mockImplementation(async (fn: typeof progress) => {
+      await new Promise((r) => setTimeout(r, 5));
+      progress = fn;
+      return off;
+    });
+    ipc.chatSend.mockImplementation(async () => {
+      // heard from the first byte on: the listener was there before the message went
+      progress({ messageId: "another", sent: 1, total: 9 });
+      progress({ messageId: "m1", sent: 4, total: 8 });
+      return { state: "taken" };
+    });
+    const seen: number[][] = [];
+    expect(await target.send(message, (...p) => seen.push(p))).toEqual({ state: "taken" });
+    expect(seen).toEqual([[4, 8]]);
+    expect(ipc.chatSend).toHaveBeenCalledWith("h1", message);
+    expect(off).toHaveBeenCalledTimes(1);
+    // a listener that cannot be had keeps no message from going
+    ipc.listenChatSendProgress.mockRejectedValue(new Error("no events"));
+    ipc.chatSend.mockResolvedValue({ state: "refused", message: "words cannot read images" });
+    const warn = vi.spyOn(logger, "warn").mockImplementation(() => {});
+    expect(await target.send(message, () => {})).toMatchObject({ state: "refused" });
+    expect(warn).toHaveBeenCalledWith("server", expect.stringContaining("no events"));
+    warn.mockRestore();
+
+    ipc.chatSendCancel.mockResolvedValue(false);
+    expect(await target.cancelSend("m1")).toBe(false);
+    ipc.chatPicture.mockResolvedValue("data:image/png;base64,AA==");
+    expect(await target.picture("c1", "assets/a.png")).toBe("data:image/png;base64,AA==");
+    expect(ipc.chatPicture).toHaveBeenCalledWith("h1", "c1", "assets/a.png");
+    ipc.chatPicture.mockResolvedValue(null);
+    expect(await target.picture("c1", "assets/a.png")).toBeNull();
+    ipc.chatFileStamps.mockResolvedValue(["4-1", null]);
+    expect(await target.fileStamps(["a.png", "b.png"])).toEqual(["4-1", null]);
+
+    // what the chat takes comes with the snapshot; an older host says nothing of it
+    const takes: unknown[] = [];
+    const handlers = {
+      onSnapshot: (s: RemoteFollowSnapshot) => takes.push(s.takes),
+      onEvent: () => {},
+      onResync: () => {},
+    };
+    await target.follow({ chatId: "c1" }, handlers);
+    const snapshot = { ...RAW_SNAPSHOT, takes: { noPdfs: "words cannot read PDFs" } };
+    ipc.followSubscribe.mockResolvedValue({ subscriptionId: 9, snapshot });
+    await target.follow({ chatId: "c1" }, handlers);
+    expect(takes).toEqual([null, { noPdfs: "words cannot read PDFs" }]);
   });
 
   it("canMoveChat delegates chat ownership eligibility to the local device identity", async () => {

@@ -1,0 +1,28 @@
+{
+ "question": "K10: the agent's login in the environment of a stdio server",
+ "claude_version": "2.1.358 (Claude Code)",
+ "exit": 0,
+ "seen": {
+  "plain": {
+   "CLAUDE_CODE_OAUTH_TOKEN": "unset",
+   "ANTHROPIC_API_KEY": "has the value"
+  },
+  "emptied": {
+   "CLAUDE_CODE_OAUTH_TOKEN": "empty",
+   "ANTHROPIC_API_KEY": "empty"
+  }
+ },
+ "init_servers": [
+  {
+   "name": "plain",
+   "status": "connected",
+   "source": "dynamic"
+  },
+  {
+   "name": "emptied",
+   "status": "connected",
+   "source": "dynamic"
+  }
+ ],
+ "stderr": ""
+}

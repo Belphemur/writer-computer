@@ -340,6 +340,16 @@ fn mention_token_path(token: &str) -> Option<String> {
     Some(rest.to_string())
 }
 
+/// The mention token of `path`, the twin of `mentionToken` in `features/agent/web/lib/mentions.ts`:
+/// `@path`, or `@"path"` where the bare form would not read back as that path.
+pub(crate) fn mention_token(path: &str) -> String {
+    let bare = format!("@{path}");
+    if mention_token_path(&bare).as_deref() == Some(path) {
+        return bare;
+    }
+    format!("@\"{path}\"")
+}
+
 /// Is `line` the header of an inline quote: `> [from <mention token>, lines A-B]`?
 fn quote_header(line: &str) -> Option<(String, u32, u32)> {
     static HEADER: std::sync::LazyLock<regex_lite::Regex> = std::sync::LazyLock::new(|| {

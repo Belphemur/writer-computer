@@ -135,6 +135,55 @@ fn bundled_skill(data: &Path) -> Option<PathBuf> {
     Some(folder.join("skills/writer-cli/SKILL.md"))
 }
 
+/// The mounted key's descriptor as the image's start script hands it over: open for every child. The
+/// file is locked by what is opened here, so the lock is free once no process has it any more, neither
+/// the host nor one it started.
+#[test]
+fn a_running_server_and_its_children_do_not_have_the_mounted_keys_descriptor() {
+    let fx = fixture();
+    let key = fx.root.path().join("key");
+    std::fs::write(&key, "a key\n").unwrap();
+    let handed = std::fs::File::open(&key).unwrap();
+    handed.lock().unwrap();
+    let free = || std::fs::File::open(&key).unwrap().try_lock().is_ok();
+    assert!(!free());
+    let script = "exec 4<&0 </dev/null; exec \"$@\"";
+    let mut cmd = fx.command(&[]);
+    let mut sh = Command::new("/bin/sh");
+    for (name, value) in cmd.get_envs() {
+        match value {
+            Some(value) => sh.env(name, value),
+            None => sh.env_remove(name),
+        };
+    }
+    cmd = sh;
+    let mut child = cmd
+        .current_dir(fx.root.path())
+        .args(["-c", script, "sh"])
+        .arg(&fx.writer)
+        .args(["serve", "--listen", "127.0.0.1:0", "--git-key-fd", "4"])
+        .arg("--vault")
+        .arg(&fx.vault)
+        .arg("--data-dir")
+        .arg(&fx.data)
+        .stdin(handed)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(cmd); // it holds the file for another start
+    let health = fx.data.join("control/health.json");
+    wait_for(Duration::from_secs(60), "the host's health", || {
+        assert!(child.try_wait().unwrap().is_none(), "the host runs");
+        health.is_file()
+    });
+    let released = free();
+    // SAFETY: a signal to the child this test started and has not waited for.
+    unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+    wait_child(&mut child, Duration::from_secs(60));
+    assert!(released, "somebody still has the key's descriptor");
+}
+
 #[test]
 fn writer_serve_runs_health_logs_under_data_dir_and_stops_on_sigterm() {
     let fx = fixture();

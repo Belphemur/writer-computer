@@ -187,6 +187,7 @@ fn a_held_identity_lock_waits_and_times_out_within_the_bound() {
     let result = std::thread::spawn(move || {
         identity::load_or_create_with_limits(
             &root,
+            &crate::host_secret::HostSecret::new(crate::host_secret::TLS_KEY, &root, None),
             std::time::Duration::from_millis(150),
             std::time::Duration::from_millis(10),
         )
@@ -225,6 +226,165 @@ fn a_symlinked_identity_lock_is_refused_without_touching_the_target() {
     assert!(err.contains("not a plain file"), "{err}");
     assert_eq!(std::fs::read(&outside).unwrap(), b"keep");
     assert!(!identity::identity_path(dir.path()).exists());
+}
+
+/// What a follower is told of cards, over the wire and back: a question that is open, and how one
+/// was answered elsewhere.
+#[test]
+fn the_card_events_of_a_snapshot_cross_the_wire() {
+    use crate::agent::cards::{CardEnd, CardPlace};
+    use crate::agent::events::{AgentEvent, Question, QuestionOption};
+    let option = |label: &str| QuestionOption {
+        label: label.into(),
+        description: String::new(),
+        preview: None,
+    };
+    let events = vec![
+        AgentEvent::QuestionRequest {
+            request_id: "q".into(),
+            tool_call_id: None,
+            questions: vec![Question {
+                question: "Which?".into(),
+                header: "Pick".into(),
+                multi_select: false,
+                options: vec![option("A"), option("B")],
+            }],
+            by: None,
+        },
+        AgentEvent::CardAnswered {
+            card_id: "q".into(),
+            end: CardEnd::Answered { text: "B".into() },
+            place: CardPlace::Device {
+                name: "Desk".into(),
+            },
+        },
+        AgentEvent::CardAnswered {
+            card_id: "p".into(),
+            end: CardEnd::AlwaysAllowed,
+            place: CardPlace::Room,
+        },
+    ];
+    let reply = std::collections::BTreeMap::from([("openCards".to_string(), events)]);
+    let wire = crate::ipc::protocol::to_wire(&reply).unwrap();
+    let back: std::collections::BTreeMap<String, Vec<AgentEvent>> =
+        crate::ipc::protocol::from_wire(wire).unwrap();
+    assert_eq!(back, reply);
+}
+
+/// The card frames of the shared vectors are read by the types each side reads them with.
+#[test]
+fn the_card_vectors_are_read_as_cards() {
+    use crate::agent::cards::{CardChoice, CardEnd, CardReply};
+    let doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../../shared/control-vectors.json")).unwrap();
+    let find = |name: &str| -> ControlFrame {
+        let frames = doc["frames"].as_array().unwrap();
+        let case = frames.iter().find(|case| case["name"] == name).unwrap();
+        serde_json::from_value(case["frame"].clone()).unwrap()
+    };
+    let answer = |name: &str| -> CardReply {
+        let ControlFrame::Call(call) = find(name) else {
+            panic!("{name}: not a call");
+        };
+        let args: protocol::ChatCardAnswerArgs =
+            crate::ipc::protocol::from_wire(call.args).unwrap();
+        assert_eq!((&*args.chat_id, &*args.card_id), ("chat-1", "card-1"));
+        args.reply
+    };
+    assert_eq!(
+        answer("card answer call: a choice"),
+        CardReply::Chose(CardChoice::ForChat)
+    );
+    assert_eq!(
+        answer("card answer call: an option"),
+        CardReply::Chose(CardChoice::Option(2))
+    );
+    assert_eq!(
+        answer("card answer call: a question"),
+        CardReply::Picked(vec![vec![0, 2], vec![1]])
+    );
+    let ok = |name: &str| -> rmpv::Value {
+        let ControlFrame::Reply(reply) = find(name) else {
+            panic!("{name}: not a reply");
+        };
+        reply.outcome.unwrap()
+    };
+    let view: protocol::ChatCardReply =
+        crate::ipc::protocol::from_wire(ok("card view reply")).unwrap();
+    let view = view.view.unwrap();
+    assert_eq!(view.offers[1].choice, CardChoice::Option(2));
+    assert_eq!(view.wants, ["API_TOKEN"]);
+    let end: protocol::ChatCardAnswerReply =
+        crate::ipc::protocol::from_wire(ok("card answer reply")).unwrap();
+    assert_eq!(
+        end.end,
+        CardEnd::Answered {
+            text: "First".into()
+        }
+    );
+}
+
+/// The frames of a desktop's message and its files are read by the types of both sides.
+#[test]
+fn the_send_vectors_are_read_as_messages() {
+    use crate::ipc::protocol::from_wire;
+    use protocol::{
+        ChatFileGetArgs, ChatFileGetReply, ChatFilePutArgs, ChatFilePutReply, ChatSendArgs,
+        ChatSendReply,
+    };
+    let doc: serde_json::Value =
+        serde_json::from_str(include_str!("../../../shared/control-vectors.json")).unwrap();
+    let wire = |name: &str| -> rmpv::Value {
+        let frames = doc["frames"].as_array().unwrap();
+        let case = frames.iter().find(|case| case["name"] == name).unwrap();
+        match serde_json::from_value(case["frame"].clone()).unwrap() {
+            ControlFrame::Call(call) => call.args,
+            ControlFrame::Reply(reply) => reply.outcome.unwrap(),
+            ControlFrame::Subscribed(subscribed) => subscribed.snapshot,
+            _ => panic!("{name}: neither a call nor a reply"),
+        }
+    };
+    let takes = |name: &str| {
+        let snapshot: protocol::FollowSnapshot = from_wire(wire(name)).unwrap();
+        snapshot.takes.unwrap()
+    };
+    let reads = takes("follow snapshot: what the chat takes");
+    assert_eq!(reads.no_images.as_deref(), Some("words cannot read images"));
+    assert_eq!((reads.no_pdfs, reads.no_messages), (None, None));
+    let now = takes("follow snapshot: nothing can be sent now");
+    assert_eq!(now, protocol::ChatTakes::not_known_now());
+    let put: ChatFilePutArgs = from_wire(wire("file put call: a piece")).unwrap();
+    assert_eq!((put.size, put.offset), (8, 4));
+    assert_eq!(put.bytes, b"\r\n\x1a\n");
+    let put = |name: &str| -> ChatFilePutReply { from_wire(wire(name)).unwrap() };
+    assert_eq!(put("file put reply: more"), ChatFilePutReply::More);
+    assert_eq!(
+        put("file put reply: whole"),
+        ChatFilePutReply::Whole {
+            file_id: "up-1".into()
+        }
+    );
+    assert!(matches!(
+        put("file put reply: refused"),
+        ChatFilePutReply::Refused { .. }
+    ));
+    let sent: ChatSendArgs = from_wire(wire("chat send call")).unwrap();
+    assert_eq!(sent.files, ["up-1"]);
+    assert_eq!(sent.context.len(), 1);
+    assert!(sent.prompt.is_some());
+    let sent_id = sent.message_id;
+    let sent = |name: &str| -> ChatSendReply { from_wire(wire(name)).unwrap() };
+    assert_eq!(sent("chat send reply: taken"), ChatSendReply::Taken);
+    assert!(matches!(
+        sent("chat send reply: refused"),
+        ChatSendReply::Refused { .. }
+    ));
+    let back: protocol::ChatFileDropArgs = from_wire(wire("file drop call")).unwrap();
+    assert_eq!(back.message_id, sent_id);
+    let get: ChatFileGetArgs = from_wire(wire("file get call")).unwrap();
+    assert_eq!((&*get.path, get.offset), ("assets/a.png", 0));
+    let got: ChatFileGetReply = from_wire(wire("file get reply")).unwrap();
+    assert_eq!((got.size, &*got.bytes), (4, &b"\x89PNG"[..]));
 }
 
 #[test]
@@ -437,6 +597,30 @@ fn corrupt_or_partial_identity_is_an_error_never_rotated() {
     assert!(identity::is_host_id(&first.host_id));
     assert!(!identity::is_host_id(&"A".repeat(32)));
     assert!(!identity::is_host_id("abc"));
+}
+
+/// On a server with an encrypted store the key is never a file, `pair` works without it, and a
+/// store that lost it is an error, not a new identity.
+#[test]
+fn a_key_in_the_store_is_in_no_file_and_pairing_does_not_need_it() {
+    use crate::plugin_secrets::{MemoryBackend, PluginSecrets};
+    let _g = crate::device::lock_globals();
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(PluginSecrets::new(Box::new(MemoryBackend::default())));
+    let made = identity::load_or_create_in(dir.path(), Some(Arc::clone(&store))).unwrap();
+    assert!(!identity::key_path(dir.path()).exists());
+    assert_eq!(
+        store.host_entry(crate::host_secret::TLS_KEY.key).unwrap(),
+        Some(made.key_pem.clone())
+    );
+    let again = identity::load_or_create_in(dir.path(), Some(store)).unwrap();
+    assert_eq!(again, made);
+    let public = identity::public_or_create(dir.path()).unwrap();
+    assert_eq!(public, made.into());
+    let empty = Arc::new(PluginSecrets::new(Box::new(MemoryBackend::default())));
+    let err = identity::load_or_create_in(dir.path(), Some(empty)).unwrap_err();
+    assert!(err.contains("incomplete"), "{err}");
+    assert_eq!(identity::load_public(dir.path()).unwrap(), public);
 }
 
 #[cfg(unix)]
@@ -709,6 +893,9 @@ fn control_never_names_a_feature_module() {
     assert!(named_feature_modules("crate::features::registry()").is_empty());
 }
 
+#[path = "secrets_import_tests.rs"]
+mod secrets_import;
+
 // ----- control server / client integration (loopback) -----
 
 use crate::control::client::{Connected, ControlClient};
@@ -972,7 +1159,7 @@ async fn setup_with_live_features(
     declared_secrets: Vec<String>,
     live_features: Vec<String>,
 ) -> Setup {
-    let dir = crate::spawn_identity::tests_support::host_test_tempdir();
+    let dir = tempfile::tempdir().unwrap();
     let data_dir = dir.path().join("data");
     std::fs::create_dir_all(&data_dir).unwrap();
     let identity = {
@@ -988,7 +1175,7 @@ async fn setup_with_live_features(
     )));
     // Hermetic discovery (B19): every control test host searches its own temp identity dirs,
     // never the developer's real CLIs or HOME.
-    let spawn_identity = crate::spawn_identity::tests_support::identity_for_current_user(&data_dir);
+    let spawn_identity = crate::spawn_identity::tests_support::host_identity(&data_dir);
     crate::spawn_identity::tests_support::host_identity_dirs(&spawn_identity).unwrap();
     let test_host = Arc::new(TestHost {
         version: version.to_string(),
@@ -1774,7 +1961,7 @@ fn credentials_put_waits_for_a_slow_auth_import_within_its_deadline() {
     rt().block_on(async {
         let setup = setup().await;
         let identity =
-            crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir);
+            crate::spawn_identity::tests_support::host_identity(&setup.data_dir);
         crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
         setup.test_host.set_spawn_identity(identity.clone());
         let opencode = identity.bin_dir.join("opencode");
@@ -1922,26 +2109,24 @@ fn a_real_serve_host_drives_host_info_through_adapted_with_origin_control() {
 /// dir is refused when too old or of a newer major and accepted at the contract's minimum.
 #[test]
 fn a_real_serve_host_host_info_carries_the_opencode_version_rule() {
-    use crate::spawn_identity::tests_support::{
-        host_identity_dirs, host_test_tempdir, identity_for_current_user,
-    };
+    use crate::spawn_identity::tests_support::{host_identity, host_identity_dirs};
 
     let _g = crate::device::GlobalsGuard::new();
     rt().block_on(async {
-        let tmp = host_test_tempdir();
+        let tmp = tempfile::tempdir().unwrap();
         let data_dir = tmp.path().join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
         let vault = tmp.path().join("vault");
         std::fs::create_dir_all(&vault).unwrap();
         let vault = vault.canonicalize().unwrap();
-        let spawn_identity = identity_for_current_user(&data_dir);
+        let spawn_identity = host_identity(&data_dir);
         host_identity_dirs(&spawn_identity).unwrap();
         let settings = crate::config::Settings::new_with_schema(
             data_dir.clone(),
             crate::features::HostKind::Host,
         )
         .unwrap();
-        let serve_host = crate::serve::ServeHost::with_spawn_identity_for_tests(
+        let serve_host = crate::serve::ServeHost::with_agents(
             data_dir.clone(),
             vault.clone(),
             settings,
@@ -2108,9 +2293,11 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
     rt().block_on(async {
         let declared = vec!["features.test.token".to_string()];
         let setup = setup_with_declared(ServerLimits::default(), "9.9.9", declared).await;
-        setup.test_host.set_spawn_identity(
-            crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir),
-        );
+        setup
+            .test_host
+            .set_spawn_identity(crate::spawn_identity::tests_support::host_identity(
+                &setup.data_dir,
+            ));
         let token = devices::new_token();
         devices::add(&setup.data_dir, "desk-1", "Desk", &token, 1).unwrap();
         let Connected::Welcome { mut client, .. } = ControlClient::connect(
@@ -2287,7 +2474,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
         assert_eq!(error.code, ControlErrorCode::InvalidArgs);
 
         // Args Debug prints <redacted>, not the sentinel
-        let put_args: commands::SecretsPutArgs = crate::ipc::protocol::from_value(map_args(vec![
+        let put_args: commands::SecretsPutArgs = crate::ipc::protocol::from_wire(map_args(vec![
             ("name", rmpv::Value::String("features.test.token".into())),
             ("value", rmpv::Value::String(sentinel.into())),
         ]))
@@ -2296,7 +2483,7 @@ fn secrets_and_credentials_commands_use_the_host_file_store_and_declared_names()
         assert!(debug.contains("<redacted>"), "args Debug redacts");
         assert!(!debug.contains(sentinel), "args Debug leaks the sentinel");
         let cred_args: commands::CredentialsPutArgs =
-            crate::ipc::protocol::from_value(map_args(vec![
+            crate::ipc::protocol::from_wire(map_args(vec![
                 ("backend", rmpv::Value::String("claude".into())),
                 ("kind", rmpv::Value::String("oauth-token".into())),
                 ("value", rmpv::Value::String(sentinel.into())),
@@ -3302,7 +3489,7 @@ fn client_wait_loops_share_one_overall_deadline_under_a_ping_flood() {
 fn host_info_reports_installed_agent_versions_from_fixture_binaries() {
     rt().block_on(async {
         let setup = setup().await;
-        let identity = crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir);
+        let identity = crate::spawn_identity::tests_support::host_identity(&setup.data_dir);
         crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
         setup.test_host.set_spawn_identity(identity.clone());
         let claude = identity.bin_dir.join("claude");
@@ -3336,9 +3523,11 @@ fn credentials_put_validates_values_before_storing() {
     use crate::ipc::Host as IpcHost;
     rt().block_on(async {
         let setup = setup().await;
-        setup.test_host.set_spawn_identity(
-            crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir),
-        );
+        setup
+            .test_host
+            .set_spawn_identity(crate::spawn_identity::tests_support::host_identity(
+                &setup.data_dir,
+            ));
         let put = |backend: &str, kind: &str, value: &str| {
             let args = map_args(vec![
                 ("backend", rmpv::Value::String(backend.into())),
@@ -3432,7 +3621,7 @@ fn opencode_import_failures_are_errors_and_status_stays_unconfigured() {
     rt().block_on(async {
         let setup = setup().await;
         let identity =
-            crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir);
+            crate::spawn_identity::tests_support::host_identity(&setup.data_dir);
         crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
         setup.test_host.set_spawn_identity(identity.clone());
         let flag = setup.data_dir.join("import-fails");
@@ -3706,6 +3895,12 @@ fn ownership_and_follow_descriptors_cover_their_handlers() {
         "follow.unsubscribe",
         "chat.read",
         "chat.action",
+        "chat.card.view",
+        "chat.card.answer",
+        "chat.file.put",
+        "chat.send",
+        "chat.file.drop",
+        "chat.file.get",
         "ownership.take",
         "ownership.take_cancel",
         "ownership.give",
@@ -4805,7 +5000,7 @@ async fn connected_io(
 }
 
 fn install_slow_opencode(setup: &Setup, seconds: u32, marker: &Path) {
-    let identity = crate::spawn_identity::tests_support::identity_for_current_user(&setup.data_dir);
+    let identity = crate::spawn_identity::tests_support::host_identity(&setup.data_dir);
     crate::spawn_identity::tests_support::host_identity_dirs(&identity).unwrap();
     setup.test_host.set_spawn_identity(identity.clone());
     let opencode = identity.bin_dir.join("opencode");
@@ -5017,7 +5212,24 @@ fn follow_snapshot_is_bounded_under_the_control_frame_cap_and_resyncs() {
         );
         let big = "x".repeat(8 * 1024);
         let count = 600usize;
-        for _ in 0..count {
+        // the card is long out of the events that fit, and still told
+        let card = crate::agent::events::AgentEvent::PermissionRequest {
+            request_id: "p".into(),
+            tool: "Edit".into(),
+            display_name: None,
+            // alone it is longer than a whole frame
+            input: serde_json::json!({
+                "content": "x".repeat(crate::control::MAX_CONTROL_FRAME_BYTES)
+            }),
+            description: None,
+            decision_reason: None,
+            suggestions: Vec::new(),
+            by: None,
+            foreign: false,
+            tool_call_id: None,
+        };
+        session.log.push(card.clone());
+        for _ in 1..count {
             session.log.push(crate::agent::events::AgentEvent::Notice {
                 text: big.clone(),
                 lasting: false,
@@ -5049,6 +5261,10 @@ fn follow_snapshot_is_bounded_under_the_control_frame_cap_and_resyncs() {
         assert!(
             snapshot.resync,
             "a trimmed snapshot asks the follower to resync"
+        );
+        assert_eq!(
+            snapshot.open_cards,
+            Some(vec![crate::agent::cards::listed_opening(card)])
         );
         assert!(
             snapshot.events.len() < count,
@@ -5241,6 +5457,46 @@ async fn welcomed(setup: &Setup, hello: Hello) -> ControlClient {
         Ok(Connected::Welcome { client, .. }) => client,
         other => panic!("expected Welcome, got {other:?}"),
     }
+}
+
+/// An update that fails goes back to the old image, which needs the plain secret files: a desktop that
+/// connects and asks, as an update does while it checks, removes none of them, and neither does its
+/// word while the vault is not open.
+#[test]
+fn the_plain_secrets_stay_until_the_desktop_keeps_a_server_whose_vault_is_open() {
+    use crate::host_secret;
+    use crate::plugin_secrets::{MemoryBackend, SecretBackend};
+    use crate::serve::secret_move::{take_files, Removal};
+    rt().block_on(async {
+        let setup = setup().await;
+        let data = tempfile::tempdir().unwrap();
+        let mut files = vec![data.path().join(crate::serve::secrets::SECRETS_FILE)];
+        files.extend(host_secret::ALL.map(|place| data.path().join(place.file)));
+        for file in &files {
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "{}").unwrap();
+        }
+        let left = || files.iter().filter(|f| f.exists()).count();
+        let store = MemoryBackend::default();
+        let open = || Box::new(store.clone()) as Box<dyn SecretBackend>;
+        take_files(data.path(), &open, 1).unwrap();
+        let removal = Arc::new(Removal::of(data.path()));
+        let said = Arc::clone(&removal);
+        setup.host.when_accepted(move || said.accept());
+
+        let token = paired_token(&setup, "desk");
+        let mut client = welcomed(&setup, Hello::with_token("desk", "Desk", &token)).await;
+        client.call_empty("host.info").await.unwrap();
+        removal.look(true, 2);
+        assert_eq!(left(), 3, "a desktop that connects proves nothing");
+
+        client.call_empty("host.accept").await.unwrap();
+        removal.look(false, 2);
+        assert_eq!(left(), 3, "the vault did not open");
+        removal.look(true, 2);
+        assert_eq!(left(), 0);
+        setup.shutdown().await;
+    });
 }
 
 /// An empty session registry set on the test host.

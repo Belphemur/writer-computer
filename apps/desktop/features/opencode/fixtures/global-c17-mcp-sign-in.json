@@ -1,0 +1,264 @@
+{
+ "note": "opencode 2.7.0 `serve`, asked with no location, against a local fake OAuth provider; sandboxed, temporary home. Ids, codes, states and ports are made up. Recorded 2027-01-01.",
+ "exchanges": [
+  {
+   "method": "GET",
+   "path": "/api/mcp",
+   "body": null,
+   "status": 200,
+   "answer": {
+    "location": {
+     "directory": "<work>/homes/oc/project"
+    },
+    "data": [
+     {
+      "name": "fake",
+      "status": {
+       "status": "needs_auth",
+       "error": "Unauthorized"
+      },
+      "integrationID": "mcp_fake0001"
+     },
+     {
+      "name": "pinned",
+      "status": {
+       "status": "needs_auth",
+       "error": "Unauthorized"
+      },
+      "integrationID": "mcp_fake0002"
+     }
+    ]
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/integration/mcp_fake0001",
+   "body": null,
+   "status": 200,
+   "answer": {
+    "location": {
+     "directory": "<work>/homes/oc/project"
+    },
+    "data": {
+     "id": "mcp_fake0001",
+     "name": "fake",
+     "metadata": {
+      "source": "mcp"
+     },
+     "methods": [
+      {
+       "id": "mcp_fake0001",
+       "type": "oauth",
+       "label": "fake"
+      }
+     ],
+     "connections": []
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/api/integration/mcp_fake0001/connect/oauth",
+   "body": {
+    "methodID": "mcp_fake0001"
+   },
+   "status": 200,
+   "answer": {
+    "location": {
+     "directory": "<work>/homes/oc/project"
+    },
+    "data": {
+     "attemptID": "con_attempt1",
+     "url": "http://127.0.0.1:0/authorize?response_type=code&client_id=client-id-4&code_challenge=<redacted>&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A0%2Fcallback&state=state-1&scope=tools&resource=http%3A%2F%2F127.0.0.1%3A0%2Fmcp",
+     "instructions": "Authorize fake in your browser. This window will close automatically.",
+     "mode": "auto",
+     "paste": true,
+     "time": {
+      "created": 1798799462954,
+      "expires": 1798800062954
+     }
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/api/integration/mcp_fake0001/connect/oauth/con_attempt1/complete",
+   "body": {
+    "code": "http://127.0.0.1:0/callback?code=code-1&state=another"
+   },
+   "status": 400,
+   "answer": {
+    "_tag": "InvalidRequestError",
+    "message": "This URL belongs to a different sign-in",
+    "kind": "<redacted>"
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/integration/mcp_fake0001/connect/oauth/con_attempt1",
+   "body": null,
+   "status": 200,
+   "answer": {
+    "location": {
+     "directory": "<work>/homes/oc/project"
+    },
+    "data": {
+     "status": "pending",
+     "time": {
+      "created": 1798799462954,
+      "expires": 1798800062954
+     }
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/api/integration/mcp_fake0001/connect/oauth/con_attempt1/complete",
+   "body": {
+    "code": "http://127.0.0.1:0/callback?code=code-1&state=state-1"
+   },
+   "status": 204,
+   "answer": null
+  },
+  {
+   "method": "GET",
+   "path": "/api/integration/mcp_fake0001/connect/oauth/con_attempt1",
+   "body": null,
+   "status": 200,
+   "answer": {
+    "location": {
+     "directory": "<work>/homes/oc/project"
+    },
+    "data": {
+     "status": "pending",
+     "time": {
+      "created": 1798799462954,
+      "expires": 1798800062954
+     }
+    }
+   }
+  },
+  {
+   "method": "GET",
+   "path": "/api/mcp",
+   "body": null,
+   "status": 200,
+   "answer": {
+    "location": {
+     "directory": "<work>/homes/oc/project"
+    },
+    "data": [
+     {
+      "name": "fake",
+      "status": {
+       "status": "connected"
+      },
+      "integrationID": "mcp_fake0001"
+     },
+     {
+      "name": "pinned",
+      "status": {
+       "status": "needs_auth",
+       "error": "Unauthorized"
+      },
+      "integrationID": "mcp_fake0002"
+     }
+    ]
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/api/integration/mcp_fake0001/connect/oauth",
+   "body": {
+    "methodID": "mcp_fake0001"
+   },
+   "status": 200,
+   "answer": {
+    "location": {
+     "directory": "<work>/homes/oc/project"
+    },
+    "data": {
+     "attemptID": "con_attempt2",
+     "url": "http://127.0.0.1:0/authorize?response_type=code&client_id=client-id-4&code_challenge=<redacted>&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A0%2Fcallback&state=state-2&scope=tools&resource=http%3A%2F%2F127.0.0.1%3A0%2Fmcp",
+     "instructions": "Authorize fake in your browser. This window will close automatically.",
+     "mode": "auto",
+     "paste": true,
+     "time": {
+      "created": 1798799463243,
+      "expires": 1798800063243
+     }
+    }
+   }
+  },
+  {
+   "method": "DELETE",
+   "path": "/api/integration/mcp_fake0001/connect/oauth/con_attempt2",
+   "body": null,
+   "status": 204,
+   "answer": null
+  },
+  {
+   "method": "GET",
+   "path": "/api/integration/mcp_fake0001/connect/oauth/con_attempt2",
+   "body": null,
+   "status": 404,
+   "answer": {
+    "_tag": "IntegrationAttemptNotFoundError",
+    "integrationID": "mcp_fake0001",
+    "attemptID": "con_attempt2",
+    "message": "OAuth attempt not found: con_attempt2"
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/api/integration/mcp_fake0001/connect/oauth/con_attempt2/complete",
+   "body": {
+    "code": "http://127.0.0.1:0/callback?code=code-1&state=state-1"
+   },
+   "status": 404,
+   "answer": {
+    "_tag": "IntegrationAttemptNotFoundError",
+    "integrationID": "mcp_fake0001",
+    "attemptID": "con_attempt2",
+    "message": "OAuth attempt not found: con_attempt2"
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/api/integration/mcp_fake0001/connect/oauth",
+   "body": {
+    "methodID": "mcp_fake0001"
+   },
+   "status": 200,
+   "answer": {
+    "location": {
+     "directory": "<work>/homes/oc/project"
+    },
+    "data": {
+     "attemptID": "con_attempt3",
+     "url": "http://127.0.0.1:0/authorize?response_type=code&client_id=client-id-4&code_challenge=<redacted>&code_challenge_method=S256&redirect_uri=http%3A%2F%2F127.0.0.1%3A0%2Fcallback&state=state-3&scope=tools&resource=http%3A%2F%2F127.0.0.1%3A0%2Fmcp",
+     "instructions": "Authorize fake in your browser. This window will close automatically.",
+     "mode": "auto",
+     "paste": true,
+     "time": {
+      "created": 1798799463251,
+      "expires": 1798800063251
+     }
+    }
+   }
+  },
+  {
+   "method": "POST",
+   "path": "/api/integration/mcp_fake0002/connect/oauth",
+   "body": {
+    "methodID": "mcp_fake0002"
+   },
+   "status": 400,
+   "answer": {
+    "_tag": "InvalidRequestError",
+    "message": "Failed to start server. Is port 41998 in use?",
+    "kind": "<redacted>"
+   }
+  }
+ ]
+}

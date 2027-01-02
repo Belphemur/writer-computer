@@ -4,6 +4,7 @@ use super::*;
 use crate::features::ipc_tests::{request, test_context, with_main_window};
 use crate::features::{install_features, Manifest};
 use crate::plugin_secrets::{MemoryBackend, PluginSecrets};
+use crate::test_port::CLOSED;
 use crate::test_script::{write_program, Gate, HANG};
 use serde_json::json;
 use std::path::Path;
@@ -78,6 +79,14 @@ pub(super) fn app() -> tauri::App<MockRuntime> {
 
 /// `app()` plus the managed app state the desktop adopt paths use (`AppState`).
 pub(super) fn server_app() -> tauri::App<MockRuntime> {
+    server_app_with(&[])
+}
+
+/// The same with other features beside it.
+pub(super) fn server_app_with(
+    others: &[&'static dyn crate::features::Feature],
+) -> tauri::App<MockRuntime> {
+    let features = [others, &[&Server]].concat();
     let dir = tempfile::tempdir().unwrap();
     let settings = crate::features::tests::settings_with(dir.path(), &[]);
     let appdata = dir.path().join("appdata");
@@ -89,7 +98,7 @@ pub(super) fn server_app() -> tauri::App<MockRuntime> {
         .setup(move |app| {
             app.manage(PluginSecrets::new(Box::new(MemoryBackend::default())));
             app.manage(crate::state::AppState::new());
-            install_features(app.handle(), vec![&Server], &settings);
+            install_features(app.handle(), features, &settings);
             Ok(())
         })
         .build(context)
@@ -477,6 +486,8 @@ pub(super) fn record_with(
 fn with_vault_volume(rec: &mut store::HostRecord, volume: &str) {
     rec.run_shape = Some(store::RunShape {
         vault_source: volume.into(),
+        secrets_source: None,
+        git_key: None,
         bind: "127.0.0.1".into(),
         port: 8443,
         image: "example.test/writer:1".into(),
@@ -690,23 +701,104 @@ fn remove_without_docker_metadata_never_invokes_docker() {
 }
 
 #[test]
-fn docker_argv_builders_keep_the_host_user_volumes_port_and_hostname() {
-    let run = commands::docker_run_args(
-        "writer-server",
-        "setup-1",
-        "writer-data",
-        "/srv/vault",
-        "127.0.0.1",
-        8443,
-        Some("America/Montreal"),
-        "img:1",
+fn the_secrets_have_a_folder_or_a_volume_of_their_own_never_in_the_vault() {
+    let target = |source: &str, vault: &str| {
+        commands::secrets_target(Some(source.into()), vault, "writer-data")
+    };
+    assert_eq!(
+        commands::secrets_target(None, "/srv/notes", "writer-data"),
+        Ok(None)
     );
+    assert_eq!(target("  ", "/srv/notes"), Ok(None));
+    for source in ["/srv/secrets", "writer-secrets"] {
+        assert_eq!(target(source, "/srv/notes"), Ok(Some(source.into())));
+    }
+    for (source, vault) in [
+        ("/srv/notes", "/srv/notes"),
+        ("/srv/notes/.keys", "/srv/notes"),
+        ("/srv", "/srv/notes"),
+        ("writer-vault", "writer-vault"),
+        // the agents would see them in the data folder
+        ("writer-data", "/srv/notes"),
+        ("writer-data", "writer-vault"),
+        ("/", "writer-vault"),
+        ("/srv/a,b", "writer-vault"),
+        ("not a volume", "writer-vault"),
+    ] {
+        assert!(target(source, vault).is_err(), "{source} beside {vault}");
+    }
+    let mut host = record_with("h", Some("writer-server"), Some("writer-data"));
+    with_vault_volume(&mut host, "writer-vault");
+    host.run_shape.as_mut().unwrap().secrets_source = Some("writer-secrets".into());
+    assert_eq!(
+        host.volumes(),
+        ["writer-data", "writer-vault", "writer-secrets"]
+    );
+    host.run_shape.as_mut().unwrap().secrets_source = Some("/srv/secrets".into());
+    assert_eq!(host.volumes(), ["writer-data", "writer-vault"]);
+}
+
+#[test]
+fn docker_argv_builders_keep_the_host_user_volumes_port_and_hostname() {
+    let shape = |secrets: Option<&str>| store::RunShape {
+        vault_source: "/srv/vault".into(),
+        secrets_source: secrets.map(str::to_string),
+        git_key: secrets.map(|_| "/srv/keys/vault".to_string()),
+        bind: "127.0.0.1".into(),
+        port: 8443,
+        image: "an-older:1".into(),
+    };
+    let args = |shape: &store::RunShape, zone: Option<&str>| {
+        commands::ContainerRun {
+            container: "writer-server",
+            setup: "setup-1",
+            data_volume: "writer-data",
+            shape,
+            image: "img:1",
+            zone,
+        }
+        .args()
+    };
+    let run = args(&shape(None), Some("America/Montreal"));
+    // with no place of their own the secrets are in the data volume
+    assert!(!run.iter().any(|a| a.contains(commands::SECRETS_TARGET)));
+    for (source, option) in [
+        (
+            "/srv/secrets",
+            "type=bind,source=/srv/secrets,target=/data/pass",
+        ),
+        ("writer-secrets", "writer-secrets:/data/pass"),
+    ] {
+        let run = args(&shape(Some(source)), None);
+        assert!(run.iter().any(|a| a == option), "{run:?}");
+        // the image looks for a deploy key there, and changes nothing of it
+        let key = "type=bind,source=/srv/keys/vault,target=/run/writer-mounts/git-key,readonly";
+        assert!(run.windows(2).any(|a| a == ["--mount", key]), "{run:?}");
+    }
+    for (key, ok) in [
+        ("/srv/keys/vault", true),
+        ("keys/vault", false),
+        ("/srv/a,b", false),
+        ("/srv/vault/key", false),
+        ("/srv/keys/../vault/key", false),
+        ("/", false),
+    ] {
+        assert_eq!(
+            commands::check_git_key(key, "/srv/vault").is_ok(),
+            ok,
+            "{key}"
+        );
+    }
+    let start = include_str!(
+        "../../../../../packaging/docker/rootfs/usr/local/lib/writer-server/common.sh"
+    );
+    assert!(start.contains(&format!("\nGIT_KEY={}\n", commands::GIT_KEY_TARGET)));
     assert_eq!(
         run[run.len() - 3..],
         ["-e", "TZ=America/Montreal", "img:1"],
         "the zone is an option of `docker run`, before the image"
     );
-    let unknown = commands::docker_run_args("c", "s", "d", "v", "127.0.0.1", 8443, None, "img:1");
+    let unknown = args(&shape(None), None);
     assert!(
         !unknown.iter().any(|a| a.starts_with("TZ=")),
         "an unreadable zone is left out: {unknown:?}"
@@ -724,12 +816,17 @@ fn docker_argv_builders_keep_the_host_user_volumes_port_and_hostname() {
         "writer-server",
         "--stop-timeout",
         &commands::docker_stop_timeout_secs().to_string(),
+        "--tmpfs",
+        "/run:exec",
         "-p",
         "127.0.0.1:8443:8443",
         "-v",
         "writer-data:/data",
         "--mount",
         "type=bind,source=/srv/vault,target=/data/vault",
+        "seccomp=/dev/stdin",
+        "systempaths=unconfined",
+        "apparmor=unconfined",
         "img:1",
     ] {
         assert!(
@@ -743,6 +840,8 @@ fn docker_argv_builders_keep_the_host_user_volumes_port_and_hostname() {
             "exec",
             "--user",
             "writer-host:writer-agent",
+            "-e",
+            "WRITER_PASS_PASSPHRASE=",
             "writer-server",
             "writer",
             "serve",
@@ -757,6 +856,8 @@ fn docker_argv_builders_keep_the_host_user_volumes_port_and_hostname() {
             "exec",
             "--user",
             "writer-host:writer-agent",
+            "-e",
+            "WRITER_PASS_PASSPHRASE=",
             "writer-server",
             "writer",
             "serve",
@@ -778,6 +879,149 @@ fn docker_argv_builders_keep_the_host_user_volumes_port_and_hostname() {
     assert_eq!(
         commands::docker_volume_rm_args("v1"),
         ["volume", "rm", "v1"]
+    );
+}
+
+/// The compose file as `docker run` options, sorted: what the two ways to start a server share.
+fn compose_run(text: &str) -> (Vec<String>, Vec<String>) {
+    use yaml_rust2::{Yaml, YamlLoader};
+    let doc = YamlLoader::load_from_str(text).unwrap().remove(0);
+    let one = doc["services"]["writer"].as_hash().unwrap();
+    let say = |y: &Yaml| match y {
+        Yaml::String(s) => s.clone(),
+        other => panic!("not a text: {other:?}"),
+    };
+    let list = |y: &Yaml| y.as_vec().unwrap().iter().map(say).collect::<Vec<_>>();
+    let mut run = Vec::new();
+    let mut more = Vec::new();
+    for (key, value) in one {
+        match key.as_str().unwrap() {
+            "image" => run.push(say(value)),
+            "container_name" => run.push(format!("--name {}", say(value))),
+            "hostname" => run.push(format!("--hostname {}", say(value))),
+            "restart" => run.push(format!("--restart {}", say(value))),
+            "stop_grace_period" => run.push(format!(
+                "--stop-timeout {}",
+                say(value).trim_end_matches('s')
+            )),
+            "tmpfs" => run.extend(list(value).iter().map(|t| format!("--tmpfs {t}"))),
+            "ports" => run.extend(list(value).iter().map(|p| format!("-p {p}"))),
+            "volumes" => run.extend(value.as_vec().unwrap().iter().map(|v| match v {
+                Yaml::String(volume) => format!("-v {volume}"),
+                bind => {
+                    assert_eq!(bind["type"].as_str(), Some("bind"));
+                    assert_eq!(bind["bind"]["create_host_path"].as_bool(), Some(false));
+                    let read_only = bind["read_only"].as_bool().unwrap_or(false);
+                    let at = |k: &str| say(&bind[k]);
+                    format!(
+                        "--mount type=bind,source={},target={}{}",
+                        at("source"),
+                        at("target"),
+                        if read_only { ",readonly" } else { "" }
+                    )
+                }
+            })),
+            "environment" => {
+                for (name, value) in value.as_hash().unwrap() {
+                    let line = format!("-e {}={}", say(name), say(value));
+                    if name.as_str() == Some("TZ") {
+                        run.push(line);
+                    } else {
+                        more.push(line);
+                    }
+                }
+            }
+            "security_opt" => run.extend(list(value).iter().map(|o| format!("--security-opt {o}"))),
+            "secrets" => more.extend(list(value).iter().map(|s| format!("secret {s}"))),
+            other => panic!("{other} is in compose.yaml and not in ContainerRun"),
+        }
+    }
+    run.sort();
+    more.sort();
+    (run, more)
+}
+
+/// A server started by hand is the one the desktop makes: the compose file has every option of
+/// `ContainerRun` and no other, but for those the desktop leaves to the user.
+#[test]
+fn the_compose_file_starts_the_container_the_desktop_makes() {
+    let file = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../packaging/docker/compose.yaml"
+    );
+    let text = std::fs::read_to_string(file).unwrap();
+    let desktop = |secrets: Option<&str>| {
+        let args = commands::ContainerRun {
+            container: "writer-server",
+            setup: "by-hand",
+            data_volume: commands::DATA_VOLUME,
+            shape: &store::RunShape {
+                vault_source: "/srv/vault".into(),
+                secrets_source: secrets.map(str::to_string),
+                git_key: secrets.map(|_| "/srv/git-key".to_string()),
+                bind: "0.0.0.0".into(),
+                port: 8443,
+                image: String::new(),
+            },
+            image: "ghcr.io/belphemur/writer-server:latest",
+            zone: Some("Etc/UTC"),
+        }
+        .args();
+        assert_eq!(args[..2], ["run", "-d"]);
+        let mut run: Vec<String> = Vec::new();
+        let mut rest = args[2..].iter().peekable();
+        while let Some(option) = rest.next() {
+            match rest.peek() {
+                Some(value) if option.starts_with('-') => {
+                    run.push(format!("{option} {value}").replace("/srv/", "./"));
+                    rest.next();
+                }
+                _ => run.push(option.clone()),
+            }
+        }
+        // the desktop's mark on a container it made, which it takes away and updates by
+        run.retain(|a| !a.starts_with("--label "));
+        // the same file: a compose file names it, the app hands it over
+        for option in &mut run {
+            *option = option.replace("seccomp=/dev/stdin", "seccomp=./seccomp.json");
+        }
+        run.sort();
+        run
+    };
+    assert_eq!(compose_run(&text), (desktop(None), Vec::new()));
+
+    // the parts a user turns on are right too: each commented line that is YAML, as if it were not
+    let on: String = text
+        .lines()
+        .map(|line| {
+            let said = line.trim_start().strip_prefix('#').map(str::trim_start);
+            let is_yaml = said.is_some_and(|s| {
+                let key = s.split(':').next().unwrap_or("");
+                let named = !key.is_empty()
+                    && key
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || "_-".contains(c));
+                s.starts_with("- ")
+                    || (named && (s.len() == key.len() + 1 || s[key.len()..].starts_with(": ")))
+            });
+            let line = if is_yaml {
+                line.replacen("# ", "", 1)
+            } else {
+                line.to_string()
+            };
+            line + "\n"
+        })
+        .collect();
+    let (run, more) = compose_run(&on);
+    assert_eq!(run, desktop(Some("/srv/secrets")));
+    assert_eq!(
+        more,
+        [
+            "-e PGID=1000",
+            "-e PUID=1000",
+            "-e WRITER_PASS_PASSPHRASE_FILE=/run/secrets/writer-passphrase",
+            "secret writer-passphrase",
+        ]
     );
 }
 
@@ -949,11 +1193,11 @@ exit 0
     let logged = std::fs::read_to_string(&log).unwrap();
     let health_calls = logged
         .lines()
-        .filter(|l| l.contains("exec --user writer-host:writer-agent writer-server writer serve health --data-dir /data/writer"))
+        .filter(|l| l.contains("exec --user writer-host:writer-agent -e WRITER_PASS_PASSPHRASE= writer-server writer serve health --data-dir /data/writer"))
         .count();
     assert!(health_calls >= 3, "health was polled until ready: {logged}");
     assert!(
-        logged.contains("exec --user writer-host:writer-agent writer-server writer serve pair --data-dir /data/writer"),
+        logged.contains("exec --user writer-host:writer-agent -e WRITER_PASS_PASSPHRASE= writer-server writer serve pair --data-dir /data/writer"),
         "{logged}"
     );
     assert!(
@@ -1037,6 +1281,12 @@ fn desktop_control_budgets_match_the_host_command_descriptors() {
         ("secrets.list", control::SHORT),
         ("secrets.put", control::SHORT),
         ("secrets.delete", control::SHORT),
+        ("secrets.import", control::SECRETS_IMPORT),
+        ("mcp.list", control::MCP_LIST),
+        ("mcp.set", control::MCP_SET),
+        ("mcp.auth.start", control::MCP_AUTH),
+        ("mcp.auth.finish", control::MCP_AUTH),
+        ("mcp.auth.cancel", control::MCP_AUTH_CANCEL),
     ];
     for (cmd, budget) in budgets {
         let host = crate::control::commands::find(cmd)
@@ -1068,7 +1318,7 @@ fn control_call_waits_for_a_delayed_reply_within_the_passed_budget() {
         crate::control::identity::load_or_create(&data).unwrap()
     };
     let host_identity = {
-        let id = crate::spawn_identity::tests_support::identity_for_current_user(&data);
+        let id = crate::spawn_identity::tests_support::host_identity(&data);
         crate::spawn_identity::tests_support::host_identity_dirs(&id).unwrap();
         id
     };
@@ -1357,7 +1607,7 @@ fn server_pair_trims_the_host_id_and_pairing_code_before_pairing() {
         (identity, issued)
     };
     let host_identity = {
-        let id = crate::spawn_identity::tests_support::identity_for_current_user(&host_data);
+        let id = crate::spawn_identity::tests_support::host_identity(&host_data);
         crate::spawn_identity::tests_support::host_identity_dirs(&id).unwrap();
         id
     };
@@ -1744,7 +1994,7 @@ fn docker_run_failure_captures_logs_and_frees_the_container_name_for_a_retry() {
         (identity, issued)
     };
     let host_identity = {
-        let id = crate::spawn_identity::tests_support::identity_for_current_user(&host_data);
+        let id = crate::spawn_identity::tests_support::host_identity(&host_data);
         crate::spawn_identity::tests_support::host_identity_dirs(&id).unwrap();
         id
     };
@@ -3036,6 +3286,8 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
             ..GatewayStatus::default()
         },
         paired_devices: 2,
+        confinement: Some("confined (bubblewrap)".into()),
+        python: Some("online and offline".into()),
         warning: Some("Time zone A/B is unknown here: times are in UTC.".into()),
         turn_running: Some(true),
     };
@@ -3051,6 +3303,8 @@ fn host_info_reply_round_trips_through_the_shared_desktop_type() {
         serde_json::json!(crate::features::SHIPPED_HOST_PLAN)
     );
     assert_eq!(json["safeMode"], false);
+    assert_eq!(json["confinement"], "confined (bubblewrap)");
+    assert_eq!(json["python"], "online and offline");
     assert_eq!(json["crashDisabled"][0], "gateway");
     assert_eq!(json["agents"][0]["backend"], "claude");
     assert_eq!(json["agents"][0]["ok"], true);
@@ -3687,7 +3941,7 @@ fn refused_paired_record_revokes_the_orphan_device_with_the_desktop_id() {
         (identity, issued)
     };
     let host_identity = {
-        let id = crate::spawn_identity::tests_support::identity_for_current_user(&host_data);
+        let id = crate::spawn_identity::tests_support::host_identity(&host_data);
         crate::spawn_identity::tests_support::host_identity_dirs(&id).unwrap();
         id
     };
@@ -3840,7 +4094,7 @@ fn connect_any_stops_on_a_host_answer_and_caps_each_address_attempt() {
         crate::control::identity::load_or_create(&data).unwrap()
     };
     let host_identity = {
-        let id = crate::spawn_identity::tests_support::identity_for_current_user(&data);
+        let id = crate::spawn_identity::tests_support::host_identity(&data);
         crate::spawn_identity::tests_support::host_identity_dirs(&id).unwrap();
         id
     };
@@ -3907,10 +4161,7 @@ fn connect_any_stops_on_a_host_answer_and_caps_each_address_attempt() {
         "the silent address was tried"
     );
     // a refused address followed by the real host still returns the host's answer
-    let closed = {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        l.local_addr().unwrap()
-    };
+    let closed = CLOSED[0].parse().unwrap();
     let err = rt
         .block_on(control::connect_any(
             &[closed, server_addr],
@@ -4397,13 +4648,26 @@ pub(super) struct ControlStub {
     unanswered: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
     /// When set, `host.info` answers `unavailable` with this message.
     pub(super) info_error: std::sync::Arc<std::sync::Mutex<Option<&'static str>>>,
+    pub(super) replies: std::sync::Arc<std::sync::Mutex<StubReplies>>,
+    /// What happens elsewhere while the host is at a command, once.
+    during: std::sync::Arc<std::sync::Mutex<Meanwhile>>,
     subscribes: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    call_args: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
+    pub(super) calls: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    pub(super) call_args: std::sync::Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
     hellos: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
-    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// The commands it took, each with the token of the connection that brought it. (The last of
+    /// `hellos` can be another connection's: the persistent one connects when it likes.)
+    tokens: std::sync::Arc<std::sync::Mutex<Vec<(String, String)>>>,
+    pub(super) stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     join: Option<std::thread::JoinHandle<()>>,
 }
+
+type Meanwhile = std::collections::HashMap<&'static str, Box<dyn FnOnce() + Send>>;
+/// What a command answers instead of the stub's own reply; `None`: the connection is closed.
+type StubReplies = std::collections::HashMap<
+    &'static str,
+    Option<Result<serde_json::Value, crate::control::protocol::ControlError>>,
+>;
 
 impl ControlStub {
     pub(super) fn start(
@@ -4430,6 +4694,8 @@ impl ControlStub {
         let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let call_args = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let hellos = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tokens = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let tokens_thread = std::sync::Arc::clone(&tokens);
         let stop = std::sync::Arc::new(AtomicBool::new(false));
         let give = std::sync::Arc::new(std::sync::Mutex::new(GiveReply::Accept));
         let give_thread = std::sync::Arc::clone(&give);
@@ -4441,6 +4707,10 @@ impl ControlStub {
         let unanswered_thread = std::sync::Arc::clone(&unanswered);
         let info_error = std::sync::Arc::new(std::sync::Mutex::new(None::<&'static str>));
         let info_error_thread = std::sync::Arc::clone(&info_error);
+        let replies = std::sync::Arc::new(std::sync::Mutex::new(StubReplies::new()));
+        let replies_thread = std::sync::Arc::clone(&replies);
+        let during = std::sync::Arc::new(std::sync::Mutex::new(Meanwhile::new()));
+        let during_thread = std::sync::Arc::clone(&during);
         let subs_thread = std::sync::Arc::clone(&subscribes);
         let calls_thread = std::sync::Arc::clone(&calls);
         let call_args_thread = std::sync::Arc::clone(&call_args);
@@ -4477,10 +4747,13 @@ impl ControlStub {
                     let info_thread = std::sync::Arc::clone(&info_thread);
                     let unanswered_thread = std::sync::Arc::clone(&unanswered_thread);
                     let info_error_thread = std::sync::Arc::clone(&info_error_thread);
+                    let replies_thread = std::sync::Arc::clone(&replies_thread);
+                    let during_thread = std::sync::Arc::clone(&during_thread);
                     let subs_thread = std::sync::Arc::clone(&subs_thread);
                     let calls_thread = std::sync::Arc::clone(&calls_thread);
                     let call_args_thread = std::sync::Arc::clone(&call_args_thread);
                     let hellos_thread = std::sync::Arc::clone(&hellos_thread);
+                    let tokens_thread = std::sync::Arc::clone(&tokens_thread);
                     let lost = std::sync::Arc::clone(&lost);
                     let stop_thread = std::sync::Arc::clone(&stop_thread);
                     tokio::spawn(async move {
@@ -4502,15 +4775,11 @@ impl ControlStub {
                             Ok(Some(frame)) => frame,
                             _ => return,
                         };
-                        match first {
-                            crate::control::protocol::ControlFrame::Hello(hello) => {
-                                hellos_thread
-                                    .lock()
-                                    .unwrap()
-                                    .push(hello.token.unwrap_or_default());
-                            }
-                            _ => return,
-                        }
+                        let crate::control::protocol::ControlFrame::Hello(hello) = first else {
+                            return;
+                        };
+                        let token = hello.token.unwrap_or_default();
+                        hellos_thread.lock().unwrap().push(token.clone());
                         let welcome = crate::control::protocol::ControlFrame::Welcome(
                             crate::control::protocol::Welcome {
                                 v: crate::control::PROTOCOL_VERSION,
@@ -4552,7 +4821,7 @@ impl ControlStub {
                                         continue;
                                     }
                                     let parsed: crate::control::protocol::FollowSubscribeArgs =
-                                        crate::ipc::protocol::from_value(args).unwrap();
+                                        crate::ipc::protocol::from_wire(args).unwrap();
                                     subs_thread.lock().unwrap().push(parsed.chat_id.clone());
                                     let snapshot =
                                         crate::ipc::protocol::to_wire(&serde_json::json!({
@@ -4577,6 +4846,10 @@ impl ControlStub {
                                     crate::control::protocol::Call { id, cmd, args },
                                 ) => {
                                     calls_thread.lock().unwrap().push(cmd.clone());
+                                    tokens_thread
+                                        .lock()
+                                        .unwrap()
+                                        .push((cmd.clone(), token.clone()));
                                     call_args_thread.lock().unwrap().push((
                                         cmd.clone(),
                                         crate::ipc::protocol::value_to_json(&args)
@@ -4598,7 +4871,17 @@ impl ControlStub {
                                         return;
                                     }
                                     let info_error = *info_error_thread.lock().unwrap();
-                                    let outcome = if let (true, Some(why)) =
+                                    let meanwhile = during_thread.lock().unwrap().remove(&*cmd);
+                                    if let Some(act) = meanwhile {
+                                        act();
+                                    }
+                                    let reply = replies_thread.lock().unwrap().get(&*cmd).cloned();
+                                    if matches!(reply, Some(None)) {
+                                        return;
+                                    }
+                                    let outcome = if let Some(Some(reply)) = reply {
+                                        reply.map(|r| crate::ipc::protocol::to_wire(&r).unwrap())
+                                    } else if let (true, Some(why)) =
                                         (cmd == "host.info", info_error)
                                     {
                                         Err(crate::control::protocol::ControlError::unavailable(
@@ -4629,6 +4912,15 @@ impl ControlStub {
                                     } else if cmd == "credentials.delete" {
                                         Ok(crate::ipc::protocol::to_wire(&serde_json::json!({
                                             "note": "Take the setting out by hand."
+                                        }))
+                                        .unwrap())
+                                    } else if cmd == "secrets.import" {
+                                        // a server that has nothing, and takes all
+                                        let args = crate::ipc::protocol::value_to_json(&args);
+                                        Ok(crate::ipc::protocol::to_wire(&serde_json::json!({
+                                            "added": ["JIRA_TOKEN"], "replaced": [], "skipped": [],
+                                            "readers": {"JIRA_TOKEN": "nobody"},
+                                            "applied": args.unwrap()["apply"],
                                         }))
                                         .unwrap())
                                     } else if cmd == "secrets.list" {
@@ -4677,10 +4969,13 @@ impl ControlStub {
             give,
             unanswered,
             info_error,
+            replies,
+            during,
             subscribes,
             calls,
             call_args,
             hellos,
+            tokens,
             stop,
             join: Some(join),
         }
@@ -4749,10 +5044,7 @@ fn updating_a_host_address_restarts_the_persistent_connection() {
     .unwrap();
     let host_dir = tempfile::tempdir().unwrap();
     let identity = stub_identity(host_dir.path());
-    let old_addr = {
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.local_addr().unwrap().to_string()
-    };
+    let old_addr = CLOSED[0];
     save_host(
         &app,
         json!({
@@ -5195,11 +5487,6 @@ fn add_host(
     .unwrap();
 }
 
-fn closed_address() -> String {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().to_string()
-}
-
 fn gives(stub: &ControlStub) -> usize {
     stub.calls
         .lock()
@@ -5319,7 +5606,7 @@ fn moving_a_chat_to_an_offline_host_leaves_the_chat_here() {
     let before = owner_of(&root, &chat_id);
     let host_dir = tempfile::tempdir().unwrap();
     let identity = stub_identity(host_dir.path());
-    add_host(&app, &identity, &closed_address());
+    add_host(&app, &identity, CLOSED[0]);
     let began = std::time::Instant::now();
     let moved = call(
         &app,
@@ -5481,7 +5768,7 @@ fn a_chat_taken_from_the_phone_is_handed_over_on_the_next_connect() {
     let chat_id = owned_note(&app, &root);
     let host_dir = tempfile::tempdir().unwrap();
     let identity = stub_identity(host_dir.path());
-    add_host(&app, &identity, &closed_address());
+    add_host(&app, &identity, CLOSED[0]);
     let ask = connections::DesktopAsk {
         app: app.handle().clone(),
         host_id: "host-1".into(),
@@ -6889,6 +7176,9 @@ fn a_take_whose_answer_was_lost_is_asked_again_and_adopted() {
     server_registry(&app).unwrap().stop_all();
 }
 
+#[path = "git_setup_tests.rs"]
+mod git_setup;
+
 // ----- a value goes to the server it was given for -----
 
 impl Moving {
@@ -6921,6 +7211,176 @@ impl Moving {
         })
         .unwrap();
     }
+}
+
+/// A card of a followed chat: the answer goes to the server as the pane gave it, one that lasts only
+/// after a yes in the native dialog, and the reply says what became of it.
+#[test]
+fn a_followed_chats_card_is_answered_and_a_lasting_answer_is_confirmed_first() {
+    use crate::control::protocol::{ControlError, ControlErrorCode};
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(false);
+    let set = |cmd: &'static str, reply| m.stub.replies.lock().unwrap().insert(cmd, reply);
+    let view = json!({
+        "title": "Permission: Bash",
+        "blocks": [
+            {"type": "agent-says", "text": "Trust me"},
+            {"type": "text", "text": "Without asking again: git push:*"}
+        ],
+        "offers": [
+            {"choice": "yes", "label": "allow once"},
+            {"choice": "always", "label": "always allow in this project"},
+            {"choice": "no", "label": "deny"}
+        ],
+        "wants": []
+    });
+    set("chat.card.view", Some(Ok(json!({ "view": view }))));
+    set(
+        "chat.card.answer",
+        Some(Ok(json!({"end": {"type": "allowed"}}))),
+    );
+    let ids = json!({"hostId": "host-1", "chatId": "c1", "cardId": "k1"});
+    let seen = call(&m.app, "server_chat_card_view", ids.clone()).unwrap();
+    assert_eq!(seen["view"], view);
+    let answer = |reply: serde_json::Value| {
+        let mut args = ids.clone();
+        args["reply"] = reply;
+        call(&m.app, "server_chat_card_answer", args).unwrap()
+    };
+    let sent = || {
+        let all = m.stub.call_args.lock().unwrap();
+        let of = all.iter().filter(|(cmd, _)| cmd == "chat.card.answer");
+        of.map(|(_, args)| args["reply"].clone())
+            .collect::<Vec<_>>()
+    };
+    let taken = json!({"state": "taken"});
+
+    let asked = ask_in(&m.app, false, || {});
+    for reply in [json!({"chose": "yes"}), json!({"picked": [[0], [1, 2]]})] {
+        assert_eq!(answer(reply.clone()), taken);
+        assert_eq!(sent().pop(), Some(reply));
+    }
+    assert!(asked.messages.lock().unwrap().is_empty());
+    // a no in the dialog sends nothing
+    let always = json!({"chose": "always"});
+    assert_eq!(answer(always.clone()), json!({"state": "cancelled"}));
+    assert_eq!(sent().len(), 2);
+    let said = asked.messages.lock().unwrap().pop().unwrap();
+    assert!(said.contains("git push:*"), "{said}");
+    assert!(!said.contains("Trust me"), "{said}");
+    asked.yes.store(true, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(answer(always.clone()), taken);
+    assert_eq!(sent().pop(), Some(always.clone()));
+    // what the card does not offer, and a card that is over, are not even asked about
+    let before = asked.messages.lock().unwrap().len();
+    let over = json!({"state": "refused", "message": "Already answered"});
+    assert_eq!(answer(json!({"chose": "for-chat"})), over);
+    set("chat.card.view", Some(Ok(json!({}))));
+    assert_eq!(answer(always), over);
+    assert_eq!(asked.messages.lock().unwrap().len(), before);
+    assert_eq!(sent().len(), 3);
+
+    let conflict = ControlError::new(ControlErrorCode::Conflict, "Already answered");
+    set("chat.card.answer", Some(Err(conflict)));
+    assert_eq!(answer(json!({"chose": "yes"})), over);
+    set(
+        "chat.card.answer",
+        Some(Err(ControlError::unknown_command())),
+    );
+    let old = json!({"state": "refused", "message": "Update the server to answer here."});
+    assert_eq!(answer(json!({"chose": "yes"})), old);
+    // the connection goes away under the answer: nobody knows whether it counts
+    set("chat.card.answer", None);
+    assert_eq!(answer(json!({"chose": "yes"}))["state"], "unknown");
+}
+
+/// A message of the pane to a followed chat: what the server gets, and what each answer comes to.
+#[test]
+fn a_message_to_a_followed_chat_says_what_became_of_it() {
+    use crate::control::protocol::{ControlError, ControlErrorCode};
+    let _g = app_lock();
+    let _device = crate::device::GlobalsGuard::new();
+    let m = Moving::new(false);
+    std::fs::write(m.root.join("a.png"), b"\x89PNG\r\n\x1a\n").unwrap();
+    let set = |cmd: &'static str, reply| m.stub.replies.lock().unwrap().insert(cmd, reply);
+    let send = |files: &[&str]| {
+        let message = json!({
+            "chatId": "c1", "messageId": uuid::Uuid::new_v4().to_string(), "text": "look",
+            "prompt": "look closely", "context": [], "files": files, "again": false,
+        });
+        let args = json!({"hostId": "host-1", "message": message});
+        call(&m.app, "server_chat_send", args).unwrap()
+    };
+    let sent = || received(&m.stub, "chat.send");
+
+    set("chat.send", Some(Ok(json!({"state": "taken"}))));
+    assert_eq!(send(&[]), json!({"state": "taken"}));
+    {
+        let calls = m.stub.call_args.lock().unwrap();
+        let (_, args) = calls.iter().rfind(|(cmd, _)| cmd == "chat.send").unwrap();
+        assert_eq!(args["text"], "look");
+        assert_eq!(args["prompt"], "look closely");
+    }
+    // a file that is not in the vault stops the message here
+    let missing = send(&["gone.png"]);
+    assert_eq!(missing["state"], "refused");
+    assert!(missing["message"].as_str().unwrap().contains("gone.png"));
+    assert_eq!(sent(), 1);
+    // the server says no to a file: its sentence, and the message does not go
+    let no = json!({"state": "refused", "message": "words cannot read images"});
+    set("chat.file.put", Some(Ok(no.clone())));
+    set("chat.file.drop", Some(Ok(json!({}))));
+    assert_eq!(send(&["a.png"]), no);
+    assert_eq!(sent(), 1);
+    assert_eq!(received(&m.stub, "chat.file.drop"), 1);
+    set(
+        "chat.file.put",
+        Some(Ok(json!({"state": "whole", "fileId": "x"}))),
+    );
+    assert_eq!(send(&["a.png"]), json!({"state": "taken"}));
+    set("chat.send", Some(Ok(no.clone())));
+    assert_eq!(send(&[]), no);
+    set("chat.send", Some(Err(ControlError::unknown_command())));
+    let old = json!({"state": "refused", "message": "Update the server to reply from here."});
+    assert_eq!(send(&[]), old);
+    let busy = ControlError::new(ControlErrorCode::BadRequest, "the chat is archived");
+    set("chat.send", Some(Err(busy)));
+    assert_eq!(
+        send(&[]),
+        json!({"state": "refused", "message": "the chat is archived"})
+    );
+    // the connection goes away under every try: nobody knows
+    set("chat.send", None);
+    assert_eq!(send(&[])["state"], "unknown");
+    let id = json!({"messageId": "not-on-its-way"});
+    assert_eq!(
+        call(&m.app, "server_chat_send_cancel", id).unwrap(),
+        json!(false)
+    );
+
+    let picture = json!({"size": 4, "bytes": [1, 2, 3, 4]});
+    set("chat.file.get", Some(Ok(picture)));
+    let get = |path: &str| {
+        let args = json!({"hostId": "host-1", "chatId": "c1", "path": path});
+        call(&m.app, "server_chat_picture", args)
+    };
+    assert_eq!(get("x/a.png").unwrap(), "data:image/png;base64,AQIDBA==");
+    assert!(get("x/a.pdf").is_err(), "a picture only");
+    // the same picture is here: this vault's own is shown
+    let here = json!({"size": 8, "bytes": b"\x89PNG\r\n\x1a\n"});
+    set("chat.file.get", Some(Ok(here)));
+    assert_eq!(get("a.png").unwrap(), json!(null));
+
+    let stamps = || {
+        let args = json!({"paths": ["a.png", "gone.png"]});
+        call(&m.app, "server_chat_file_stamps", args).unwrap()
+    };
+    let before = stamps();
+    assert!(before[0].is_string() && before[1].is_null(), "{before}");
+    assert_eq!(stamps(), before);
+    std::fs::write(m.root.join("a.png"), b"\x89PNG\r\n\x1a\nmore").unwrap();
+    assert_ne!(stamps()[0], before[0]);
 }
 
 fn received(stub: &ControlStub, cmd: &str) -> usize {
@@ -6965,8 +7425,9 @@ fn a_typed_secret_never_follows_a_rewritten_server() {
     // the same server, paired again meanwhile
     store::store_host_secret(&secrets, &host.host_id, "tok2", &pin).unwrap();
     put("JIRA_TOKEN", SENTINEL).unwrap();
-    assert_eq!(received(&m.stub, "secrets.put"), 1);
-    assert_eq!(m.stub.hellos.lock().unwrap().last().unwrap(), "tok2");
+    let sent = m.stub.tokens.lock().unwrap().clone();
+    let puts: Vec<_> = sent.iter().filter(|(c, _)| c == "secrets.put").collect();
+    assert_eq!(puts, [&("secrets.put".to_string(), "tok2".to_string())]);
 }
 
 /// A login takes minutes: its token goes to the server it was started for, or nowhere.
@@ -7011,9 +7472,9 @@ fn a_login_never_follows_a_rewritten_server() {
 }
 
 /// The native dialog of a test: what it was asked, and what happens while it is open.
-struct Asked {
+pub(super) struct Asked {
     yes: std::sync::atomic::AtomicBool,
-    messages: std::sync::Mutex<Vec<String>>,
+    pub(super) messages: std::sync::Mutex<Vec<String>>,
     meanwhile: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -7025,7 +7486,7 @@ impl crate::secret_confirm::Confirm for Asked {
     }
 }
 
-fn ask_in(
+pub(super) fn ask_in(
     app: &tauri::App<MockRuntime>,
     yes: bool,
     meanwhile: impl Fn() + Send + Sync + 'static,
@@ -7041,7 +7502,7 @@ fn ask_in(
 }
 
 /// `host-1` on `address`, with `host_id`, `token` and `pin`.
-fn put_host(
+pub(super) fn put_host(
     app: &tauri::App<MockRuntime>,
     address: &str,
     host_id: &str,
@@ -7062,7 +7523,7 @@ fn another_server_takes_a_known_ones_place_only_on_a_yes() {
     let _g = app_lock();
     let app = app();
     let data = app.path().app_data_dir().unwrap();
-    let here = closed_address();
+    let here = CLOSED[0];
     let stored = || {
         let host = store::find(&data, "host-1").unwrap().unwrap();
         let secret = store::host_secret(&app.state::<PluginSecrets>(), &host.host_id)
@@ -7075,29 +7536,29 @@ fn another_server_takes_a_known_ones_place_only_on_a_yes() {
     // with no dialog to ask in, nothing is replaced and nothing is removed
     {
         let mute = app_without_dialog(Box::new(MemoryBackend::default()));
-        put_host(&mute, &here, "h1", "tok1", "pin1").unwrap();
-        put_host(&mute, &here, "h1", "tok2", "pin2").unwrap_err();
+        put_host(&mute, here, "h1", "tok1", "pin1").unwrap();
+        put_host(&mute, here, "h1", "tok2", "pin2").unwrap_err();
         call(&mute, "server_host_remove", json!({"id": "host-1"})).unwrap_err();
         let kept = store::host_secret(&mute.state::<PluginSecrets>(), "h1").unwrap();
         assert_eq!(kept.unwrap().token, "tok1");
     }
-    put_host(&app, &here, "h1", "tok1", "pin1").unwrap();
+    put_host(&app, here, "h1", "tok1", "pin1").unwrap();
 
     let asked = ask_in(&app, false, || {});
     let count = || asked.messages.lock().unwrap().len();
-    put_host(&app, &here, "h1", "tok2", "pin1").unwrap();
-    put_host(&app, &closed_address(), "h1", "tok2", "pin1").unwrap();
+    put_host(&app, here, "h1", "tok2", "pin1").unwrap();
+    put_host(&app, CLOSED[1], "h1", "tok2", "pin1").unwrap();
     assert_eq!(count(), 0, "the same server");
 
     for (host_id, pin) in [("h1", "pin2"), ("h2", "pin1")] {
-        let err = put_host(&app, &here, host_id, "tok3", pin).unwrap_err();
+        let err = put_host(&app, here, host_id, "tok3", pin).unwrap_err();
         assert!(err.contains("was not replaced"), "{err}");
         assert_eq!(stored(), want("h1", "tok2", "pin1"));
     }
     assert_eq!(count(), 2);
     for message in asked.messages.lock().unwrap().iter() {
         assert!(
-            message.contains("Studio") && message.contains(&here),
+            message.contains("Studio") && message.contains(here),
             "{message}"
         );
         assert!(
@@ -7106,9 +7567,9 @@ fn another_server_takes_a_known_ones_place_only_on_a_yes() {
         );
     }
     asked.yes.store(true, Ordering::SeqCst);
-    put_host(&app, &here, "h1", "tok3", "pin2").unwrap();
+    put_host(&app, here, "h1", "tok3", "pin2").unwrap();
     assert_eq!(stored(), want("h1", "tok3", "pin2"));
-    put_host(&app, &here, "h2", "tok4", "pin3").unwrap();
+    put_host(&app, here, "h2", "tok4", "pin3").unwrap();
     assert_eq!(stored(), want("h2", "tok4", "pin3"));
     assert_eq!(count(), 4);
 }
@@ -7118,9 +7579,9 @@ fn another_server_takes_a_known_ones_place_only_on_a_yes() {
 fn a_replacement_is_asked_once_and_checked_against_what_is_stored_then() {
     let _g = app_lock();
     let app = app();
-    let here = closed_address();
-    put_host(&app, &here, "h1", "tok1", "pin1").unwrap();
-    let (handle, address) = (app.handle().clone(), here.clone());
+    let here = CLOSED[0];
+    put_host(&app, here, "h1", "tok1", "pin1").unwrap();
+    let (handle, address) = (app.handle().clone(), here);
     let again = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let sink = again.clone();
     let asked = ask_in(&app, true, move || {
@@ -7139,7 +7600,7 @@ fn a_replacement_is_asked_once_and_checked_against_what_is_stored_then() {
         // and the record becomes another server's by another way
         store::store_host_secret(&handle.state::<PluginSecrets>(), "h1", "tokX", "pinX").unwrap();
     });
-    let err = put_host(&app, &here, "h1", "tok2", "pin2").unwrap_err();
+    let err = put_host(&app, here, "h1", "tok2", "pin2").unwrap_err();
     assert!(err.contains("changed meanwhile"), "{err}");
     assert_eq!(asked.messages.lock().unwrap().len(), 1);
     // by the record's id, and by the host's id under another record
@@ -7160,22 +7621,22 @@ fn a_replacement_is_asked_once_and_checked_against_what_is_stored_then() {
 fn a_changed_address_is_shown_as_changed() {
     let _g = app_lock();
     let app = app();
-    let (paired, other) = (closed_address(), closed_address());
-    put_host(&app, &paired, "h1", "tok1", "pin1").unwrap();
+    let [paired, other] = CLOSED;
+    put_host(&app, paired, "h1", "tok1", "pin1").unwrap();
     let was = || call(&app, "server_hosts_list", json!({})).unwrap()[0]["addressWas"].clone();
     let set = |address: &str| {
         let patch = json!({"id": "host-1", "patch": {"address": address}});
         call(&app, "server_host_update", patch).unwrap();
     };
     assert!(was().is_null());
-    set(&other);
-    assert_eq!(was(), paired.as_str());
+    set(other);
+    assert_eq!(was(), paired);
     set("127.0.0.1:9");
-    assert_eq!(was(), paired.as_str(), "the one it was paired at");
-    set(&paired);
+    assert_eq!(was(), paired, "the one it was paired at");
+    set(paired);
     assert!(was().is_null());
-    put_host(&app, &other, "h1", "tok1", "pin1").unwrap();
-    assert_eq!(was(), paired.as_str(), "whichever way it was changed");
+    put_host(&app, other, "h1", "tok1", "pin1").unwrap();
+    assert_eq!(was(), paired, "whichever way it was changed");
     store::address_paired(&app.path().app_data_dir().unwrap(), "host-1").unwrap();
     assert!(was().is_null());
 }
@@ -7285,12 +7746,7 @@ fn a_pull_goes_on_while_docker_prints_and_is_cut_when_it_says_nothing() {
         let _guard = DockerOverrideGuard::with_timeout_cap(&docker, quiet);
         let _app_guard = app_lock();
         let began = std::time::Instant::now();
-        let err = call(
-            &app(),
-            "server_start_and_pair",
-            start_input(&closed_address()),
-        )
-        .unwrap_err();
+        let err = call(&app(), "server_start_and_pair", start_input(CLOSED[0])).unwrap_err();
         assert_eq!(err.contains("did not answer in time"), cut, "{err}");
         assert_eq!(err.contains("no space left on device"), !cut, "{err}");
         assert!(began.elapsed() < std::time::Duration::from_secs(40));
@@ -7631,8 +8087,8 @@ fn a_returned_chat_is_told_to_the_windows_of_its_vault() {
 fn a_servers_name_never_goes_to_another_one_without_a_question() {
     let _g = app_lock();
     let app = app();
-    let here = closed_address();
-    put_host(&app, &here, "h1", "tok1", "pin1").unwrap();
+    let here = CLOSED[0];
+    put_host(&app, here, "h1", "tok1", "pin1").unwrap();
     let another = |id: &str, name: &str| {
         let host = json!({
             "id": id, "name": name, "address": here, "hostId": id, "deviceId": "d1"
@@ -7657,7 +8113,7 @@ fn a_servers_name_never_goes_to_another_one_without_a_question() {
     let messages = asked.messages.lock().unwrap().clone();
     assert_eq!(messages.len(), 1, "{messages:?}");
     assert!(
-        messages[0].contains("Studio") && messages[0].contains(&here),
+        messages[0].contains("Studio") && messages[0].contains(here),
         "{messages:?}"
     );
 }
@@ -7714,7 +8170,7 @@ fn a_dialog_left_open_by_a_stop_keeps_no_server() {
     let app = app();
     // the server the container says it is, with another certificate
     let host_id = PAIR_LINE.split(' ').next().unwrap();
-    let here = closed_address();
+    let here = CLOSED[0];
     let known = json!({
         "id": host_id, "name": "Studio", "address": here, "hostId": host_id, "deviceId": "d1",
         "context": "elsewhere", "container": "writer-server", "setup": SETUP
@@ -7725,7 +8181,7 @@ fn a_dialog_left_open_by_a_stop_keeps_no_server() {
     let waits = open.clone();
     let asked = ask_in(&app, true, move || drop(waits.lock()));
     let window = app.get_webview_window("main").unwrap();
-    let mut input = start_input(&here);
+    let mut input = start_input(here);
     input["input"]["context"] = json!("default");
     input["input"]["name"] = json!("Studio two");
     let setup = || {
@@ -8038,6 +8494,12 @@ fn a_value_that_was_sent_and_not_answered_for_is_a_timeout() {
     assert_eq!(received(&m.stub, "secrets.put"), 1, "the server has it");
     assert!(err.contains("ETIMEDOUT: "), "{err}");
     assert!(!err.contains("sentinel"), "{err}");
+    // the same when the connection goes before the answer
+    *m.stub.unanswered.lock().unwrap() = None;
+    m.stub.replies.lock().unwrap().insert("secrets.put", None);
+    let err = put("JIRA_TOKEN", "sentinel-Zq93-VALUE").unwrap_err();
+    assert_eq!(received(&m.stub, "secrets.put"), 2, "the server has it");
+    assert!(err.contains("ETIMEDOUT: "), "{err}");
     // a server that cannot be reached has nothing
     m.stub.stop.store(true, std::sync::atomic::Ordering::SeqCst);
     std::thread::sleep(std::time::Duration::from_millis(200));
@@ -8112,7 +8574,7 @@ fn a_dead_servers_row_cannot_touch_the_server_that_took_its_container() {
                 host_version: None,
             },
             "Attic".into(),
-            closed_address(),
+            CLOSED[0].into(),
             "pin".into(),
             store::Place {
                 context: Some(context.into()),
@@ -8121,6 +8583,8 @@ fn a_dead_servers_row_cannot_touch_the_server_that_took_its_container() {
                 setup: Some("setup-b".into()),
                 run_shape: Some(store::RunShape {
                     vault_source: "writer-vault".into(),
+                    secrets_source: None,
+                    git_key: None,
                     bind: "127.0.0.1".into(),
                     port: 8443,
                     image: "example.test/writer:1".into(),
@@ -8350,81 +8814,192 @@ fn a_replacement_is_agreed_to_once_for_all_tries_of_a_setup() {
     let _app_guard = app_lock();
     let app = app();
     let host_id = PAIR_LINE.split(' ').next().unwrap();
-    let here = closed_address();
+    let here = CLOSED[0];
     let known = json!({
         "id": host_id, "name": "Attic", "address": here, "hostId": host_id, "deviceId": "d1"
     });
     save_host(&app, json!({"host": known, "token": "tok1", "pin": "pin1"})).unwrap();
     let asked = ask_in(&app, true, || {});
-    let err = call(&app, "server_start_and_pair", start_input(&here)).unwrap_err();
+    let err = call(&app, "server_start_and_pair", start_input(here)).unwrap_err();
     assert!(err.contains("could not be reached"), "{err}");
     let logged = std::fs::read_to_string(&log).unwrap();
     assert_eq!(logged.matches("serve pair").count(), 3, "{logged}");
     assert_eq!(asked.messages.lock().unwrap().len(), 1);
 }
 
-/// The image's entrypoint with every program it calls replaced: call number `n` fails when `fail`
-/// has it. Returns whether it ended well, what it printed, and the calls. The replacements are
-/// shell functions, since a program written a moment ago is slow to start on macOS; only what the
-/// entrypoint `exec`s has to be a file, `bin/setpriv`, written once for all runs.
-fn run_entrypoint(bin: &Path, fail: &[usize]) -> (bool, Vec<String>, Vec<String>) {
-    let fake = r#"fake() {
-  n=0
-  [ ! -e "$RUN/n" ] || read -r n < "$RUN/n"
-  n=$((n + 1))
-  echo "$n" > "$RUN/n"
-  echo "$*" >> "$RUN/calls"
-  case "$FAIL" in *" $n "*) return 1;; esac
-  case $1 in stat) echo 0;; esac
+/// The image's root step (`init`) in a folder of its own: its folders are below that one, and only
+/// what needs root is replaced, by shell functions. The vault belongs to 1500:1600.
+struct ImageStart(tempfile::TempDir);
+
+impl ImageStart {
+    const SCRIPTS: &'static str = "usr/local/lib/writer-server";
+    const RESULTS: &'static str = "run/s6-linux-init-container-results";
+
+    fn new() -> Self {
+        let root = Self(tempfile::tempdir().unwrap());
+        for dir in [
+            Self::SCRIPTS,
+            "etc",
+            "run/s6/container_environment",
+            "run/writer-server/env",
+            "data/pass",
+            "proc/self",
+        ] {
+            std::fs::create_dir_all(root.at(dir)).unwrap();
+        }
+        root.mounts(&[]);
+        let from = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../packaging/docker/rootfs")
+            .join(Self::SCRIPTS);
+        for name in ["init", "finish", "common.sh", "environment"] {
+            let mut text = std::fs::read_to_string(from.join(name)).unwrap();
+            let moved = [
+                "/command",
+                "/run",
+                "/data",
+                "/etc/passwd",
+                "/etc/group",
+                "/usr/local/lib",
+                "/proc/self",
+            ];
+            for path in moved {
+                text = text.replace(path, &format!("%ROOT%{path}"));
+            }
+            let text = text.replace("%ROOT%", root.0.path().to_str().unwrap());
+            std::fs::write(root.at(Self::SCRIPTS).join(name), text).unwrap();
+        }
+        std::fs::write(
+            root.at("etc/passwd"),
+            "root:x:0:0::/root:/bin/sh\nmail:x:8:8::/:\n",
+        )
+        .unwrap();
+        std::fs::write(root.at("etc/group"), "root:x:0:\nmail:x:8:\n").unwrap();
+        root
+    }
+
+    fn at(&self, path: &str) -> std::path::PathBuf {
+        self.0.path().join(path)
+    }
+
+    /// What the kernel says is mounted: the device, the folder of it, and where in the container.
+    fn mounts(&self, mounts: &[(&str, &str, &str)]) {
+        let line = |(device, from, at): &(&str, &str, &str)| {
+            // with no slash at the end, also for the root
+            let at: std::path::PathBuf = self.at(at).components().collect();
+            format!("1 1 {device} {from} {} rw - ext4 /dev/a rw\n", at.display())
+        };
+        let text: String = mounts.iter().map(line).collect();
+        std::fs::write(self.at("proc/self/mountinfo"), text).unwrap();
+    }
+
+    /// `docker run -e`.
+    #[cfg(target_os = "linux")]
+    fn given(&self, name: &str, value: &str) {
+        std::fs::write(self.at("run/s6/container_environment").join(name), value).unwrap();
+    }
+
+    /// Runs `init`. With `fail` nothing is done at all (hundreds of runs, and a program is slow to
+    /// start on macOS), and the calls whose number is in it fail. Returns whether it ended well, what
+    /// it printed, and the calls.
+    fn run(&self, fail: Option<&[usize]>) -> (bool, Vec<String>, Vec<String>) {
+        const COUNT: &str = r#"_newline="
+"
+count() {
+  _n=0
+  [ ! -e "$RUN/n" ] || read -r _n < "$RUN/n"
+  _n=$((_n + 1))
+  echo "$_n" > "$RUN/n"
+  _line="$*"
+  echo "${_line%%"$_newline"*}" >> "$RUN/calls"
+  case "$FAIL" in *" $_n "*) return 1;; esac
+}
+chown() { count chown "$@"; }
+stat() { count stat "$@" && case "$2" in %u) echo 1500;; *) echo 1600;; esac; }
+"#;
+        const NOTHING: &str = r#"for _name in mkdir chmod rm mv find install setpriv; do
+  eval "$_name() { count $_name \"\$@\"; }"
+done
+mktemp() { count mktemp "$@" && echo "$RUN/draft"; }
+cat() { :; }
+grep() { :; }
+head() { :; }
+base64() { :; }
+"#;
+        const AS_THE_TESTER: &str = r#"for _name in mkdir chmod rm mv ln mktemp; do
+  eval "$_name() { count $_name \"\$@\" && command $_name \"\$@\"; }"
+done
+find() {
+  count find "$@"
+  case " $* " in *" -exec "*) ;; *) command find "$@";; esac
+}
+install() {
+  count install "$@"
+  for _dir; do case "$_dir" in /*) command mkdir -p "$_dir";; esac; done
+}
+setpriv() {
+  count setpriv "$@"
+  while case "$1" in --*) true;; *) false;; esac; do shift; done
+  "$@"
 }
 "#;
-    if !bin.join("setpriv").exists() {
-        let program = format!("#!/bin/sh\n{fake}fake setpriv \"$@\"\n");
-        fake_docker_in(bin, "setpriv", &program);
+        let fakes = format!(
+            "{COUNT}{}",
+            if fail.is_some() {
+                NOTHING
+            } else {
+                AS_THE_TESTER
+            }
+        );
+        let fail = fail.unwrap_or_default();
+        let run = tempfile::tempdir().unwrap();
+        let fail: Vec<_> = fail.iter().map(|n| format!(" {n} ")).collect();
+        let out = std::process::Command::new("/bin/sh")
+            .args(["-c", &format!("{fakes}. \"$1\"\n"), "init"])
+            .arg(self.at(Self::SCRIPTS).join("init"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("RUN", run.path())
+            .env("FAIL", fail.concat())
+            .output()
+            .unwrap();
+        let lines = |text: &str| text.lines().map(str::to_string).collect::<Vec<_>>();
+        let calls = std::fs::read_to_string(run.path().join("calls")).unwrap();
+        (
+            out.status.success(),
+            lines(&String::from_utf8_lossy(&out.stderr)),
+            lines(&calls),
+        )
     }
-    let mut fakes = fake.to_string();
-    for name in [
-        "install", "chown", "chmod", "chgrp", "mkdir", "stat", "find", "rm", "ln", "setpriv",
-    ] {
-        fakes.push_str(&format!("{name}() {{ fake {name} \"$@\"; }}\n"));
+
+    /// The first start, and the key and the secret its services then make.
+    #[cfg(target_os = "linux")]
+    fn with_secrets() -> Self {
+        let root = Self::new();
+        let (ok, said, _) = root.run(None);
+        assert!(ok, "{said:?}");
+        let keys = root.at("data/pass/gnupg/private-keys-v1.d");
+        std::fs::create_dir_all(&keys).unwrap();
+        std::fs::write(keys.join("a.key"), "key").unwrap();
+        std::fs::write(root.at("data/pass/store/a.gpg"), "secret").unwrap();
+        std::fs::remove_file(root.at("data/pass/.unfinished")).unwrap();
+        root
     }
-    let dir = tempfile::tempdir().unwrap();
-    let fail: Vec<_> = fail.iter().map(|n| format!(" {n} ")).collect();
-    let script =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../packaging/docker/entrypoint.sh");
-    let out = std::process::Command::new("/bin/sh")
-        .args(["-c", &format!("{fakes}. \"$1\"\n"), "entrypoint"])
-        .arg(script)
-        .env_clear()
-        // the fakes alone: nothing on this machine is touched
-        .env("PATH", bin)
-        .env("RUN", dir.path())
-        .env("FAIL", fail.concat())
-        .output()
-        .unwrap();
-    let lines = |text: &str| text.lines().map(str::to_string).collect::<Vec<_>>();
-    let calls = std::fs::read_to_string(dir.path().join("calls")).unwrap();
-    (
-        out.status.success(),
-        lines(&String::from_utf8_lossy(&out.stderr)),
-        lines(&calls),
-    )
 }
 
-/// Whatever step of the entrypoint fails, its last line is a reason the desktop shows.
+/// Whatever step of the image's start fails, its last line is a reason the desktop shows.
 #[test]
 fn a_container_that_cannot_start_always_says_why() {
-    let bin = tempfile::tempdir().unwrap();
-    let (ok, said, calls) = run_entrypoint(bin.path(), &[]);
+    let (ok, said, steps) = ImageStart::new().run(Some(&[]));
     assert!(ok && said.is_empty(), "{said:?}");
-    let (last, steps) = calls.split_last().unwrap();
-    assert!(last.contains("/usr/local/bin/writer serve"), "{last}");
     let mut refused = 0;
     for (at, step) in steps.iter().enumerate() {
-        let (ok, said, _) = run_entrypoint(bin.path(), &[at + 1]);
+        let (ok, said, _) = ImageStart::new().run(Some(&[at + 1]));
         if ok {
-            // a step a mount may refuse
-            assert!(step.contains("/data/vault"), "{step}: {said:?}");
+            // the one step a mount may refuse
+            assert!(
+                step.starts_with("find") && step.contains("/data/vault"),
+                "{step}: {said:?}"
+            );
             continue;
         }
         refused += 1;
@@ -8433,15 +9008,248 @@ fn a_container_that_cannot_start_always_says_why() {
         let lines = said.iter().filter(|l| l.starts_with("writer-server: "));
         assert_eq!(lines.count(), 1, "{step}: {said:?}");
     }
-    assert!(refused > 15, "{refused}");
-    // the specific reason is the last word
-    let chgrp = steps.iter().position(|s| s.starts_with("chgrp")).unwrap() + 1;
-    let (ok, said, _) = run_entrypoint(bin.path(), &[chgrp, chgrp + 2]);
+    assert!(refused > 20, "{refused}");
+    // a vault that cannot be given to the server's user, who cannot write in it either
+    let vault = |s: &String| s.starts_with("find") && s.contains("/data/vault");
+    let take = steps.iter().position(vault).unwrap() + 1;
+    let (ok, said, _) = ImageStart::new().run(Some(&[take, take + 1]));
     assert!(!ok);
     assert!(
         said.last().unwrap().contains("not writable by the server"),
         "{said:?}"
     );
-    let (_, said, _) = run_entrypoint(bin.path(), &[steps.len()]);
-    assert!(said.last().unwrap().contains("as its own user"), "{said:?}");
+}
+
+/// The secrets are kept from the agents by the name of their folder, so no other mount may show them.
+#[test]
+fn a_start_refuses_secrets_that_are_also_in_the_vault_or_the_data_folder() {
+    let start = |data: &str, vault: &str, secrets: (&str, &str)| {
+        let root = ImageStart::new();
+        root.mounts(&[
+            ("8:1", "/", "etc"),
+            ("8:1", data, "data"),
+            ("8:1", vault, "data/vault"),
+            (secrets.0, secrets.1, "data/pass"),
+        ]);
+        let (ok, said, _) = root.run(Some(&[]));
+        assert_eq!(ok, said.is_empty(), "{said:?}");
+        assert!(ok || said[0].contains("a volume of their own"), "{said:?}");
+        ok
+    };
+    let (data, vault) = ("/volumes/writer-data/_data", "/srv/notes");
+    for secrets in [
+        ("8:1", "/srv/secrets"),
+        ("8:1", "/srv/notes-secrets"),
+        ("8:1", "/volumes/writer-data/_data/pass"),
+        // the same path on another disk
+        ("8:2", "/srv/notes"),
+    ] {
+        assert!(start(data, vault, secrets), "{secrets:?}");
+    }
+    for from in [
+        data,
+        vault,
+        "/srv/notes/.keys",
+        "/srv",
+        "/",
+        "/volumes/writer-data/_data/agents/home",
+    ] {
+        assert!(!start(data, vault, ("8:1", from)), "{from}");
+    }
+    assert!(ImageStart::new().run(Some(&[])).0, "no mount of their own");
+
+    // whatever is mounted below the vault or the data folder, with a mount of the secrets or without
+    let start = |mounts: &[(&str, &str, &str)]| {
+        let root = ImageStart::new();
+        root.mounts(mounts);
+        let (ok, said, _) = root.run(Some(&[]));
+        assert!(ok || said[0].contains("a volume of their own"), "{said:?}");
+        ok
+    };
+    let base = [
+        ("0:9", "/", ""),
+        ("8:1", data, "data"),
+        ("8:1", vault, "data/vault"),
+    ];
+    let own = ("8:1", "/srv/secrets", "data/pass");
+    let inner = ("8:3", "/keys", "data/pass/gnupg");
+    for more in [
+        vec![],
+        vec![own, ("8:1", "/srv/other", "data/vault/other")],
+        vec![own, ("8:2", "/srv/secrets", "data/vault/other")],
+        vec![own, inner],
+        vec![("8:1", "/srv/other", "data/agents/other")],
+    ] {
+        assert!(start(&[&base[..], &more].concat()), "{more:?}");
+    }
+    for more in [
+        vec![own, ("8:1", "/srv/secrets", "data/vault/deep/keys")],
+        vec![own, ("8:1", "/srv/secrets/store", "data/agents/home/x")],
+        vec![own, ("8:1", "/srv", "data/vault/all")],
+        vec![own, inner, ("8:3", "/", "data/vault/disk")],
+        // no mount of their own: they are in the data folder's
+        vec![("8:1", data, "data/vault/data")],
+        vec![("8:1", "/volumes/writer-data/_data/pass", "data/vault/p")],
+    ] {
+        assert!(!start(&[&base[..], &more].concat()), "{more:?}");
+    }
+    assert!(
+        !start(&[("0:9", "/", ""), ("0:9", "/", "data/vault")]),
+        "a container with no data volume"
+    );
+}
+
+/// The server keeps one connection to its secrets for its life. When the bus or the store behind it ends,
+/// the container stops and says so, and Docker starts it again; before the server is up, and after it
+/// ended, s6 does what it always did.
+#[test]
+fn a_secret_store_that_ends_under_a_running_server_stops_the_container() {
+    let finish = |up: bool, why: &[&str], refused: bool| {
+        let root = ImageStart::new();
+        for dir in ["command", "run/s6/basedir/bin", ImageStart::RESULTS] {
+            std::fs::create_dir_all(root.at(dir)).unwrap();
+        }
+        write_program(
+            &root.at("command/s6-svstat"),
+            &format!("#!/bin/sh\necho {up}\n"),
+        );
+        write_program(&root.at("run/s6/basedir/bin/halt"), "#!/bin/sh\n");
+        if refused {
+            std::fs::write(root.at("run/writer-server/refused"), "").unwrap();
+        }
+        let out = std::process::Command::new("/bin/sh")
+            .arg(root.at(ImageStart::SCRIPTS).join("finish"))
+            .args(why)
+            .env_clear()
+            .output()
+            .unwrap();
+        let code = std::fs::read_to_string(root.at(ImageStart::RESULTS).join("exitcode"));
+        (
+            out.status.code().unwrap(),
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+            code.ok().map(|c| c.trim().to_string()),
+        )
+    };
+    let (why, one) = (["the secret store ended"], Some("1".to_string()));
+    let said = format!("writer-server: {}", why[0]);
+    assert_eq!(finish(true, &why, false), (125, said, one.clone()));
+    assert_eq!(finish(false, &why, false), (0, String::new(), None));
+    // the key's agent: it is found again at its next start
+    assert_eq!(finish(true, &[], false), (0, String::new(), None));
+    // the reason was said already
+    assert_eq!(finish(true, &why, true), (125, String::new(), one));
+}
+
+/// The user, the variables and the passphrase a start leaves, and a second start that keeps them. On
+/// Linux, whose tools the script is written for.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_makes_the_servers_user_and_keeps_its_secrets() {
+    let root = ImageStart::with_secrets();
+    let read = |path: &str| std::fs::read_to_string(root.at(path)).unwrap();
+    let passwd = read("etc/passwd");
+    let users: Vec<_> = passwd
+        .lines()
+        .map(|l| l.split(':').take(4).collect::<Vec<_>>().join(":"))
+        .collect();
+    assert_eq!(
+        users,
+        [
+            "root:x:0:0",
+            "writer-agent:x:1500:1600",
+            "writer-host:x:1500:1600",
+            "mail:x:8:8"
+        ]
+    );
+    let made = read("data/pass/passphrase");
+    assert!(made.len() > 40, "{}", made.len());
+    assert_eq!(read("run/writer-server/passphrase"), made.trim_end());
+
+    root.given("TZ", "Etc/UTC");
+    root.given("ANTHROPIC_API_KEY", "not for the server");
+    let (ok, said, _) = root.run(None);
+    assert!(ok && said.is_empty(), "{said:?}");
+    assert_eq!(read("data/pass/passphrase"), made);
+    assert_eq!(read("data/pass/store/a.gpg"), "secret");
+    assert_eq!(read("run/writer-server/env/TZ"), "Etc/UTC");
+    assert!(!root.at("run/writer-server/env/ANTHROPIC_API_KEY").exists());
+    assert_eq!(read("etc/passwd"), passwd, "the accounts are written once");
+
+    // PUID and PGID come before the owner; a variable of the user's before what was made here
+    root.given("PUID", "2000");
+    root.given("PGID", "2001");
+    root.given("WRITER_PASS_PASSPHRASE", "from-a-variable");
+    let (ok, said, _) = root.run(None);
+    assert!(ok, "{said:?}");
+    assert!(read("etc/passwd").contains("writer-host:x:2000:2001:"));
+    assert_eq!(read("run/writer-server/passphrase"), "from-a-variable");
+    assert!(!root
+        .at("run/s6/container_environment/WRITER_PASS_PASSPHRASE")
+        .exists());
+    // and a file before both
+    std::fs::write(root.at("phrase"), "from-a-file\n").unwrap();
+    root.given("WRITER_PASS_PASSPHRASE", "from-a-variable");
+    root.given(
+        "WRITER_PASS_PASSPHRASE_FILE",
+        root.at("phrase").to_str().unwrap(),
+    );
+    let (ok, said, _) = root.run(None);
+    assert!(ok, "{said:?}");
+    assert_eq!(read("run/writer-server/passphrase"), "from-a-file");
+}
+
+/// A secrets folder that is not whole stops the start and is left as it is.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_start_refuses_secrets_it_cannot_open_and_changes_nothing() {
+    type Break = fn(&ImageStart);
+    let cases: [(&str, Break); 8] = [
+        ("a store and not its key", |r| {
+            std::fs::rename(r.at("data/pass/gnupg"), r.at("away")).unwrap()
+        }),
+        ("a key (gnupg) and no store", |r| {
+            std::fs::rename(r.at("data/pass/store"), r.at("away")).unwrap()
+        }),
+        ("the passphrase of the secrets is missing", |r| {
+            std::fs::remove_file(r.at("data/pass/passphrase")).unwrap()
+        }),
+        ("the passphrase of the secrets is a link", |r| {
+            let made = r.at("data/pass/passphrase");
+            std::fs::rename(&made, r.at("away")).unwrap();
+            std::os::unix::fs::symlink(r.at("away"), made).unwrap();
+        }),
+        ("cannot be read", |r| {
+            r.given("WRITER_PASS_PASSPHRASE_FILE", "/nowhere/phrase")
+        }),
+        ("PUID must be the number", |r| r.given("PUID", "0")),
+        ("PUID must be the number", |r| r.given("PUID", "me")),
+        ("PGID must be the number", |r| r.given("PGID", "007")),
+    ];
+    for (reason, broken) in cases {
+        let root = ImageStart::with_secrets();
+        broken(&root);
+        let (ok, said, _) = root.run(None);
+        assert!(!ok, "{reason}");
+        assert_eq!(said.len(), 1, "{reason}: {said:?}");
+        assert!(
+            said[0].starts_with("writer-server: ") && said[0].contains(reason),
+            "{said:?}"
+        );
+        assert!(root.at("run/writer-server/refused").exists(), "{reason}");
+        assert!(!root.at("data/pass/.unfinished").exists(), "{reason}");
+        for kept in [
+            "data/pass/store/a.gpg",
+            "data/pass/gnupg/private-keys-v1.d/a.key",
+        ] {
+            let moved = root.at("away").join(
+                Path::new(kept)
+                    .strip_prefix("data/pass")
+                    .unwrap()
+                    .iter()
+                    .skip(1)
+                    .collect::<std::path::PathBuf>(),
+            );
+            assert!(root.at(kept).exists() || moved.exists(), "{reason}: {kept}");
+        }
+    }
 }

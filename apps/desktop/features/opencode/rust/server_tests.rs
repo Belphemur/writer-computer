@@ -195,7 +195,7 @@ fn the_wrapper_unsets_what_the_environment_sets_and_nothing_else() {
         .collect();
     set.push("OPENCODE_PASSWORD");
     set.sort();
-    let text = shell_wrapper();
+    let text = shell_wrapper(&[]);
     let unset_line = text
         .lines()
         .find(|l| l.starts_with("unset OPENCODE"))
@@ -213,11 +213,9 @@ fn the_wrapper_unsets_what_the_environment_sets_and_nothing_else() {
 #[cfg(unix)]
 #[test]
 fn the_wrapper_hides_the_servers_settings_from_the_commands_it_runs() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("writer-shell");
-    std::fs::write(&path, shell_wrapper()).unwrap();
-    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_script::write_executable(&path, &shell_wrapper(&[]));
     let s = settings_in(std::path::Path::new("/w"));
     let env = isolated_env(
         [
@@ -268,7 +266,10 @@ fn a_start_writes_the_wrapper_executable_and_hands_it_to_the_server_as_its_shell
     let h = harness(api::MIN_VERSION);
     h.server.ensure_started().unwrap();
     let wrapper = h.dir.path().join("opencode/writer-shell");
-    assert_eq!(std::fs::read_to_string(&wrapper).unwrap(), shell_wrapper());
+    assert_eq!(
+        std::fs::read_to_string(&wrapper).unwrap(),
+        shell_wrapper(&[])
+    );
     assert_eq!(
         std::fs::metadata(&wrapper).unwrap().permissions().mode() & 0o777,
         0o700
@@ -1228,7 +1229,7 @@ fn the_wrapper_is_not_rewritten_when_it_is_the_same_and_is_when_it_is_not() {
     // the same folder is another harness: stage the same file there, then start
     let w2 = h2.dir.path().join("opencode/writer-shell");
     std::fs::create_dir_all(w2.parent().unwrap()).unwrap();
-    std::fs::write(&w2, shell_wrapper()).unwrap();
+    crate::test_script::write_executable(&w2, &shell_wrapper(&[]));
     std::fs::set_permissions(&w2, std::fs::Permissions::from_mode(0o700)).unwrap();
     let ino2 = std::fs::metadata(&w2).unwrap().ino();
     h2.server.ensure_started().unwrap();
@@ -1239,7 +1240,7 @@ fn the_wrapper_is_not_rewritten_when_it_is_the_same_and_is_when_it_is_not() {
     std::fs::create_dir_all(w3.parent().unwrap()).unwrap();
     crate::test_script::write_program(&w3, "#!/bin/sh\nold\n");
     h3.server.ensure_started().unwrap();
-    assert_eq!(std::fs::read_to_string(&w3).unwrap(), shell_wrapper());
+    assert_eq!(std::fs::read_to_string(&w3).unwrap(), shell_wrapper(&[]));
     assert_eq!(
         std::fs::metadata(&w3).unwrap().permissions().mode() & 0o777,
         0o700
@@ -1251,15 +1252,13 @@ fn the_wrapper_is_not_rewritten_when_it_is_the_same_and_is_when_it_is_not() {
 #[cfg(unix)]
 #[test]
 fn the_wrapper_runs_the_users_shell_only_when_it_reads_posix() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let executable = |name: &str, text: &str| {
         let path = dir.path().join(name);
-        std::fs::write(&path, text).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        crate::test_script::write_executable(&path, text);
         path
     };
-    let wrapper = executable("writer-shell", &shell_wrapper());
+    let wrapper = executable("writer-shell", &shell_wrapper(&[]));
     let ran = |shell: &str| {
         let stub = executable(shell, "#!/bin/sh\necho stub\n");
         let out = std::process::Command::new(&wrapper)
@@ -1282,7 +1281,6 @@ fn the_wrapper_runs_the_users_shell_only_when_it_reads_posix() {
 #[cfg(unix)]
 #[test]
 fn a_shell_that_is_the_wrapper_itself_falls_back_to_sh() {
-    use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().unwrap();
     let s = settings_in(dir.path());
     let env = isolated_env(
@@ -1297,8 +1295,7 @@ fn a_shell_that_is_the_wrapper_itself_falls_back_to_sh() {
     );
     assert!(env.iter().all(|(k, _)| k != "WRITER_USER_SHELL"));
     std::fs::create_dir_all(s.shell_wrapper.parent().unwrap()).unwrap();
-    std::fs::write(&s.shell_wrapper, shell_wrapper()).unwrap();
-    std::fs::set_permissions(&s.shell_wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+    crate::test_script::write_executable(&s.shell_wrapper, &shell_wrapper(&[]));
     let out = std::process::Command::new(&s.shell_wrapper)
         .args(["-c", "echo ran $SHELL"])
         .env_clear()
@@ -1324,6 +1321,7 @@ fn on_switches(h: &Harness, mcp_on: &[&str], providers_off: &[&str]) {
     h.server.on_switches(Arc::new(move || Stored {
         mcp_on: mcp_on.clone(),
         providers_off: providers_off.clone(),
+        ..Default::default()
     }));
 }
 
@@ -1559,6 +1557,7 @@ fn a_switch_renders_the_config_again_and_the_server_reads_it_once() {
     h.server.on_switches(Arc::new(move || Stored {
         mcp_on: source.lock().clone(),
         providers_off: Vec::new(),
+        ..Default::default()
     }));
     *h.launcher.config_reply.lock() = Some(user_doc(json!({"g-a": {}, "g-b": {}}), json!([])));
     h.server.apply_config("{\"v\":1}").unwrap();
@@ -1585,6 +1584,7 @@ fn a_switch_renders_the_config_again_and_the_server_reads_it_once() {
     h.server.on_switches(Arc::new(|| Stored {
         mcp_on: vec!["g-b".to_string()],
         providers_off: vec!["fake-b".to_string()],
+        ..Default::default()
     }));
     h.server.reapply().unwrap();
     assert_eq!(
@@ -1619,6 +1619,7 @@ fn a_switch_written_between_the_launch_and_the_names_step_still_applies() {
     h.server.on_switches(Arc::new(move || Stored {
         mcp_on: source.lock().clone(),
         providers_off: Vec::new(),
+        ..Default::default()
     }));
     h.server.apply_config("{}").unwrap();
     let server = Arc::clone(&h.server);
@@ -1650,6 +1651,7 @@ fn a_switch_during_a_running_turn_applies_after_the_turn() {
     h.server.on_switches(Arc::new(move || Stored {
         mcp_on: source.lock().clone(),
         providers_off: Vec::new(),
+        ..Default::default()
     }));
     h.server.apply_config("{}").unwrap();
     h.server.ensure_started().unwrap();
@@ -1741,77 +1743,56 @@ fn files_of_a_host(id: &crate::spawn_identity::SpawnIdentity) -> std::path::Path
     let home = spec.env.iter().filter(|(k, _)| k == "XDG_CONFIG_HOME");
     let home: Vec<&str> = home.map(|(_, v)| v.as_str()).collect();
     assert_eq!(home, [dir.join(CONFIG_HOME_NAME).to_str().unwrap()]);
-    // the tools are the host's, not those of the thread that writes them (this one is no host's)
+    // its plugin serves the tools of a chat, as on the desktop
     let plugin = std::fs::read_to_string(dir.join("vault.tools/server.js")).unwrap();
-    assert!(plugin.contains("const TOOLS = [];"), "{plugin}");
-    assert!(!dir.join("vault.tools/tool-key").exists());
+    assert!(plugin.contains("\"temp_write\""), "{plugin}");
     server.shutdown();
     dir
 }
 
 /// What the program of a host reads, in the folder [`files_of_a_host`] gives, as a shell sees it.
 #[cfg(unix)]
-const READS: [&str; 5] = [
+const READS: [&str; 6] = [
     "cat \"$1/vault.json\"",
     "cat \"$1/vault.tools/server.js\"",
+    "cat \"$1/vault.tools/tool-key\"",
     "test -x \"$1/writer-shell\" && cat \"$1/writer-shell\"",
     "ls \"$1/xdg-config/opencode\"",
     "test -L \"$1/../bin/writer\"",
 ];
 
-/// Every file of a host's server is where its user reads it (the uids are the next test's).
+/// Every file of a host's server is where its agents read it.
 #[cfg(unix)]
 #[test]
-fn a_hosts_server_has_its_files_where_its_user_reads_them() {
-    use crate::spawn_identity::{run_as_agent, tests_support};
-    let tmp = tests_support::host_test_tempdir();
-    let id = tests_support::identity_for_current_user(&tmp.path().join("writer"));
+fn a_hosts_server_has_its_files_where_its_agents_read_them() {
+    use crate::spawn_identity::tests_support;
+    let tmp = tempfile::tempdir().unwrap();
+    let id = tests_support::host_identity(&tmp.path().join("writer"));
     tests_support::host_identity_dirs(&id).unwrap();
     let dir = files_of_a_host(&id);
     assert_eq!(dir, id.shared_dir.join("opencode"));
     for script in READS {
-        let out = run_as_agent(
-            &id,
-            script,
-            &[dir.as_os_str()],
-            crate::test_script::PATIENCE,
-        )
-        .unwrap();
+        let out = tests_support::run_script(&id, script, &[dir.as_os_str()]);
         assert!(out.status.success(), "{script}");
     }
 }
 
-/// The program's user reads every file Writer gave it and changes none (the image's own users).
-#[cfg(unix)]
+/// A confined agent reads every file Writer gave it and changes none.
+#[cfg(target_os = "linux")]
 #[test]
-fn the_agent_reads_opencodes_files_and_changes_none_of_them() {
-    use crate::spawn_identity::{run_as_agent, tests_support, SpawnIdentity};
-    if !tests_support::skip_unless_host_ids(
-        "the_agent_reads_opencodes_files_and_changes_none_of_them",
-    ) {
+fn a_confined_agent_reads_opencodes_files_and_changes_none_of_them() {
+    use crate::spawn_identity::tests_support;
+    let tmp = tempfile::tempdir().unwrap();
+    let test = "a_confined_agent_reads_opencodes_files_and_changes_none_of_them";
+    let Some(id) = tests_support::confined_identity(&tmp.path().join("writer"), test) else {
         return;
-    }
-    let tmp = tests_support::host_test_tempdir();
-    let id = SpawnIdentity::for_host_data_dir(&tmp.path().join("writer"));
+    };
     let dir = files_of_a_host(&id);
-    let files = [
-        dir.join("vault.json"),
-        dir.join("vault.tools/server.js"),
-        dir.join("writer-shell"),
-    ];
-    for file in files {
-        // the host's own group on the image; root runs this test with another
-        std::os::unix::fs::chown(file, None, Some(id.gid)).unwrap();
-    }
-    let args = [dir.as_os_str()];
-    let agent =
-        |script: &str| run_as_agent(&id, script, &args, crate::test_script::PATIENCE).unwrap();
+    let ran = |script: &str| tests_support::run_script(&id, script, &[dir.as_os_str()]);
     for script in READS {
-        assert!(agent(script).status.success(), "{script}");
-    }
-    // SAFETY: geteuid is an always-safe libc call.
-    if unsafe { libc::geteuid() } == id.uid {
-        return; // the agent itself runs the test: it owns the folder
+        let out = ran(script);
+        let why = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{script}: {why}");
     }
     for script in [
         "echo x >> \"$1/vault.json\"",
@@ -1823,6 +1804,6 @@ fn the_agent_reads_opencodes_files_and_changes_none_of_them() {
         "ln -sfn /bin/sh \"$1/../bin/writer\"",
         "mv \"$1\" \"$1.old\"",
     ] {
-        assert!(!agent(script).status.success(), "{script}");
+        assert!(!ran(script).status.success(), "{script}");
     }
 }

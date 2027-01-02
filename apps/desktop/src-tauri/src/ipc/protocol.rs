@@ -264,27 +264,16 @@ pub fn to_wire<T: Serialize>(value: &T) -> Result<rmpv::Value, IpcError> {
         .map_err(|_| IpcError::new(ErrorCode::Internal, "could not encode the answer"))
 }
 
-/// The one decoder for envelopes and for values that may contain externally tagged enums (the
-/// envelope's `Result`, the skills `Reply`): re-encodes the value with the named codec, because
-/// `rmpv::ext` reads enum variants only as `[variant, value]` arrays. Prefer [`from_value`] for
-/// plain structs (no intermediate re-encode).
+/// The one decoder of a named map: envelopes, a command's arguments, a reply. It re-encodes the
+/// value with the named codec, because `rmpv::ext` reads an enum only as a `[variant, value]` array
+/// while [`to_wire`] writes `"variant"` or `{"variant": value}`: a type that gains an enum would
+/// stop decoding.
 pub fn from_wire<T: DeserializeOwned>(value: rmpv::Value) -> Result<T, String> {
     if !matches!(value, rmpv::Value::Map(_)) {
         return Err("expected a named map".to_string());
     }
     let bytes = rmp_serde::to_vec_named(&value).map_err(|e| e.to_string())?;
     rmp_serde::from_slice(&bytes).map_err(|e| e.to_string())
-}
-
-/// Decode plain struct values (a command's `Args`) straight from their wire value with no
-/// intermediate re-encode. Never use for an externally tagged enum such as a `Reply`: `rmpv::ext`
-/// accepts those only as `[variant, value]` arrays while `rmp_serde::to_vec_named` writes them as
-/// `{"Ok": ...}` maps — use [`from_wire`] for those.
-pub fn from_value<T: DeserializeOwned>(value: rmpv::Value) -> Result<T, String> {
-    if !matches!(value, rmpv::Value::Map(_)) {
-        return Err("expected a named map".to_string());
-    }
-    rmpv::ext::from_value(value).map_err(|e| e.to_string())
 }
 
 /// Lossless projection of a wire value onto JSON for the call digest: string map keys and

@@ -72,23 +72,11 @@
     {
       "key": "gateway.command-approvals",
       "label": "Ask for shell approvals in chat",
-      "description": "Let shell commands raise an approval card in the chat. Off: they are denied before running.",
+      "description": "Let shell commands raise an approval card in the chat. Off: they are denied before running. In auto mode they run without asking.",
       "category": "Gateway",
       "type": "boolean",
       "scope": "global",
       "default": false
-    },
-    {
-      "key": "gateway.approval-timeout",
-      "label": "Approval timeout",
-      "description": "Seconds an unanswered approval or question waits before it is denied.",
-      "category": "Gateway",
-      "type": "number",
-      "scope": "global",
-      "default": 300,
-      "min": 10,
-      "max": 3600,
-      "step": 1
     }
   ]
 }

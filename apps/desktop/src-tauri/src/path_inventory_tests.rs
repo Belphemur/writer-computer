@@ -19,9 +19,10 @@ type Table = &'static [(&'static str, &'static [(&'static str, usize)])];
 /// Uses that read, write, make, rename or remove what is at the path.
 const CONTENT: Table = &[
     (
-        "Writer's own folders (app data, logs, the agents' programs), which the agent's user cannot write, or a new private entry of the temporary folder",
+        "Writer's own folders (app data, logs, the agents' programs), which a server's agent cannot write (its confinement), or a new private entry of the temporary folder",
         &[
             ("agent/cli_launcher.rs", 3),
+            ("agent/mcp_servers.rs", 2),
             ("agent/mcp_wiring.rs", 1),
             ("agent/model_cache.rs", 4),
             ("agent/pending_delete.rs", 4),
@@ -33,11 +34,13 @@ const CONTENT: Table = &[
             ("commands/workspace.rs", 6),
             ("config.rs", 7),
             ("control/devices.rs", 2),
-            ("control/identity.rs", 6),
+            ("control/identity.rs", 5),
             ("control/pairing.rs", 12),
             ("device.rs", 3),
+            ("features/agent/rust/host_ports.rs", 1),
             ("features/gateway/rust/core/store.rs", 6),
-            ("features/gateway/rust/matrix/matrix_transport.rs", 22),
+            ("host_secret.rs", 3),
+            ("features/gateway/rust/matrix/matrix_transport.rs", 18),
             ("features/opencode/rust/plugin_tools.rs", 7),
             ("features/opencode/rust/server.rs", 4),
             ("features/recovery.rs", 4),
@@ -45,6 +48,8 @@ const CONTENT: Table = &[
             ("features/skills/rust/manifests.rs", 3),
             ("git/location.rs", 2),
             ("git/signing.rs", 2),
+            // the 0700 folder of one call of `ssh`
+            ("git/ssh.rs", 2),
             ("git/vouch.rs", 3),
             ("hotkeys.rs", 6),
             ("index/schema.rs", 3),
@@ -62,10 +67,10 @@ const CONTENT: Table = &[
             ("serve/agents.rs", 4),
             ("serve/cli.rs", 2),
             ("serve/health.rs", 2),
+            ("serve/secret_move.rs", 5),
             ("serve/secrets.rs", 2),
             ("settings_snapshot.rs", 3),
-            // one of them the system's own `/proc/self/status`
-            ("spawn_identity.rs", 5),
+            ("spawn_identity.rs", 2),
             ("skills_state.rs", 3),
             ("spellcheck/dictionaries.rs", 12),
             ("spellcheck/ignored.rs", 3),
@@ -105,6 +110,8 @@ const CONTENT: Table = &[
             ("agent/memory.rs", 1),
             ("attachments.rs", 1),
             ("git/forgejo.rs", 1),
+            // the encrypted export of the user's secrets, where they save it or choose it
+            ("secret_entry/transfer.rs", 1),
         ],
     ),
     (
@@ -112,7 +119,10 @@ const CONTENT: Table = &[
         &[
             ("ipc/peer.rs", 2),
             ("local_time.rs", 1),
+            // the version of the kernel
+            ("platform.rs", 1),
             ("pysandbox/boot.rs", 1),
+            ("pysandbox/mode.rs", 1),
         ],
     ),
     (
@@ -135,7 +145,7 @@ const CONTENT: Table = &[
     (
         "the opened folder itself: its form off Unix, and its walk from `/`",
         &[
-            ("open_folder.rs", 18),
+            ("open_folder.rs", 19),
             ("pysandbox/nofollow.rs", 3),
             ("pysandbox/tree_walk.rs", 4),
         ],
@@ -147,7 +157,7 @@ const CONTENT: Table = &[
         ],
     ),
     (
-        "a vault file is hashed or judged to be text; its bytes stay in the function (scripts do not run on a host)",
+        "a vault file is hashed or judged to be text; its bytes stay in the function, so a link an agent put there tells it no more than whether the file is the one of before the run",
         &[
             ("pysandbox/writeback.rs", 3),
         ],
@@ -167,18 +177,25 @@ const LOOKS: Table = &[
         &[
             ("agent/binary.rs", 1),
             ("agent/cli_launcher.rs", 3),
-            ("agent/program_file.rs", 2),
+            ("agent/program_file.rs", 1),
+            // is this a container (`/.dockerenv`)?
+            ("pysandbox/mode.rs", 1),
+            // the folders no agent may see, and what is beside them
+            ("agent_confinement.rs", 5),
             ("cli/vault.rs", 6),
             ("commands/recents.rs", 4),
             ("control/identity.rs", 10),
             ("control/pairing.rs", 6),
             ("features/gateway/rust/core/store.rs", 5),
-            ("features/gateway/rust/matrix/matrix_transport.rs", 8),
+            ("features/gateway/rust/matrix/matrix_transport.rs", 6),
             ("features/opencode/rust/plugin_tools.rs", 14),
             ("features/opencode/rust/server.rs", 1),
             ("features/server/rust/commands.rs", 1),
             ("features/skills/rust/manifests.rs", 2),
             ("git/location.rs", 8),
+            // the vault's folder as the name of its mounted key, twice, and the folders a killed server
+            // on a Mac left in its temp folder
+            ("git/ssh.rs", 5),
             ("git/transport.rs", 3),
             ("hotkeys.rs", 3),
             ("index/exempt.rs", 5),
@@ -195,7 +212,6 @@ const LOOKS: Table = &[
             ("serve/agents.rs", 1),
             ("serve/cli.rs", 7),
             ("serve/health.rs", 1),
-            ("spawn_identity.rs", 2),
             ("spellcheck/dictionaries.rs", 4),
             ("spellcheck/ignored.rs", 5),
         ],
@@ -251,14 +267,22 @@ const LOOKS: Table = &[
             ("fs_entry.rs", 14),
             ("open_folder.rs", 11),
             ("skills_run.rs", 17),
-            ("vault_ops.rs", 15),
+            ("vault_ops.rs", 17),
+        ],
+    ),
+    (
+        "no path: the size or the time of a file that `open_folder` has opened, asked of the open file",
+        &[
+            ("control/commands.rs", 1),
+            ("features/server/rust/followed_send.rs", 3),
         ],
     ),
     (
         "the repository and its files: what is there, how big and since when",
         &[
             ("features/git/rust/commands.rs", 1),
-            ("features/git/rust/host.rs", 3),
+            // (the fourth: is the private repository there yet)
+            ("features/git/rust/host.rs", 4),
             ("features/git/rust/runtime.rs", 4),
             ("git/guard.rs", 5),
             ("git/history.rs", 5),
@@ -277,7 +301,7 @@ const LOOKS: Table = &[
         &[
             ("agent/branch_notes.rs", 2),
             ("agent/changes.rs", 13),
-            ("agent/chat_store.rs", 16),
+            ("agent/chat_store.rs", 21),
             ("agent/config_sync.rs", 7),
             ("agent/files.rs", 2),
             ("agent/gate_source.rs", 3),
@@ -287,7 +311,7 @@ const LOOKS: Table = &[
             ("agent/project.rs", 19),
             ("agent/project_context.rs", 10),
             ("agent/session.rs", 2),
-            ("agent/shell_gate.rs", 2),
+            ("agent/shell_gate.rs", 3),
             ("agent/skills.rs", 14),
             ("agent/stdio_transport.rs", 1),
             ("archive.rs", 1),

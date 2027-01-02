@@ -63,3 +63,9 @@ THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR IMPLI
 - Crate: `gix` 0.91.0 (pinned exactly in `apps/desktop/src-tauri/Cargo.toml`, default features off: only `sha1` and `status`; no network, transport, credential or worktree-mutation features), with the gitoxide crates it pulls in, compiled into the app and the `writer` CLI; only `apps/desktop/src-tauri/src/git/` names it.
 - Project: <https://github.com/GitoxideLabs/gitoxide>.
 - License: MIT OR Apache-2.0, copyright the gitoxide authors.
+
+## Encrypted secrets export (RustCrypto)
+
+- Crates: `aes-siv` 0.8.0 and `argon2` 0.6.0 (pinned exactly in `apps/desktop/src-tauri/Cargo.toml`), with `cmac`, `dbl` and `blake2` under them, compiled into the app and the `writer` CLI; only `apps/desktop/src-tauri/src/secret_export.rs` names them.
+- Projects: <https://github.com/RustCrypto/AEADs>, <https://github.com/RustCrypto/password-hashes>.
+- License: Apache-2.0 OR MIT, copyright the RustCrypto developers.

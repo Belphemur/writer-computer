@@ -46,8 +46,8 @@ fn serve_host_is_both_ports_and_reads_host_kind_settings_and_state() {
     )
     .unwrap();
     let settings = Settings::new_with_schema(data.path().to_path_buf(), HostKind::Host).unwrap();
-    let identity = crate::spawn_identity::tests_support::identity_for_current_user(data.path());
-    let host = ServeHost::with_spawn_identity_for_tests(
+    let identity = crate::spawn_identity::tests_support::host_identity(data.path());
+    let host = ServeHost::with_agents(
         data.path().to_path_buf(),
         root.clone(),
         settings,
@@ -90,9 +90,7 @@ fn serve_host_is_both_ports_and_reads_host_kind_settings_and_state() {
     assert!(FeatureHost::index_registry(&host).is_some());
     assert_eq!(
         FeatureHost::skills_bundle_home(&host),
-        Some(
-            crate::spawn_identity::tests_support::identity_for_current_user(data.path()).skills_dir
-        )
+        Some(crate::spawn_identity::tests_support::host_identity(data.path()).skills_dir)
     );
     assert!(!data.path().join("agent-skills").exists());
     assert!(FeatureHost::secrets(&host).is_none());
@@ -713,8 +711,7 @@ fn serve_health_probe_maps_wildcards_and_fails_on_a_closed_port() {
     let listener = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
     let addr = listener.local_addr().unwrap().to_string();
     assert!(probe_listener(&addr).is_ok());
-    drop(listener);
-    assert!(probe_listener(&addr).is_err());
+    assert!(probe_listener(crate::test_port::CLOSED[0]).is_err());
 }
 
 /// The mandatory §5.4 probe test: after `credentials.put` stores the Claude OAuth token in the
@@ -796,14 +793,12 @@ fn host_credentials_port_injects_the_stored_claude_token_into_the_auth_probe() {
 /// has it; the desktop spawner does not see the host dirs and `&[]` stays empty.
 #[test]
 fn host_backend_ops_discover_with_the_host_identity_and_pass_injected_credentials() {
-    use crate::spawn_identity::tests_support::{
-        host_identity_dirs, host_test_tempdir, identity_for_current_user,
-    };
+    use crate::spawn_identity::tests_support::{host_identity, host_identity_dirs};
 
-    let tmp = host_test_tempdir();
+    let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("writer");
     std::fs::create_dir_all(&data).unwrap();
-    let identity = identity_for_current_user(&data);
+    let identity = host_identity(&data);
     host_identity_dirs(&identity).unwrap();
     let sentinel = "sentinel-p5-h2-oauth";
     let token_log = tmp.path().join("token.log");
@@ -889,9 +884,8 @@ cat "{answer}"
 /// Always runnable: the host spawner and scopes carry the identity; the desktop carry none.
 #[test]
 fn host_spawner_and_scopes_carry_the_identity_while_desktop_does_not() {
-    let identity = crate::spawn_identity::tests_support::identity_for_current_user(
-        std::path::Path::new("/data/writer"),
-    );
+    let identity =
+        crate::spawn_identity::tests_support::host_identity(std::path::Path::new("/data/writer"));
     let host = crate::serve::agents::host_spawner(Some(&identity));
     assert_eq!(host.identity().as_deref(), Some(&identity));
     assert!(crate::features::scope::Spawner::detached()
@@ -904,42 +898,37 @@ fn host_spawner_and_scopes_carry_the_identity_while_desktop_does_not() {
     assert!(plain.spawner().identity().is_none());
 }
 
-/// §5.3/§5.4 host identity: every spawn seam runs as uid/gid 1000 with every capability set
-/// cleared: Claude's stdio `ProcManager`, the scope `Spawner::process` (OpenCode's server),
-/// `process_run` / the Python sandbox, a probe capture, and the `agents.install`/`auth import`
-/// runners.
+/// §5.3/§5.4: every way a server starts an agent child confines it and gives it no privilege to
+/// gain: Claude's stdio `ProcManager`, the scope `Spawner::process` (OpenCode's server), a probe
+/// capture, and the `agents.install`/`auth import` runners.
 #[cfg(target_os = "linux")]
 #[test]
-fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
-    use crate::spawn_identity::tests_support::{
-        host_identity_dirs, host_test_tempdir, skip_unless_host_ids,
-    };
-    if !skip_unless_host_ids("host_spawn_seams_run_as_writer_agent_with_cleared_capabilities") {
-        return;
-    }
-    let tmp = host_test_tempdir();
+fn every_spawn_seam_of_a_server_confines_its_child() {
+    use crate::spawn_identity::tests_support::{confined_identity, SECRET};
+    let tmp = tempfile::tempdir().unwrap();
     let data = tmp.path().join("writer");
-    std::fs::create_dir_all(&data).unwrap();
-    let identity = crate::spawn_identity::SpawnIdentity::for_host_data_dir(&data);
-    host_identity_dirs(&identity).unwrap();
+    let Some(identity) =
+        confined_identity(&data, "every_spawn_seam_of_a_server_confines_its_child")
+    else {
+        return;
+    };
+    let looks = format!(
+        "echo looked; cat '{}/secrets.json' 2>&1; grep NoNewPrivs /proc/self/status",
+        data.display()
+    );
     let probe = tmp.path().join("probe.sh");
-    crate::test_script::write_program(&probe, "#!/bin/sh\necho \"uid=$(id -u) gid=$(id -g)\"\ngrep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status\n");
+    crate::test_script::write_program(&probe, &format!("#!/bin/sh\n{looks}\n"));
     let check = |text: &str, seam: &str| {
-        assert!(text.contains("uid=1000 gid=1000"), "{seam}: {text}");
-        for cap in crate::spawn_identity::CLEARED_CAPABILITY_SETS {
-            assert_eq!(
-                crate::spawn_identity::capability_value(text, cap).as_deref(),
-                Some("0000000000000000"),
-                "{seam}: {cap}: {text}"
-            );
-        }
+        assert!(text.contains("looked"), "{seam}: {text}");
+        assert!(!text.contains(SECRET), "{seam}: {text}");
+        assert!(text.contains("NoNewPrivs:\t1"), "{seam}: {text}");
     };
 
-    // Spawner::process (the scope seam used by OpenCode's server) and process_run.
+    // Spawner::process (the scope seam used by OpenCode's server).
     let scope = crate::features::scope::FeatureScope::new("host-seam", None)
         .with_spawn_identity(Some(std::sync::Arc::new(identity.clone())));
     let spawner = scope.spawner();
-    let mut cmd = std::process::Command::new(&probe);
+    let mut cmd = spawner.command(&probe);
     cmd.stdout(std::process::Stdio::piped());
     let mut child = spawner.process(&mut cmd).unwrap();
     let mut stdout = String::new();
@@ -951,14 +940,6 @@ fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
         .unwrap();
     let _ = child.wait();
     check(&stdout, "Spawner::process");
-
-    // process_run / pysandbox runner.
-    let opts = crate::process_run::RunOptions::new(std::time::Duration::from_secs(10));
-    let mut cmd = std::process::Command::new(&probe);
-    cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
-    let out = crate::process_run::run(&spawner, cmd, &opts).unwrap();
-    check(&out.stdout, "process_run");
 
     // probe capture (agent/binary.rs explicit builder).
     let captured = crate::agent::binary::run_capture(
@@ -1019,8 +1000,7 @@ fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
     let log = tmp.path().join("runner.log");
     let bin = identity.bin_dir.join("claude");
     crate::test_script::write_program(&bin, &format!(
-            "#!/bin/sh\nif [ \"$1\" = install ]; then\n  echo \"uid=$(id -u) gid=$(id -g)\" > '{}'\n  grep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status >> '{}'\n  cp \"$0\" \"$0.new\" && printf '\\n# updated\\n' >> \"$0.new\" && chmod 0755 \"$0.new\" && mv \"$0.new\" \"$0\"\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n",
-            log.display(),
+            "#!/bin/sh\nif [ \"$1\" = install ]; then\n  ({looks}) > '{}'\n  cp \"$0\" \"$0.new\" && printf '\\n# updated\\n' >> \"$0.new\" && chmod 0755 \"$0.new\" && mv \"$0.new\" \"$0\"\n  exit 0\nfi\necho '2.1.325 (Claude Code)'\n",
             log.display()
         ));
     crate::serve::agents::install_or_update(Some(&identity), None, "claude", true).unwrap();
@@ -1032,8 +1012,7 @@ fn host_spawn_seams_run_as_writer_agent_with_cleared_capabilities() {
     let olog = tmp.path().join("import.log");
     let opencode = identity.bin_dir.join("opencode");
     crate::test_script::write_program(&opencode, &format!(
-            "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  echo \"uid=$(id -u) gid=$(id -g)\" > '{}'\n  grep -E '^Cap(Eff|Prm|Inh|Amb):' /proc/self/status >> '{}'\n  cat >/dev/null\n  exit 0\nfi\necho '2.6.4'\n",
-            olog.display(),
+            "#!/bin/sh\nif [ \"$1 $2\" = \"auth import\" ]; then\n  ({looks}) > '{}'\n  cat >/dev/null\n  exit 0\nfi\necho '2.6.4'\n",
             olog.display()
         ));
     let store = crate::plugin_secrets::PluginSecrets::new(Box::new(
@@ -1097,7 +1076,7 @@ fn bare_serve_host_spawns_probes_with_the_callers_identity() {
     assert!(spawner.identity().is_none());
     let probe = data.join("probe.sh");
     crate::test_script::write_program(&probe, "#!/bin/sh\nprintf '%s' \"$(id -u)\"\n");
-    let mut cmd = std::process::Command::new(&probe);
+    let mut cmd = spawner.command(&probe);
     cmd.stdout(std::process::Stdio::piped());
     let mut child = spawner.process(&mut cmd).unwrap();
     let mut out = String::new();
@@ -1147,7 +1126,7 @@ fn one_host_per_data_dir_is_enforced_by_an_exclusive_lock() {
     let first = super::cli::lock_data_dir(dir.path()).unwrap();
     let err = super::cli::lock_data_dir(dir.path()).unwrap_err();
     assert!(err.contains("another writer serve"), "{err}");
-    drop(first);
-    let second = super::cli::lock_data_dir(dir.path()).unwrap();
-    drop(second);
+    // (a program another test starts now still holds a lock that is only dropped: `docs/testing.md`)
+    first.unlock().unwrap();
+    super::cli::lock_data_dir(dir.path()).unwrap();
 }

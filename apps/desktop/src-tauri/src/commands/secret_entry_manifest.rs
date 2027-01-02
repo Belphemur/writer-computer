@@ -8,4 +8,13 @@ pub const PLUGIN: &str = "secret-entry";
 /// The commands of the plugin. Only `capabilities/secret-entry.json` grants them, to the windows
 /// `secret-entry-*`; no other capability may list one.
 #[cfg_attr(not(test), allow(dead_code))] // `build.rs` reads it
-pub const COMMANDS: &[&str] = &["info", "submit", "cancel"];
+pub const COMMANDS: &[&str] = &[
+    "info",
+    "submit",
+    "cancel",
+    "export",
+    "choose_file",
+    "preview",
+    "preview_send",
+    "import",
+];

@@ -16,7 +16,16 @@ const ipc = vi.hoisted(() => ({
   hostRemove: vi.fn(),
   secretsList: vi.fn(),
   secretEnter: vi.fn(),
+  secretsSendOpen: vi.fn(),
+  secretsImportOpen: vi.fn(),
   secretsDelete: vi.fn(),
+  mcpRead: vi.fn(),
+  mcpView: vi.fn(),
+  mcpCheck: vi.fn(),
+  mcpEnter: vi.fn(),
+  mcpSend: vi.fn(),
+  mcpClose: vi.fn(),
+  listenMcpSignIn: vi.fn(),
   testConnection: vi.fn(),
   hostInfo: vi.fn(),
   pair: vi.fn(),
@@ -62,6 +71,16 @@ const ipc = vi.hoisted(() => ({
   gatewayStatus: vi.fn(),
   gatewayVerificationAccept: vi.fn(),
   gatewayVerificationReject: vi.fn(),
+  gitDefaults: vi.fn(),
+  gitView: vi.fn(),
+  gitPrepare: vi.fn(),
+  gitSetup: vi.fn(),
+  gitSync: vi.fn(),
+  gitCanAdd: vi.fn(),
+  gitKeyAdd: vi.fn(),
+  gitTidy: vi.fn(),
+  gitKeysLeft: vi.fn(),
+  gitRemove: vi.fn(),
 }));
 vi.mock("../web/ipc", () => ({ ...ipc, dataVolume: "writer-data", vaultVolume: "writer-vault" }));
 const openExternal = vi.hoisted(() => vi.fn());
@@ -90,6 +109,7 @@ import manifest from "../feature.json";
 import server from "../web";
 import { gatewayQueue } from "../web/components/gateway-step";
 import { ServerSection } from "../web/components/server-section";
+import { askForMcp, useAskedMcp } from "../web/stores/asked-step-store";
 import { ServerSetupDialog } from "../web/components/setup-dialog";
 import { gatewaySummary } from "../web/lib/host-summary";
 import { serverFailures, serverPhases, useServerWork } from "../web/stores/server-work-store";
@@ -131,6 +151,15 @@ beforeEach(() => {
   for (const f of Object.values(ipc)) if (vi.isMockFunction(f)) f.mockReset();
   confirmAction.mockReset().mockResolvedValue(true);
   gatewayQueue.clear();
+  ipc.mcpRead.mockResolvedValue({
+    servers: [],
+    canCheck: false,
+    damaged: false,
+    unread: null,
+    unchecked: null,
+  });
+  ipc.mcpClose.mockResolvedValue(null);
+  ipc.listenMcpSignIn.mockResolvedValue(() => {});
   ipc.hostsList.mockResolvedValue([]);
   ipc.setups.mockResolvedValue([]);
   ipc.dockerInfo.mockResolvedValue({ found: false, contexts: [] });
@@ -138,6 +167,12 @@ beforeEach(() => {
   ipc.loginStart.mockResolvedValue("login-1");
   ipc.loginInput.mockResolvedValue(null);
   ipc.loginStop.mockResolvedValue(null);
+  // the Git step has its own tests (git-step.test.tsx)
+  ipc.gitView.mockResolvedValue({ status: { kind: "not-set-up" }, unpublished: [] });
+  ipc.gitTidy.mockResolvedValue([]);
+  ipc.gitKeysLeft.mockResolvedValue([]);
+  ipc.gitDefaults.mockResolvedValue({ deployKey: true, tokenHint: "" });
+  ipc.secretsList.mockResolvedValue([]);
   ipc.gatewayConfigGet.mockResolvedValue({
     enabled: false,
     homeserver: "",
@@ -148,7 +183,6 @@ beforeEach(() => {
     defaultModel: "",
     defaultModelBackend: "",
     commandApprovals: false,
-    approvalTimeout: 300,
   });
   ipc.gatewayStatus.mockResolvedValue({
     state: "off",
@@ -168,7 +202,6 @@ beforeEach(() => {
     defaultModel: "",
     defaultModelBackend: "",
     commandApprovals: false,
-    approvalTimeout: 300,
   });
   ipc.gatewayVerificationAccept.mockResolvedValue({ ok: true });
   ipc.gatewayVerificationReject.mockResolvedValue({ ok: true });
@@ -199,6 +232,17 @@ afterEach(async () => {
 });
 const render = (node: React.ReactNode) => act(() => root.render(node));
 const flush = () => act(async () => {});
+/** From the logins to the Matrix gateway, past the MCP servers. */
+const nextToGateway = async () => {
+  for (const step of ["logins", "mcp"]) {
+    const next = `[data-test=server-${step}-next]`;
+    act(() => container.querySelector<HTMLButtonElement>(next)!.click());
+    await flush();
+  }
+};
+/** A server that was just started is asked about its Git first. */
+const pastGit = () =>
+  act(() => container.querySelector<HTMLButtonElement>("[data-test=server-git-next]")!.click());
 
 describe("server feature", () => {
   it("registers Settings > Server and the kill switch removes exactly it", async () => {
@@ -306,6 +350,7 @@ describe("server feature", () => {
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-next]")!.click());
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-start]")!.click());
     await flush();
+    pastGit();
     expect(container.querySelector("[data-test=server-warning]")?.textContent).toBe(warning);
   });
 
@@ -382,6 +427,8 @@ describe("server feature", () => {
     expect(startArg.port).toBe(8443);
     expect(startArg.bind).toBe("127.0.0.1");
     expect(startArg.address).toBe("127.0.0.1:8443");
+    expect(container.querySelector("[data-test=server-step-git]")).not.toBeNull();
+    pastGit();
     const install = container.querySelector<HTMLButtonElement>(
       "[data-test=server-agent-install-claude]",
     )!;
@@ -410,10 +457,7 @@ describe("server feature", () => {
     act(() => emitLoginFinished({ loginId: "login-1", backend: "claude", ok: true, error: null }));
     await flush();
     expect(container.textContent).toContain("Configured");
-    act(() =>
-      container.querySelector<HTMLButtonElement>("[data-test=server-logins-next]")!.click(),
-    );
-    await flush();
+    await nextToGateway();
     act(() =>
       container.querySelector<HTMLButtonElement>("[data-test=server-gateway-next]")!.click(),
     );
@@ -451,6 +495,7 @@ describe("server feature", () => {
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-next]")!.click());
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-start]")!.click());
     await flush();
+    pastGit();
     act(() =>
       container.querySelector<HTMLButtonElement>("[data-test=server-agents-next]")!.click(),
     );
@@ -993,13 +1038,11 @@ describe("server feature", () => {
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-next]")!.click());
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-start]")!.click());
     await flush();
+    pastGit();
     act(() =>
       container.querySelector<HTMLButtonElement>("[data-test=server-agents-next]")!.click(),
     );
-    act(() =>
-      container.querySelector<HTMLButtonElement>("[data-test=server-logins-next]")!.click(),
-    );
-    await flush();
+    await nextToGateway();
     act(() =>
       container.querySelector<HTMLButtonElement>("[data-test=server-gateway-next]")!.click(),
     );
@@ -1071,6 +1114,7 @@ describe("server feature", () => {
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-next]")!.click());
     act(() => container.querySelector<HTMLButtonElement>("[data-test=server-start]")!.click());
     await flush();
+    pastGit();
     const install = container.querySelector<HTMLButtonElement>(
       "[data-test=server-agent-install-claude]",
     )!;
@@ -1184,10 +1228,7 @@ describe("server feature", () => {
 
   const openGatewayStep = async () => {
     await openLoginsStep();
-    act(() =>
-      container.querySelector<HTMLButtonElement>("[data-test=server-logins-next]")!.click(),
-    );
-    await flush();
+    await nextToGateway();
   };
 
   it("gateway step enables the gateway feature before logging in or pairing on a fresh host", async () => {
@@ -1202,7 +1243,6 @@ describe("server feature", () => {
       defaultModel: "",
       defaultModelBackend: "",
       commandApprovals: false,
-      approvalTimeout: 300,
     });
     render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
     await flush();
@@ -1264,7 +1304,6 @@ describe("server feature", () => {
       defaultModel: "",
       defaultModelBackend: "",
       commandApprovals: false,
-      approvalTimeout: 300,
     });
     setLoginsMocks();
     render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
@@ -1323,7 +1362,6 @@ describe("server feature", () => {
       defaultModel: "",
       defaultModelBackend: "",
       commandApprovals: false,
-      approvalTimeout: 300,
     });
     ipc.gatewayStatus
       .mockResolvedValueOnce({ state: "connected", allowlist: [], rooms: 0, lastError: null })
@@ -1399,7 +1437,6 @@ describe("server feature", () => {
       defaultModel: "",
       defaultModelBackend: "",
       commandApprovals: false,
-      approvalTimeout: 300,
     });
     ipc.gatewayLogin.mockRejectedValue(new Error("the homeserver refused the login"));
     render(<ServerSetupDialog onClose={() => {}} onDone={() => {}} />);
@@ -1460,7 +1497,6 @@ describe("server feature", () => {
     defaultModel: "",
     defaultModelBackend: "",
     commandApprovals: false,
-    approvalTimeout: 300,
   };
   const IDLE = { state: "connected", allowlist: [] as string[], rooms: 0, lastError: null };
 
@@ -1512,6 +1548,52 @@ describe("server feature", () => {
     expect(ipc.hostInfo).toHaveBeenCalledWith("h1");
     expect(ipc.dockerInfo).not.toHaveBeenCalled();
     expect(ipc.startAndPair).not.toHaveBeenCalled();
+  });
+
+  it("opens the Git of a configured host from its row, and reads the row's line again after it", async () => {
+    await showHost();
+    expect(at("[data-server-git=h1]")!.textContent).toContain("Git: Not set up");
+    await click("[data-server-git-open=h1]");
+    expect(at("[data-test=server-step-git]")).not.toBeNull();
+    expect(ipc.startAndPair).not.toHaveBeenCalled();
+    ipc.gitView.mockResolvedValue({ status: { kind: "private" }, unpublished: [] });
+    act(() => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" })));
+    await flush();
+    expect(at("[data-server-git=h1]")!.textContent).toContain("Git: Versions stay on this server");
+  });
+
+  it("names the deploy keys that a removed server leaves on its forge", async () => {
+    await showHost();
+    act(() => root.render(<></>));
+    ipc.hostsList.mockResolvedValue([STUDIO, { ...STUDIO, id: "h2", name: "Attic" }]);
+    render(<ServerSection />);
+    await flush();
+    const line = "Delete the deploy key “Writer: Studio” on GitHub";
+    const other = "Delete the deploy key “Writer: Attic” on GitHub";
+    for (const [id, said, key] of [
+      ["h1", line, "ssh-ed25519 A"],
+      ["h2", other, "ssh-ed25519 B"],
+    ]) {
+      const keysLeft = [{ line: said, page: null, public: key }];
+      ipc.removeHost.mockResolvedValue({ end: "removed", keysLeft });
+      await click(`[data-server-remove-menu=${id}]`);
+      await click(`[data-server-remove=${id}]`);
+    }
+    // the first server's stays beside the second's
+    expect(at("[data-server-keys-left]")!.textContent).toContain(line);
+    expect(at("[data-server-keys-left]")!.textContent).toContain(other);
+    act(() => at("[data-server-keys-left] > button")!.click());
+    expect(at("[data-server-keys-left]")).toBeNull();
+    expect(ipc.gitKeysLeft).toHaveBeenLastCalledWith(["ssh-ed25519 A", "ssh-ed25519 B"]);
+  });
+
+  it("names them again when Settings is opened later, until they are dismissed", async () => {
+    const line = "Delete the deploy key “Writer: Studio” on GitHub";
+    ipc.gitKeysLeft.mockResolvedValue([{ line, page: null, public: "ssh-ed25519 A" }]);
+    render(<ServerSection />);
+    await flush();
+    expect(ipc.gitKeysLeft.mock.calls).toEqual([[[]]]);
+    expect(at("[data-server-keys-left]")!.textContent).toContain(line);
   });
 
   it("opens the gateway of a configured host from its row", async () => {
@@ -1577,12 +1659,6 @@ describe("server feature", () => {
     expect(ipc.gatewayConfigSet).toHaveBeenLastCalledWith("h1", { allowlist: ["@b:x"] });
     await click("[data-test=server-gateway-command-approvals] [role=switch]");
     expect(ipc.gatewayConfigSet).toHaveBeenLastCalledWith("h1", { commandApprovals: true });
-    const seconds = at("[data-test=server-gateway-approval-timeout] input") as HTMLInputElement;
-    setInput(seconds, "9999");
-    act(() => seconds.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
-    await flush();
-    // the bound of the gateway's own settings schema
-    expect(ipc.gatewayConfigSet).toHaveBeenLastCalledWith("h1", { approvalTimeout: 3600 });
     await click("[data-test=server-gateway-enabled] [role=switch]");
     expect(ipc.gatewayConfigSet).toHaveBeenLastCalledWith("h1", { enabled: false });
     // off, the status names nobody; the accounts still show
@@ -2089,6 +2165,35 @@ describe("server feature", () => {
     expect(at("[data-server-status=h1]")!.textContent).toBe("Connected");
   });
 
+  it("the row says what the agents' Python can do on the server, and why not more", async () => {
+    const less = "offline only: Docker hides /proc";
+    for (const [python, text] of [
+      ["online and offline", "Python: online and offline"],
+      [less, `Python: ${less}`],
+      [undefined, undefined], // a server of before
+    ]) {
+      await showHost({ python });
+      expect(at("[data-server-python=h1]")?.textContent).toBe(text);
+      act(() => root.render(<></>));
+    }
+  });
+
+  it("the row says how the server keeps its agents from its secrets", async () => {
+    const reachable = "confined (Landlock, secret store reachable: kernel older than 6.12)";
+    const keyAgent = "confined (Landlock, the secret store's key agent is reachable)";
+    for (const [confinement, text] of [
+      ["confined (bubblewrap)", "Agents: confined (bubblewrap)"],
+      [reachable, `Agents: ${reachable}`],
+      [keyAgent, `Agents: ${keyAgent}`],
+      ["not confined", "Agents: not confined"],
+      [undefined, undefined], // a server of before
+    ]) {
+      await showHost({ confinement });
+      expect(at("[data-server-confinement=h1]")?.textContent).toBe(text);
+      act(() => root.render(<></>));
+    }
+  });
+
   it("the row and Done say what keeps a server from working, the gravest first", async () => {
     const failed = { state: "failed", lastError: "the store is locked" };
     const cases: [Record<string, unknown>, string | undefined, string][] = [
@@ -2447,6 +2552,55 @@ describe("server feature", () => {
     });
   });
 
+  it("opens the MCP servers of a server from its row, for the agents it runs", async () => {
+    await showHost();
+    ipc.hostInfo.mockResolvedValue({
+      agents: [],
+      features: ["opencode"],
+      vault: "v",
+      version: "1",
+    });
+    await click("[data-server-mcp=h1]");
+    expect(at("[data-test=server-setup-step]")!.textContent).toBe("MCP servers");
+    expect(ipc.mcpRead.mock.calls).toEqual([
+      ["h1", "claude"],
+      ["h1", "opencode"],
+    ]);
+    expect(at("[data-test=server-mcp-claude]")!.textContent).toContain("No MCP servers.");
+  });
+
+  it("opens them when the pane asks for a server's sign-in, over no dialog that is open", async () => {
+    ipc.hostInfo.mockResolvedValue({ agents: [], features: [], vault: "v", version: "1" });
+    // asked for before the page is there
+    askForMcp("h1");
+    await showHost();
+    expect(at("[data-test=server-setup-step]")!.textContent).toBe("MCP servers");
+    expect(ipc.mcpRead.mock.calls).toEqual([["h1", "claude"]]);
+    expect(useAskedMcp.getState().hostId).toBeNull();
+    await act(async () => askForMcp("h1"));
+    expect(ipc.mcpRead).toHaveBeenCalledTimes(1);
+    await act(async () => askForMcp("another"));
+    expect(useAskedMcp.getState().hostId).toBeNull();
+  });
+
+  it("says in the MCP servers of a server that it did not answer, and asks again", async () => {
+    await showHost();
+    ipc.hostInfo.mockRejectedValue("The server did not answer.");
+    await click("[data-server-mcp=h1]");
+    const said = at("[data-test=server-mcp-info-error]")!;
+    expect(said.textContent).toContain("The server did not answer.");
+    expect(at("[data-test=server-mcp-opencode]")).toBeNull();
+    ipc.hostInfo.mockResolvedValue({
+      agents: [],
+      features: ["opencode"],
+      vault: "v",
+      version: "1",
+    });
+    await click("[data-test=server-mcp-info-error] button");
+    expect(at("[data-test=server-mcp-info-error]")).toBeNull();
+    expect(at("[data-test=server-mcp-opencode]")).not.toBeNull();
+  });
+
   describe("Secrets of a server", () => {
     const openSecrets = async (list: object[]) => {
       ipc.secretsList.mockResolvedValue(list);
@@ -2494,6 +2648,37 @@ describe("server feature", () => {
       await press("Set ASKED");
       expect(at("[data-server-secrets-error]")!.textContent).toBe("the server is away");
       expect(at('[aria-label="Set ASKED"]')!.textContent).toBe("Set…");
+    });
+
+    it("opens the window that sends secrets or imports a file there, one at a time", async () => {
+      for (const [id, label, opens] of [
+        ["send", "Send secrets…", ipc.secretsSendOpen],
+        ["import", "Import file…", ipc.secretsImportOpen],
+      ] as const) {
+        let opened: () => void = () => {};
+        opens.mockImplementationOnce(() => new Promise<void>((r) => (opened = r)));
+        await openSecrets([]);
+        const button = at(`[data-server-secrets-open=${id}]`) as HTMLButtonElement;
+        expect(button.textContent).toBe(label);
+        act(() => button.click());
+        expect(button.textContent).toBe("Opening…");
+        const all = [
+          ...container.querySelectorAll<HTMLButtonElement>("[data-server-secrets-open]"),
+        ];
+        expect(all.map((b) => b.disabled)).toEqual([true, true]);
+        act(() => all.forEach((b) => b.click()));
+        await act(async () => opened());
+        expect(opens.mock.calls).toEqual([["h1"]]);
+        expect(button.textContent).toBe(label);
+        // the window stored it
+        ipc.secretsList.mockResolvedValue([{ name: "SENT", set: true, waiting: false }]);
+        await act(async () => entryDone());
+        expect(row("SENT").textContent).toBe("SENTSetReplace…Remove");
+        opens.mockRejectedValueOnce("EINVAL: the server is away");
+        await click(`[data-server-secrets-open=${id}]`);
+        expect(at("[data-server-secrets-error]")!.textContent).toBe("the server is away");
+        act(() => root.render(<></>));
+      }
     });
 
     it("says an error in words, also of a login that was sent", async () => {
@@ -2571,40 +2756,27 @@ describe("server feature", () => {
       };
     };
     const sent = () => ipc.gatewayConfigSet.mock.calls.map((c) => c[1]);
-    const typeTimeout = async (value: string) => {
-      const field = at("[data-test=server-gateway-approval-timeout] input") as HTMLInputElement;
-      setInput(field, value);
-      act(() => field.dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
-      await flush();
-    };
     const APPROVALS = "[data-test=server-gateway-command-approvals] [role=switch]";
+    const DEFAULTS = "[data-test=server-gateway-save-defaults]";
+    const NO_DEFAULTS = { defaultProject: "", defaultAgent: "" };
 
-    it("a timeout typed while a switch saves is saved after it", async () => {
+    it("a setting changed while a switch saves is saved after it", async () => {
       await openGateway();
       const answer = holdSave();
       await click(APPROVALS);
       await click(APPROVALS);
-      await typeTimeout("600");
+      await click(DEFAULTS);
       expect(sent()).toEqual([{ commandApprovals: true }]);
       await answer();
-      expect(sent()).toEqual([{ commandApprovals: true }, { approvalTimeout: 600 }]);
+      expect(sent()).toEqual([{ commandApprovals: true }, NO_DEFAULTS]);
       expect(at(APPROVALS)!.getAttribute("aria-checked")).toBe("true");
-    });
-
-    it("the click that ends an edit of the timeout is not lost", async () => {
-      await openGateway();
-      const answer = holdSave();
-      await typeTimeout("600");
-      await click("[data-test=server-gateway-save-defaults]");
-      await answer();
-      expect(sent()).toEqual([{ approvalTimeout: 600 }, { defaultProject: "", defaultAgent: "" }]);
     });
 
     it("a save that failed still says so after the next one worked", async () => {
       await openGateway();
       const answer = holdSave();
       await click(APPROVALS);
-      await typeTimeout("600");
+      await click(DEFAULTS);
       await answer(new Error("the server is busy"));
       expect(sent()).toHaveLength(2);
       expect(at("[data-test=server-gateway-error]")!.textContent).toContain("the server is busy");
@@ -2614,7 +2786,7 @@ describe("server feature", () => {
       await openGateway({ allowlist: ["@a:x"] }, { ...IDLE, allowlist: ["@a:x"] });
       const answer = holdSave();
       const reads = () => ipc.gatewayConfigGet.mock.calls.length;
-      await typeTimeout("600");
+      await click(APPROVALS);
       await click('[aria-label="Remove @a:x"]');
       act(() => root.render(<></>));
       const before = reads();
@@ -2624,9 +2796,8 @@ describe("server feature", () => {
       expect(reads()).toBe(before);
       await answer();
       await flush();
-      expect(sent()).toEqual([{ approvalTimeout: 600 }, { allowlist: [] }]);
-      const field = at("[data-test=server-gateway-approval-timeout] input") as HTMLInputElement;
-      expect(field.value).toBe("600");
+      expect(sent()).toEqual([{ commandApprovals: true }, { allowlist: [] }]);
+      expect(at(APPROVALS)!.getAttribute("aria-checked")).toBe("true");
       // the account is gone from the settings this step works on
       await click(APPROVALS);
       expect((await ipc.gatewayConfigGet("h1")).allowlist).toEqual([]);

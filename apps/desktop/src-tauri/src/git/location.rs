@@ -4,9 +4,8 @@
 //!
 //! - **On the desktop** the repository is the vault's own: `<root>/.git`, with the device-local state
 //!   in `<root>/.writer/git`.
-//! - **A vault a headless host serves** ([`serve`]) is one the agent writes too, as another user of
-//!   the machine. Writer's repository of it is therefore not in it:
-//!   `<data dir>/git/<vault id>/.git`, in a folder only the host may enter, with the vault as its
+//! - **A vault a headless host serves** ([`serve`]) is one the agent writes too. Writer's repository of it is therefore not in it:
+//!   `<data dir>/git/<vault id>/.git`, in a folder its agents are kept from, with the vault as its
 //!   work tree (`core.worktree`) and the state beside it. Nothing the agent writes names a program, a
 //!   remote or a path for it.
 //! - **A folder that came to the host as a clone** has a `.git` of its own. It is read as data (no
@@ -308,14 +307,15 @@ impl Location {
     }
 
     /// Forgets the private repository and its state (a clone that failed), not that the vault is the
-    /// host's to version: a second try must not find another answer.
+    /// host's to version (a second try must not find another answer) nor how its remote is reached over
+    /// SSH.
     pub fn remove_private(&self) -> std::io::Result<()> {
         let Some(base) = self.private() else {
             return Ok(());
         };
         for entry in std::fs::read_dir(base)? {
             let entry = entry?;
-            if entry.file_name() != KIND_FILE {
+            if entry.file_name() != KIND_FILE && !super::ssh::is_file(&entry.file_name()) {
                 crate::open_folder::remove_tree(&entry.path())?;
             }
         }

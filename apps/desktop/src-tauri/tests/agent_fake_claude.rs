@@ -469,6 +469,7 @@ fn a_chat_searches_through_the_writer_mcp_server() {
         mcp: Some(&wiring),
         skills: &[],
         denied_skills: &[],
+        protected: &[],
         gated: false,
     })
     .unwrap();
@@ -581,6 +582,7 @@ fn a_pair_switched_off_in_agents_skills_is_refused_in_the_launch_argv_link_or_co
                 mcp: None,
                 skills: &[],
                 denied_skills: &set.denied,
+                protected: &[],
                 gated: false,
             })
             .unwrap();
@@ -665,6 +667,7 @@ fn a_native_skill_is_loaded_once_and_an_off_or_invalid_one_is_refused_in_the_lau
         mcp: None,
         skills: std::slice::from_ref(&user),
         denied_skills: &set.denied,
+        protected: &[],
         gated: false,
     })
     .unwrap();

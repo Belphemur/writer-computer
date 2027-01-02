@@ -277,6 +277,8 @@ pub fn help_text(control_room: bool) -> String {
             "!take — take this chat over from its owner device",
             "!archive — archive this chat and close the room",
             "!help — this list",
+            "",
+            "On a card: tap a reaction, or reply with its word.",
         ]
         .join("\n")
     }
@@ -308,117 +310,9 @@ pub fn unbound_help_text(has_control_room: bool) -> String {
     text
 }
 
-/// Parsed answers to one question card (SPEC §6.7): option numbers (`1 2` for multi-select) on
-/// a single question, or `<question><letter>` (`1a 2b`) when there are several questions.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum AnswerError {
-    Syntax,
-    OutOfRange,
-    NotAnOption,
-}
-
-/// Parse the user's answer text against `questions`, returning one `(question index, chosen option
-/// indices)` per answered question. A token is either:
-/// - digits: with one question, the 1-based option number (a multi-select answer repeats them);
-/// - `<q><letter>`: with several questions, the question number (1-based) and option letter
-///   (a=1, b=2, …).
-pub fn parse_answers(
-    questions: &[crate::agent::events::Question],
-    text: &str,
-) -> Result<Vec<(usize, Vec<usize>)>, AnswerError> {
-    let tokens: Vec<&str> = text.split_whitespace().collect();
-    if tokens.is_empty() {
-        return Err(AnswerError::Syntax);
-    }
-    let mut picks: Vec<(usize, Vec<usize>)> = Vec::new();
-    if questions.len() == 1 {
-        for tok in &tokens {
-            let digits: String = tok.chars().take_while(char::is_ascii_digit).collect();
-            if digits.is_empty() {
-                return Err(AnswerError::Syntax);
-            }
-            let rest: String = tok[digits.len()..].to_string();
-            let q = &questions[0];
-            if !rest.is_empty() {
-                return Err(AnswerError::Syntax);
-            }
-            let n: usize = digits.parse().map_err(|_| AnswerError::Syntax)?;
-            if n == 0 || n > q.options.len() {
-                return Err(AnswerError::OutOfRange);
-            }
-            let pick = &mut picks;
-            match pick.iter_mut().find(|(qi, _)| *qi == 0).map(|(_, v)| v) {
-                Some(v) => {
-                    if !q.multi_select {
-                        return Err(AnswerError::NotAnOption);
-                    }
-                    if v.contains(&(n - 1)) {
-                        return Err(AnswerError::NotAnOption);
-                    }
-                    v.push(n - 1);
-                }
-                None => picks.push((0, vec![n - 1])),
-            }
-        }
-    } else {
-        for tok in &tokens {
-            let digits: String = tok.chars().take_while(char::is_ascii_digit).collect();
-            let letters: String = tok[digits.len()..].to_string();
-            if digits.is_empty()
-                || letters.len() != 1
-                || !letters.chars().all(|c| c.is_ascii_alphabetic())
-            {
-                return Err(AnswerError::Syntax);
-            }
-            let qn: usize = digits.parse().map_err(|_| AnswerError::Syntax)?;
-            if qn == 0 || qn > questions.len() {
-                return Err(AnswerError::OutOfRange);
-            }
-            let q = &questions[qn - 1];
-            let letter = letters.chars().next().unwrap().to_ascii_lowercase();
-            let on = (letter as u8 - b'a') as usize + 1;
-            if on == 0 || on > q.options.len() {
-                return Err(AnswerError::OutOfRange);
-            }
-            match picks.iter_mut().find(|(qi, _)| *qi == qn - 1) {
-                Some((_, v)) => {
-                    if !q.multi_select || v.contains(&(on - 1)) {
-                        return Err(AnswerError::NotAnOption);
-                    }
-                    v.push(on - 1);
-                }
-                None => picks.push((qn - 1, vec![on - 1])),
-            }
-        }
-        // each question must be answered once
-        if picks.len() != questions.len() {
-            return Err(AnswerError::Syntax);
-        }
-        picks.sort_by_key(|(qi, _)| *qi);
-    }
-    Ok(picks)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::events::{Question, QuestionOption};
-
-    fn q(multi: bool, options: &[&str]) -> Question {
-        Question {
-            question: "Which?".into(),
-            header: "Pick".into(),
-            multi_select: multi,
-            options: options
-                .iter()
-                .map(|o| QuestionOption {
-                    label: (*o).into(),
-                    description: String::new(),
-                    preview: None,
-                })
-                .collect(),
-        }
-    }
 
     #[test]
     fn plain_text_is_not_a_command() {
@@ -577,35 +471,6 @@ mod tests {
         assert!(chat.contains("!archive"));
         assert!(chat.contains("!model"));
         assert!(!chat.contains("!new"));
-    }
-
-    #[test]
-    fn answers_parse_numbers_and_multi_select_tokens() {
-        let single = vec![q(false, &["One", "Two"])];
-        assert_eq!(parse_answers(&single, "1"), Ok(vec![(0, vec![0])]));
-        assert_eq!(parse_answers(&single, "2"), Ok(vec![(0, vec![1])]));
-        assert_eq!(parse_answers(&single, "3"), Err(AnswerError::OutOfRange));
-        assert_eq!(parse_answers(&single, "1b"), Err(AnswerError::Syntax));
-        assert_eq!(parse_answers(&single, "2z"), Err(AnswerError::Syntax));
-        assert_eq!(
-            parse_answers(&single, "free text"),
-            Err(AnswerError::Syntax)
-        );
-        assert_eq!(parse_answers(&single, "1 2"), Err(AnswerError::NotAnOption));
-
-        let multi = vec![q(true, &["A", "B", "C"])];
-        assert_eq!(parse_answers(&multi, "1b"), Err(AnswerError::Syntax));
-        assert_eq!(parse_answers(&multi, "1a 2b"), Err(AnswerError::Syntax));
-        assert_eq!(parse_answers(&multi, "1 2"), Ok(vec![(0, vec![0, 1])]));
-        assert_eq!(parse_answers(&multi, "1 3"), Ok(vec![(0, vec![0, 2])]));
-        assert_eq!(parse_answers(&multi, "1 1"), Err(AnswerError::NotAnOption));
-
-        let two = vec![q(false, &["A", "B"]), q(true, &["C", "D"])];
-        assert_eq!(
-            parse_answers(&two, "1a 2b"),
-            Ok(vec![(0, vec![0]), (1, vec![1])])
-        );
-        assert_eq!(parse_answers(&two, "1"), Err(AnswerError::Syntax));
-        assert_eq!(parse_answers(&two, "1c 2a"), Err(AnswerError::OutOfRange));
+        assert!(chat.contains("On a card") && !control.contains("On a card"));
     }
 }

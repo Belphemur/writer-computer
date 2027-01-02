@@ -1,12 +1,12 @@
 //! Gateway feature tests: the fake-transport end-to-end scenario (§6.3–§6.9) and the host
 //! control/lifecycle integration (ServeHost + Features, no network).
 
-use super::core::agent::AgentNotification;
-use super::core::render::{ApprovalOutcome, ChangeEntry};
-use super::core::test_support::{bare_host, sample_question, Harness};
+use super::core::agent::{AgentNotification, HostMessage};
+use super::core::render::ChangeEntry;
+use super::core::test_support::{ask, asks, bare_host, sample_question, wants, Harness, NO, YES};
 use super::core::transport::{ConnectionMode, MessageEvent};
+use crate::agent::cards::CardReply;
 use crate::agent::chat_store;
-use crate::agent::events::{PermissionDecision, QuestionAnswer};
 use crate::ipc::registry::Rpc;
 use std::sync::Arc;
 
@@ -74,6 +74,7 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
         encrypted: true,
         body: format!("/pair {code}"),
         sent_at: None,
+        reply_to: None,
     };
     h.transport.set_join_messages("!ctrl", vec![msg]);
     h.push(Harness::invite("!ctrl", ALICE, true), T + 3);
@@ -97,6 +98,7 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
             encrypted: true,
             body: "/new".into(),
             sent_at: None,
+            reply_to: None,
         }),
         T + 4,
     );
@@ -167,88 +169,65 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
         .any(|s| s.contains("Done.") && s.contains("Changed 1 note\n")));
     assert!(sent.iter().any(|s| s.contains("```diff")));
 
-    // §6.7 approvals: ✅ allows once, ❌ denies, timeout denies, too-long shell auto-denies.
+    // §6.7 approvals: ✅ allows once, ❌ denies, a long command is shown whole ahead of its card.
     h.notify(
         &chat_id,
-        AgentNotification::PermissionRequest {
-            request_id: "p1".into(),
-            tool: "Edit".into(),
-            input: serde_json::json!({"file_path": "a.md"}),
-            description: None,
-            shell: false,
-        },
+        ask(
+            "p1",
+            "Edit",
+            serde_json::json!({"file_path": "a.md"}),
+            false,
+        ),
         T + 12,
     );
     let card_event = h.transport.last_event_id().unwrap();
     h.push(Harness::reaction(&room, &card_event, "✅"), T + 13);
-    assert_eq!(
-        h.agent.permissions().last().unwrap().2,
-        PermissionDecision::Allow
-    );
+    assert_eq!(h.agent.answers().last().unwrap().2, YES);
     h.notify(
         &chat_id,
-        AgentNotification::PermissionRequest {
-            request_id: "p2".into(),
-            tool: "Bash".into(),
-            input: serde_json::json!({"command": "a".repeat(8001)}),
-            description: None,
-            shell: true,
-        },
+        ask(
+            "p2",
+            "Bash",
+            serde_json::json!({"command": "a".repeat(8001)}),
+            true,
+        ),
         T + 14,
     );
-    assert_eq!(
-        sent_in(&h, &room).last().unwrap(),
-        "Too long to approve from chat — run it on the desktop"
-    );
-    assert_eq!(
-        h.agent.permissions().last().unwrap().2,
-        PermissionDecision::Deny
-    );
+    let sent = sent_in(&h, &room);
+    let (card, lead) = sent.split_last().unwrap();
+    assert!(card.contains("The full request is above."), "{card}");
+    assert!(lead.last().unwrap().contains("aaaa"));
+    let card_event = h.transport.last_event_id().unwrap();
+    h.push(Harness::reaction(&room, &card_event, "❌"), T + 14);
+    assert_eq!(h.agent.answers().last().unwrap().2, NO);
     h.notify(
         &chat_id,
-        AgentNotification::PermissionRequest {
-            request_id: "p3".into(),
-            tool: "Edit".into(),
-            input: serde_json::json!({"file_path": "b.md"}),
-            description: None,
-            shell: false,
-        },
+        ask(
+            "p3",
+            "Edit",
+            serde_json::json!({"file_path": "b.md"}),
+            false,
+        ),
         T + 15,
     );
-    h.tick(T + 15 + h.engine.config().approval_timeout_ms());
-    assert_eq!(
-        h.agent.permissions().last().unwrap().2,
-        PermissionDecision::Deny
-    );
+    let card_event = h.transport.last_event_id().unwrap();
+    let answers = h.agent.answers().len();
+    h.tick(T + 15 + 24 * 60 * 60 * 1_000);
+    assert_eq!(h.agent.answers().len(), answers, "a card waits");
+    h.push(Harness::reaction(&room, &card_event, "❌"), T + 15);
+    assert_eq!(h.agent.answers().last().unwrap().2, NO);
 
     // questions: numbered options, numbered answer; secret requests name only.
-    h.notify(
-        &chat_id,
-        AgentNotification::QuestionRequest {
-            request_id: "q1".into(),
-            questions: vec![sample_question()],
-        },
-        T + 16,
-    );
+    h.notify(&chat_id, asks("q1", vec![sample_question()]), T + 16);
     let qcard = sent_in(&h, &room).last().unwrap().clone();
     assert!(qcard.contains("1. One") && qcard.contains("2. Two"));
     h.push(Harness::bound_message(&room, ALICE, "2"), T + 17);
     let answers = h.agent.answers();
-    let sent_answers: Vec<QuestionAnswer> = answers.last().unwrap().2.clone().unwrap();
-    assert_eq!(sent_answers[0].answers, vec!["Two"]);
-    h.notify(
-        &chat_id,
-        AgentNotification::SecretRequest {
-            request_id: "s1".into(),
-            names: vec!["github-token".into()],
-        },
-        T + 18,
-    );
-    assert_eq!(
-        sent_in(&h, &room).last().unwrap(),
-        "The agent needs github-token. Never send it here: open this chat on the desktop to \
-         enter it, or send !stop."
-    );
+    assert_eq!(answers.last().unwrap().2, CardReply::Picked(vec![vec![1]]));
+    h.notify(&chat_id, wants("s1", &["github-token"]), T + 18);
+    let card = sent_in(&h, &room).last().unwrap().clone();
+    assert!(card.starts_with("The agent needs github-token\n"), "{card}");
+    assert!(card.contains("Never send it here."), "{card}");
 
     // §6.9 archive: Archived. + leave + archived_rooms; /open unarchives with a new room.
     h.push(Harness::bound_message(&room, ALICE, "/archive"), T + 19);
@@ -288,55 +267,6 @@ fn fake_transport_end_to_end_scenario_covers_sections_6_3_to_6_9() {
 }
 
 #[test]
-fn a_secret_request_carries_its_chats_canonical_project() {
-    use super::core::test_support::pair_alice;
-    let mut h = Harness::configured();
-    let _ = pair_alice(&mut h, 1_000);
-    h.make_project("Projects/Alpha", "Alpha");
-    h.push(Harness::bound_message("!ctrl", ALICE, "/new Alpha"), 1_002);
-    let chat_id = h.agent.opened().last().unwrap().chat_id.clone();
-    h.notify(
-        &chat_id,
-        AgentNotification::SecretRequest {
-            request_id: "s1".into(),
-            names: vec!["GITHUB_TOKEN".into()],
-        },
-        1_003,
-    );
-    let expected = h
-        .root
-        .join("Projects/Alpha")
-        .canonicalize()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    assert_eq!(
-        h.engine.pending_secret_targets("GITHUB_TOKEN"),
-        vec![(chat_id.clone(), "s1".to_string(), Some(expected))]
-    );
-    assert!(h.engine.pending_secret_targets("OTHER_TOKEN").is_empty());
-    // a vault-root chat resolves to the canonical vault root
-    h.push(Harness::bound_message("!ctrl", ALICE, "/new"), 1_004);
-    let root_chat = h.agent.opened().last().unwrap().chat_id.clone();
-    h.notify(
-        &root_chat,
-        AgentNotification::SecretRequest {
-            request_id: "s2".into(),
-            names: vec!["API_KEY".into()],
-        },
-        1_005,
-    );
-    assert_eq!(
-        h.engine.pending_secret_targets("API_KEY"),
-        vec![(
-            root_chat.clone(),
-            "s2".to_string(),
-            Some(h.root.to_string_lossy().into_owned())
-        )]
-    );
-}
-
-#[test]
 fn an_invited_room_whose_joined_encryption_is_missing_never_pairs() {
     let mut h = Harness::configured();
     h.login();
@@ -351,6 +281,7 @@ fn an_invited_room_whose_joined_encryption_is_missing_never_pairs() {
         encrypted: true,
         body: format!("/pair {code}"),
         sent_at: None,
+        reply_to: None,
     };
     h.transport.set_join_messages("!unenc", vec![msg]);
     // the stripped invite claims encryption, but the joined room reports NotEncrypted
@@ -493,6 +424,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     transport.set_join_messages("!ctrl", vec![pair_msg]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -556,7 +488,9 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     // a message sent while the first turn runs must not call record_send (which clears the
     // in-flight assistant events): it is queued and placed on its `message-received` receipt
     // (the accepted-send table resolves the receipt), keeping the transcript in order
-    host_agent.send(&chat_id, "alpha-one [fake:slow]").unwrap();
+    host_agent
+        .send(&chat_id, HostMessage::text("alpha-one [fake:slow]"))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if writer
@@ -571,7 +505,9 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         );
         std::thread::sleep(Duration::from_millis(10));
     }
-    host_agent.send(&chat_id, "bravo-two").unwrap();
+    host_agent
+        .send(&chat_id, HostMessage::text("bravo-two"))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         text = chat_store::load(&root, &chat_id)
@@ -741,7 +677,9 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     // forget the fake CLI's saved session for this chat: `--resume` now answers with the result
     // error, and the runner replaces it with a fresh session id + replay seed
     let _ = std::fs::remove_file(fake_home.join(format!("{chat_id}.json")));
-    host_agent2.send(&chat_id, "again").unwrap();
+    host_agent2
+        .send(&chat_id, HostMessage::text("again"))
+        .unwrap();
     let spawn_argv = |raw: &str| -> Vec<Vec<String>> {
         raw.lines()
             .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
@@ -781,7 +719,9 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
         std::thread::sleep(Duration::from_millis(50));
     };
     // the new session's first message is seeded from the chat note
-    host_agent2.send(&chat_id, "after-replace").unwrap();
+    host_agent2
+        .send(&chat_id, HostMessage::text("after-replace"))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let note = chat_store::load(&root, &chat_id)
@@ -803,7 +743,9 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
     assert_ne!(new_session, chat_id);
     // a send whose session turns terminal between the busy check and `queue_line` falls back
     // to the idle path (restart + send) instead of failing the user's message
-    host_agent2.send(&chat_id, "race-slow [fake:slow]").unwrap();
+    host_agent2
+        .send(&chat_id, HostMessage::text("race-slow [fake:slow]"))
+        .unwrap();
     let sessions2 = Arc::clone(host_agent2.running().unwrap().sessions());
     let deadline = Instant::now() + Duration::from_secs(30);
     while !sessions2.by_chat(&chat_id).is_some_and(|s| s.is_working()) {
@@ -823,7 +765,7 @@ fn host_agent_persists_turns_to_the_chat_note_and_resumes_the_session() {
             let _ = closer.close(crate::serve::SERVE_LABEL, &chat_for_hook);
         })));
     host_agent2
-        .send(&chat_id, "after-terminal-race")
+        .send(&chat_id, HostMessage::text("after-terminal-race"))
         .expect("the terminal race falls back to the idle send");
     host_agent2.running().unwrap().set_queue_hook(None);
     let queued = queued_state.lock().take().expect("the message was queued");
@@ -1014,7 +956,9 @@ fn chat_read_flushes_the_debounced_host_note_writer_before_loading() {
         },
         sink,
     );
-    host_agent.send(&chat_id, "hello").unwrap();
+    host_agent
+        .send(&chat_id, HostMessage::text("hello"))
+        .unwrap();
     // wait for the turn's finish notification: at this instant the writer slot is dirty and the
     // note on disk still lacks the reply
     let deadline = Instant::now() + Duration::from_secs(30);
@@ -1217,7 +1161,9 @@ fn ownership_take_flushes_the_debounced_host_note_writer_before_loading() {
         },
         sink,
     );
-    host_agent.send(&chat_id, "hello").unwrap();
+    host_agent
+        .send(&chat_id, HostMessage::text("hello"))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         match rx.recv_timeout(Duration::from_millis(100)) {
@@ -1330,7 +1276,9 @@ fn a_cancelled_ownership_take_leaves_owner_epoch_and_session_unchanged() {
         },
         sink,
     );
-    host_agent.send(&chat_id, "hello").unwrap();
+    host_agent
+        .send(&chat_id, HostMessage::text("hello"))
+        .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let note = chat_store::load(&root, &chat_id)
@@ -1464,15 +1412,6 @@ fn a_cancelled_ownership_take_leaves_owner_epoch_and_session_unchanged() {
 #[test]
 fn card_helpers_and_unknown_commands_are_scoped() {
     use super::core::test_support::pair_alice;
-    assert!(matches!(
-        super::core::render::approval_card(
-            "Edit",
-            None,
-            &serde_json::json!({"file_path": "a.md"}),
-            false
-        ),
-        ApprovalOutcome::Card(_)
-    ));
     // an unknown command gets the help in the control room and one line in a chat room (no echo)
     let mut h = Harness::configured();
     let _ = pair_alice(&mut h, 1_000);
@@ -1531,7 +1470,6 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     .unwrap()
     .unwrap();
     assert_eq!(get["enabled"], false);
-    assert_eq!(get["approvalTimeout"], 300);
     let status = crate::features::control_call(
         &host,
         "gateway.status",
@@ -1583,8 +1521,7 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
             "homeserver": "https://m.example",
             "botUser": "@bot:m.example",
             "allowlist": ["@alice:m.example"],
-            "commandApprovals": true,
-            "approvalTimeout": 90
+            "commandApprovals": true
         })),
     )
     .unwrap()
@@ -1592,13 +1529,14 @@ fn serve_host_control_commands_configure_enable_and_stop_the_gateway() {
     assert_eq!(set["enabled"], true);
     assert_eq!(set["homeserver"], "https://m.example");
     assert_eq!(set["allowlist"], serde_json::json!(["@alice:m.example"]));
-    assert_eq!(set["approvalTimeout"], 90);
     assert!(crate::features::is_live_host(&host, "gateway"));
     if let Some(rt) = super::runtime(&host) {
         let inner = rt.inner.lock();
         assert_eq!(inner.init_error, None, "engine init failed");
         assert!(inner.engine.is_some(), "engine missing");
         assert_eq!(inner.root.as_deref(), Some(root.as_path()));
+        let points = crate::features::Host::points(&host).unwrap();
+        assert!(points.extended_by("git.sync-attention", "gateway"));
         assert!(
             !crate::features::host_chats(&crate::features::Host::features(&host).unwrap())
                 .expect("the host's agent")
@@ -1893,6 +1831,7 @@ fn control_calls_answer_while_sync_is_blocked_on_the_transport() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue,
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(super::now_ms),
         worker_starts: std::sync::atomic::AtomicU64::new(0),
@@ -2071,6 +2010,7 @@ fn a_failed_login_settings_write_answers_an_error_and_rolls_back_everything() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue,
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(super::now_ms),
         worker_starts: std::sync::atomic::AtomicU64::new(0),
@@ -2187,6 +2127,7 @@ fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     transport.set_join_messages("!ctrl", vec![pair_msg]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -2211,6 +2152,7 @@ fn the_watcher_reconcile_flag_deletes_a_bound_chat_on_the_next_worker_pass() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue,
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(super::now_ms),
         worker_starts: std::sync::atomic::AtomicU64::new(0),
@@ -2318,6 +2260,7 @@ fn chat_action_archive_triggers_the_gateway_reconcile_without_the_fallback_tick(
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     transport.set_join_messages("!ctrl", vec![pair_msg]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -2459,6 +2402,7 @@ fn watcher_changes_reconcile_only_chat_notes_not_written_by_the_gateway() {
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     transport.set_join_messages("!ctrl", vec![pair_msg]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -2478,6 +2422,7 @@ fn watcher_changes_reconcile_only_chat_notes_not_written_by_the_gateway() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue,
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(|| 100),
         worker_starts: std::sync::atomic::AtomicU64::new(0),
@@ -2528,36 +2473,20 @@ fn watcher_changes_reconcile_only_chat_notes_not_written_by_the_gateway() {
 
 // ---- the gateway boundary (SPECs/server-mode-spec.md §6.1, §8) -------------------------------
 
-/// The production part of a file: everything before its `#[cfg(test)] mod`.
-fn gateway_production(text: &str) -> &str {
-    ["#[cfg(test)]\nmod ", "#[cfg(test)]\npub(crate) mod "]
-        .iter()
-        .filter_map(|m| text.find(m))
-        .min()
-        .map_or(text, |i| &text[..i])
-}
-
-/// Scan `(relative path, source)` pairs: only `rust/matrix/` may name `matrix_sdk`/`matrix-sdk`,
-/// and `rust/core/` names neither `tauri::`/`AppHandle` nor `matrix_sdk`.
-fn gateway_boundary_violations(files: &[(String, String)]) -> Vec<String> {
+/// What of this live code (`path_inventory_tests::live_code`) names what is not its own: only the adapter
+/// names the Matrix SDK's crates, in the whole app, and the gateway's core names nothing of Tauri.
+fn gateway_boundary_violations<'a>(
+    code: impl IntoIterator<Item = (&'a str, &'a str)>,
+) -> Vec<String> {
     let mut out = Vec::new();
-    for (path, raw) in files {
-        let name = path.rsplit('/').next().unwrap_or(path);
-        if name == "tests.rs" || name == "test_support.rs" || name.ends_with("_tests.rs") {
-            continue;
+    for (path, text) in code {
+        // the log filter names the SDK's target, as a text
+        let names_sdk = text.replace("\"matrix_sdk\"", "").contains("matrix_sdk");
+        if names_sdk && !path.starts_with("features/gateway/rust/matrix/") {
+            out.push(format!("{path}: matrix_sdk outside rust/matrix/"));
         }
-        let text: String = gateway_production(raw)
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let is_matrix = path.contains("/matrix/") || path.starts_with("matrix/");
-        let is_core = path.contains("/core/") || path.starts_with("core/");
-        if !is_matrix && (text.contains("matrix_sdk") || text.contains("matrix-sdk")) {
-            out.push(format!("{path}: matrix-sdk outside rust/matrix/"));
-        }
-        if is_core {
-            for bad in ["tauri::", "AppHandle", "matrix_sdk"] {
+        if path.starts_with("features/gateway/rust/core/") {
+            for bad in ["tauri::", "AppHandle"] {
                 if text.contains(bad) {
                     out.push(format!("{path}: {bad} in rust/core/"));
                 }
@@ -2567,71 +2496,28 @@ fn gateway_boundary_violations(files: &[(String, String)]) -> Vec<String> {
     out
 }
 
-fn gateway_rust_files(
-    dir: &std::path::Path,
-    base: &std::path::Path,
-    out: &mut Vec<(String, String)>,
-) {
-    for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            gateway_rust_files(&path, base, out);
-        } else if path.extension().is_some_and(|x| x == "rs") {
-            let rel = path
-                .strip_prefix(base)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            let text = std::fs::read_to_string(&path).unwrap_or_default();
-            out.push((rel, text));
-        }
-    }
-}
-
 #[test]
 fn only_the_matrix_adapter_imports_matrix_sdk_and_the_core_is_tauri_free() {
-    let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../features/gateway");
-    let mut files = Vec::new();
-    gateway_rust_files(&base, &base, &mut files);
-    assert!(files.len() >= 15, "scanned {} gateway files", files.len());
-    let violations = gateway_boundary_violations(&files);
-    assert!(
-        violations.is_empty(),
-        "gateway boundary broken: {violations:#?}"
-    );
-    // non-vacuity: the same scan catches a matrix_sdk import in core and a Tauri type in core,
-    // and accepts the same import under matrix/
-    let sample = vec![
-        (
-            "rust/core/bad.rs".to_string(),
-            "use matrix_sdk::Client;".to_string(),
-        ),
-        (
-            "rust/core/tauri.rs".to_string(),
-            "use tauri::AppHandle;".to_string(),
-        ),
-        (
-            "rust/matrix/ok.rs".to_string(),
-            "use matrix_sdk::Client;".to_string(),
-        ),
-    ];
-    let found = gateway_boundary_violations(&sample);
-    assert!(found.len() >= 2, "{found:#?}");
-    assert!(found.iter().any(|v| v.contains("rust/core/bad.rs")));
-    assert!(found.iter().any(|v| v.contains("rust/core/tauri.rs")));
-    assert!(!found.iter().any(|v| v.contains("rust/matrix/ok.rs")));
-    // test-only sections are stripped before the scan; a production filename proves the sample
-    // passes through stripping, never through the test-file name skip
-    let test_only = vec![(
-        "rust/core/embedded.rs".to_string(),
-        "#[cfg(test)]\nmod tests { use matrix_sdk::Client; }".to_string(),
-    )];
-    assert!(gateway_boundary_violations(&test_only).is_empty());
-    let unstripped = vec![(
-        "rust/core/embedded.rs".to_string(),
-        "use matrix_sdk::Client;".to_string(),
-    )];
-    assert!(!gateway_boundary_violations(&unstripped).is_empty());
+    let code = crate::path_inventory_tests::live_code();
+    let under = |part: &str| code.keys().filter(|path| path.contains(part)).count();
+    assert!(under("gateway/rust/core/") >= 10 && under("gateway/rust/matrix/") >= 4);
+    let found = gateway_boundary_violations(code.iter().map(|(p, t)| (p.as_str(), t.as_str())));
+    assert!(found.is_empty(), "gateway boundary broken: {found:#?}");
+    // what the rule refuses, and what it takes
+    let refused = |path, text| !gateway_boundary_violations([(path, text)]).is_empty();
+    for sdk in [
+        "use matrix_sdk::Client;",
+        "use matrix_sdk_base::crypto::AttachmentDecryptor;",
+    ] {
+        assert!(refused("features/gateway/rust/core/bad.rs", sdk));
+        assert!(refused("features/gateway/rust/host.rs", sdk));
+        assert!(refused("serve/bad.rs", sdk));
+        assert!(!refused("features/gateway/rust/matrix/ok.rs", sdk));
+    }
+    assert!(!refused("logging.rs", "[\"matrix_sdk\", \"ruma\"]"));
+    let tauri = "use tauri::AppHandle;";
+    assert!(refused("features/gateway/rust/core/bad.rs", tauri));
+    assert!(!refused("features/gateway/rust/mod.rs", tauri));
 }
 
 #[test]
@@ -2740,6 +2626,74 @@ fn host_agent_settings_default_to_the_agent_schema_and_list_live_backends() {
     let _ = root;
 }
 
+/// A desktop has the card while the user taps in the room, and its answer fails: the room is told
+/// that the card is busy, not that it is over, and can answer it then.
+#[test]
+fn a_tap_during_another_places_answer_finds_the_card_open_again() {
+    use super::core::agent::{AgentPort, NotAnswered};
+    use crate::agent::cards::{CardChoice, CardClaim, CardPlace, CardReply};
+    use crate::agent::events::{AgentEvent, PermissionResolution};
+    use crate::features::host::Host;
+    use std::collections::BTreeSet;
+
+    let _g = crate::device::lock_globals();
+    let data = tempfile::tempdir().unwrap();
+    let vault = tempfile::tempdir().unwrap();
+    let root = vault.path().canonicalize().unwrap();
+    let host = bare_host(data.path(), &root);
+    let agent = super::host_agent::HostAgent::new(host.clone_host(), host.points().unwrap());
+    let sessions = std::sync::Arc::clone(agent.running().expect("the agent is on").sessions());
+    let session = crate::agent::transport_tests::open_test_session(
+        &sessions,
+        crate::serve::SERVE_LABEL,
+        "chat",
+        &root,
+        Arc::new(|_| {}),
+    );
+    session.log.push(AgentEvent::PermissionRequest {
+        request_id: "p".into(),
+        tool_call_id: None,
+        tool: "Edit".into(),
+        display_name: None,
+        input: serde_json::json!({"file_path": "a.md"}),
+        description: None,
+        decision_reason: None,
+        suggestions: Vec::new(),
+        by: None,
+        foreign: false,
+    });
+    let waiting = |shown: &[(&str, &str)]| {
+        let shown: BTreeSet<_> = shown
+            .iter()
+            .map(|(c, k)| (c.to_string(), k.to_string()))
+            .collect();
+        agent.waiting_cards(&shown).len()
+    };
+    assert_eq!(waiting(&[]), 1);
+    assert_eq!(waiting(&[("chat", "p")]), 0, "its room has it");
+    let yes = CardReply::Chose(CardChoice::Yes);
+    let desk = CardPlace::Device {
+        name: "Desk".into(),
+    };
+    let claim = CardClaim::take(Arc::clone(&session.log), "p", desk).unwrap();
+    assert_eq!(agent.answer_card("chat", "p", &yes), Err(NotAnswered::Busy));
+    drop(claim);
+    // (this session has no program to take it: that it was tried is what counts)
+    assert_eq!(
+        agent.answer_card("chat", "p", &yes),
+        Err(NotAnswered::Waits)
+    );
+    session.log.push(AgentEvent::PermissionResolved {
+        request_id: "p".into(),
+        resolution: PermissionResolution::Denied,
+    });
+    assert_eq!(
+        agent.answer_card("chat", "p", &yes),
+        Err(NotAnswered::Closed)
+    );
+    assert_eq!(waiting(&[]), 0);
+}
+
 #[test]
 fn host_agent_writer_tools_run_through_the_host_app_link() {
     use super::core::agent::{AgentOpen, AgentPort};
@@ -2815,7 +2769,7 @@ fn host_agent_writer_tools_run_through_the_host_app_link() {
         Arc::new(|_| {}),
     );
     host_agent
-        .send(&chat_id, "go [fake:in-process-call]")
+        .send(&chat_id, HostMessage::text("go [fake:in-process-call]"))
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut text = String::new();
@@ -2934,9 +2888,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     use super::core::agent::AgentNotification;
     use super::core::config::GatewayConfig;
     use super::core::engine::Engine;
-    use super::core::test_support::{
-        sample_question, BlockedOp, FakeAgent, FakeTransport, Harness as FakeHarness,
-    };
+    use super::core::test_support::{BlockedOp, FakeAgent, FakeTransport, Harness as FakeHarness};
     use super::core::transport::{GatewayTransport, LoginRequest};
     use super::{GatewayRuntime, RuntimeInner};
     use crate::control::protocol::{ControlArgs, LoginArgs, SecretWire};
@@ -3075,6 +3027,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
         encrypted: true,
         body: format!("/pair {}", issued.code),
         sent_at: None,
+        reply_to: None,
     };
     transport.set_join_messages("!ctrl", vec![pair]);
     engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
@@ -3095,6 +3048,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue: Arc::clone(&queue),
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: {
             let c = Arc::clone(&clock_val);
@@ -3116,13 +3070,9 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     // send_message parked: status/config.set and verification/login still answer
     clock_val.store(1_000, std::sync::atomic::Ordering::SeqCst);
     let gate = transport.block_op(BlockedOp::SendMessage);
-    queue.lock().push_back((
-        chat_id.clone(),
-        AgentNotification::QuestionRequest {
-            request_id: "q-parked".into(),
-            questions: vec![sample_question()],
-        },
-    ));
+    queue
+        .lock()
+        .push_back((chat_id.clone(), asks("q-parked", vec![sample_question()])));
     let (rt2, eng2) = (Arc::clone(&rt), Arc::clone(&engine));
     let worker = std::thread::spawn(move || rt2.sync_pass(&eng2, 1_000));
     gate.wait_entered();
@@ -3156,28 +3106,49 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     gate.release();
     worker.join().unwrap();
 
-    // edit_message parked: a permission card times out and its edit parks
-    queue.lock().push_back((
-        chat_id.clone(),
-        AgentNotification::PermissionRequest {
-            request_id: "p-edit".into(),
-            tool: "Edit".into(),
-            input: serde_json::json!({"file_path": "a.md"}),
-            description: None,
-            shell: false,
-        },
-    ));
+    // edit_message parked: the user answers a permission card and its edit parks
+    agent.notify(
+        &chat_id,
+        ask(
+            "p-edit",
+            "Edit",
+            serde_json::json!({"file_path": "a.md"}),
+            false,
+        ),
+    );
     clock_val.store(3_000, std::sync::atomic::Ordering::SeqCst);
     rt.sync_pass(&engine, 3_000);
-    let timeout = engine.lock().config().approval_timeout_ms();
-    clock_val.store(3_000 + timeout + 1, std::sync::atomic::Ordering::SeqCst);
+    let card = transport.last_event_id().unwrap();
+    transport.queue_event(FakeHarness::reaction(&room, &card, "✅"));
+    // the answer runs in this pass; the event that closes the card waits for the next
+    rt.sync_pass(&engine, 3_001);
+    assert_eq!(agent.answers().len(), 1);
     let gate = transport.block_op(BlockedOp::EditMessage);
     let (rt2, eng2) = (Arc::clone(&rt), Arc::clone(&engine));
-    let worker = std::thread::spawn(move || rt2.sync_pass(&eng2, 3_000 + timeout + 1));
+    let worker = std::thread::spawn(move || rt2.sync_pass(&eng2, 3_002));
     gate.wait_entered();
     assert_control_answers(&rt, &host);
     gate.release();
     worker.join().unwrap();
+
+    // send_reaction parked: a card's reactions go up
+    agent.notify(
+        &chat_id,
+        ask(
+            "p-react",
+            "Edit",
+            serde_json::json!({"file_path": "b.md"}),
+            false,
+        ),
+    );
+    let gate = transport.block_op(BlockedOp::SendReaction);
+    let (rt2, eng2) = (Arc::clone(&rt), Arc::clone(&engine));
+    let worker = std::thread::spawn(move || rt2.sync_pass(&eng2, 3_003));
+    gate.wait_entered();
+    assert_control_answers(&rt, &host);
+    gate.release();
+    worker.join().unwrap();
+    let card = transport.last_event_id().unwrap();
 
     // changes_excerpt runs outside the engine lock: status/config.set answer while it parks
     queue.lock().push_back((
@@ -3219,19 +3190,7 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     assert!(agent.excerpt_calls().contains(&"t-park".to_string()));
 
     // one pump drains FIFO: a parked delivery keeps a later action from running first
-    {
-        let mut eng = engine.lock();
-        eng.on_agent_notification(
-            &chat_id,
-            AgentNotification::SecretRequest {
-                request_id: "s-pump".into(),
-                names: vec!["GITHUB_TOKEN".into()],
-            },
-            360_000,
-        );
-    }
-    rt.sync_pass(&engine, 360_000);
-    assert!(agent.secret_rows().is_empty());
+    let answered = agent.answers().len();
     engine.lock().handle_transport_event(
         FakeHarness::bound_message("!ctrl", ALICE, "/chats"),
         360_001,
@@ -3241,16 +3200,21 @@ fn every_transport_op_runs_outside_the_engine_lock() {
     let worker = std::thread::spawn(move || rt2.pump(&eng2, 360_001));
     gate.wait_entered();
     let rt3 = Arc::clone(&rt);
-    let caller = std::thread::spawn(move || rt3.answer_secret("GITHUB_TOKEN"));
+    engine
+        .lock()
+        .handle_transport_event(FakeHarness::reaction(&room, &card, "❌"), 360_002);
+    let eng3 = Arc::clone(&engine);
+    let caller = std::thread::spawn(move || rt3.pump(&eng3, 360_002));
     std::thread::sleep(Duration::from_millis(100));
-    assert!(
-        agent.secret_rows().is_empty(),
+    assert_eq!(
+        agent.answers().len(),
+        answered,
         "a later action ran while the queued delivery was parked"
     );
     gate.release();
     worker.join().unwrap();
-    assert!(caller.join().unwrap());
-    assert_eq!(agent.secret_rows().len(), 1);
+    caller.join().unwrap();
+    assert_eq!(agent.answers().len(), answered + 1);
 
     // leave_room parked: archiving posts "Archived." then parks on the leave
     clock_val.store(400_000, std::sync::atomic::Ordering::SeqCst);
@@ -3515,159 +3479,6 @@ fn a_corrupt_gateway_state_surfaces_the_init_error_and_clears_on_rebuild() {
 }
 
 #[test]
-fn a_permission_card_uses_the_post_sync_clock() {
-    use super::core::agent::AgentNotification;
-    use super::core::config::GatewayConfig;
-    use super::core::engine::Engine;
-    use super::core::test_support::{FakeAgent, FakeTransport, Harness as FakeHarness};
-    use super::core::transport::LoginRequest;
-    use super::{GatewayRuntime, RuntimeInner};
-    use crate::features::host::Host;
-    use crate::features::scope::Spawner;
-    use parking_lot::Mutex;
-    use std::collections::VecDeque;
-    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-
-    let _g = crate::device::lock_globals();
-    let data = tempfile::tempdir().unwrap();
-    let vault = tempfile::tempdir().unwrap();
-    let root = vault.path().canonicalize().unwrap();
-    let host = bare_host(data.path(), &root);
-    let transport = Arc::new(FakeTransport::new());
-    let agent = Arc::new(FakeAgent::new());
-    let queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>> =
-        Arc::new(Mutex::new(VecDeque::new()));
-    let q2 = Arc::clone(&queue);
-    let notify = Arc::new(move |chat: String, n: AgentNotification| {
-        q2.lock().push_back((chat, n));
-    });
-    let on_write: Arc<dyn Fn(&std::path::Path) + Send + Sync> = Arc::new(|_| {});
-    let mut engine = Engine::new(
-        GatewayConfig {
-            homeserver: "https://m.example".into(),
-            bot_user: "@bot:m.example".into(),
-            approval_timeout_secs: 10,
-            ..Default::default()
-        },
-        data.path(),
-        root.clone(),
-        crate::serve::SERVE_LABEL.to_string(),
-        "host-device-1".into(),
-        transport.clone(),
-        agent.clone(),
-        None,
-        on_write,
-        notify,
-    )
-    .unwrap();
-    engine
-        .login(
-            LoginRequest {
-                homeserver: "https://m.example".into(),
-                user: "@bot:m.example".into(),
-                password: Some("pw".into()),
-                access_token: None,
-            },
-            1,
-        )
-        .unwrap();
-    // pair Alice and create a chat
-    let issued = engine.issue_pairing_code(2).unwrap();
-    transport.set_join_messages(
-        "!ctrl",
-        vec![MessageEvent {
-            room_id: "!ctrl".into(),
-            event_id: "$pair".into(),
-            sender: ALICE.into(),
-            sender_device: Some("PHONE".into()),
-            sender_key: Some("key-PHONE".into()),
-            device_verified: false,
-            encrypted: true,
-            body: format!("/pair {}", issued.code),
-            sent_at: None,
-        }],
-    );
-    engine.handle_transport_event(FakeHarness::invite("!ctrl", ALICE, true), 3);
-    engine.pump_local(3);
-    engine.handle_transport_event(FakeHarness::bound_message("!ctrl", ALICE, "/new"), 4);
-    engine.pump_local(4);
-    let chat_id = engine
-        .state()
-        .chats
-        .keys()
-        .next()
-        .cloned()
-        .expect("chat created");
-    let engine = Arc::new(Mutex::new(engine));
-    let clock_val = Arc::new(AtomicU64::new(1_000));
-    let clock_for_rt = Arc::clone(&clock_val);
-    let rt = Arc::new(GatewayRuntime {
-        host: host.clone_host(),
-        spawner: Spawner::detached(),
-        pump_lock: Mutex::new(()),
-        cancelled: AtomicBool::new(false),
-        login_lock: Mutex::new(()),
-        queue: Arc::clone(&queue),
-        reconcile_pending: AtomicBool::new(false),
-        clock: Arc::new(move || clock_for_rt.load(Ordering::SeqCst)),
-        worker_starts: AtomicU64::new(0),
-        inner: Mutex::new(RuntimeInner {
-            label: crate::serve::SERVE_LABEL.to_string(),
-            root: Some(root.clone()),
-            engine: Some(Arc::clone(&engine)),
-            host_agent: None,
-            worker_running: false,
-            worker_generation: 0,
-            stopped: true,
-            init_error: None,
-        }),
-    });
-    // sync_once advances the fake clock 20 s past the 10 s approval timeout
-    transport.set_sync_hook({
-        let clock = Arc::clone(&clock_val);
-        Arc::new(move || clock.store(30_000, Ordering::SeqCst))
-    });
-    queue.lock().push_back((
-        chat_id.clone(),
-        AgentNotification::PermissionRequest {
-            request_id: "p-fresh".into(),
-            tool: "Edit".into(),
-            input: serde_json::json!({"file_path": "a.md"}),
-            description: None,
-            shell: false,
-        },
-    ));
-    rt.sync_pass(&engine, 1_000);
-    // expires_at is 30_000 + 10_000, never the pre-sync 1_000 + 10_000
-    {
-        let mut e = engine.lock();
-        e.tick(30_001);
-        e.pump_local(30_001);
-    }
-    assert!(
-        agent.permissions().is_empty(),
-        "the card must not be expired by the stale pre-sync time"
-    );
-    {
-        let mut e = engine.lock();
-        e.tick(40_000);
-        e.pump_local(40_000);
-    }
-    assert!(agent
-        .permissions()
-        .iter()
-        .any(|(c, r, d)| c == &chat_id && r == "p-fresh" && *d == PermissionDecision::Deny));
-    let until = std::time::Instant::now() + crate::close::CLOSE_TOTAL;
-    crate::workspace::close_host(
-        &host,
-        crate::serve::SERVE_LABEL,
-        &root,
-        crate::close::Limit::until(until),
-    );
-    crate::features::lifecycle::exit_until(&host, until);
-}
-
-#[test]
 fn a_leaving_worker_never_clears_a_replacement_worker() {
     use super::core::config::GatewayConfig;
     use super::core::engine::Engine;
@@ -3733,6 +3544,7 @@ fn a_leaving_worker_never_clears_a_replacement_worker() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue,
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(|| 1_000),
         worker_starts: AtomicU64::new(0),
@@ -3797,6 +3609,7 @@ fn gateway_counters_log_counts_only_without_text_or_ids() {
                 encrypted: true,
                 body: "SENTINEL-TEXT-XYZ".into(),
                 sent_at: None,
+                reply_to: None,
             }),
             1_002,
         );
@@ -3819,6 +3632,7 @@ fn gateway_counters_log_counts_only_without_text_or_ids() {
                 encrypted: true,
                 body: format!("/pair {wrong}"),
                 sent_at: None,
+                reply_to: None,
             }],
         );
         h.push(Harness::invite("!wrong-room-xyz", BOB, true), 1_004);
@@ -3962,6 +3776,7 @@ fn a_stopped_runtime_drains_no_more_actions_and_a_second_login_is_bounded() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue: Arc::new(Mutex::new(VecDeque::new())),
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(super::now_ms),
         worker_starts: std::sync::atomic::AtomicU64::new(0),
@@ -4078,6 +3893,7 @@ fn a_notification_restarts_a_stopped_gateway_worker_and_is_handled() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue: Arc::clone(&queue),
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(super::now_ms),
         worker_starts: std::sync::atomic::AtomicU64::new(0),
@@ -4223,6 +4039,7 @@ fn replacing_a_live_pairing_code_retries_a_failed_leave_of_the_old_room() {
         cancelled: AtomicBool::new(false),
         login_lock: Mutex::new(()),
         queue,
+        attention: Mutex::default(),
         reconcile_pending: AtomicBool::new(false),
         clock: Arc::new(move || clock2.load(Ordering::SeqCst)),
         worker_starts: std::sync::atomic::AtomicU64::new(0),

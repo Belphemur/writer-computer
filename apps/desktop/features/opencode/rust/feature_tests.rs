@@ -105,10 +105,10 @@ fn host_status_rows_copy_the_backends_version_policy_and_wording() {
         ),
         ("99.0.0", "Not supported yet".to_string()),
     ] {
-        let tmp = crate::spawn_identity::tests_support::host_test_tempdir();
+        let tmp = tempfile::tempdir().unwrap();
         let data = tmp.path().join("writer");
         std::fs::create_dir_all(&data).unwrap();
-        let id = crate::spawn_identity::tests_support::identity_for_current_user(&data);
+        let id = crate::spawn_identity::tests_support::host_identity(&data);
         crate::spawn_identity::tests_support::host_identity_dirs(&id).unwrap();
         let opencode = id.bin_dir.join("opencode");
         crate::test_script::write_program(&opencode, &format!("#!/bin/sh\necho '{version}'\n"));
@@ -284,6 +284,22 @@ fn a_window_gets_one_server_per_vault_and_a_vault_switch_replaces_it() {
     wait_for("the old process", 5, || stopped(&old));
     assert!(first.ensure_started().is_err(), "the old server is stopped");
     assert_eq!(r.servers.count(), 2);
+}
+
+/// The pane's own list is the one a send checks files against: what the models read is kept.
+#[test]
+fn the_list_the_pane_asks_for_is_kept_for_the_sends_check() {
+    use crate::agent::model_cache;
+    let r = rig();
+    let (_a, root) = vault();
+    assert_eq!(model_cache::read(r.data.path(), "opencode"), None);
+    let rows = super::driver::models_kept(&r.servers, "main", &root).unwrap();
+    let kept = model_cache::read(r.data.path(), "opencode").unwrap();
+    let on = rows.iter().filter(|m| m.available);
+    let on: Vec<_> = on.map(|m| (m.id.clone(), m.image, m.pdf)).collect();
+    let kept: Vec<_> = kept.into_iter().map(|m| (m.id, m.images, m.pdfs)).collect();
+    assert_eq!(kept, on);
+    assert!(!on.is_empty());
 }
 
 #[test]

@@ -35,9 +35,9 @@ mod deps;
 mod engine;
 mod envs;
 pub mod grants;
-mod landlock_sandbox;
+pub(crate) mod landlock_sandbox;
 mod layer;
-pub mod on_host;
+mod mode;
 mod policy;
 mod run;
 pub mod secrets;
@@ -56,6 +56,7 @@ pub mod writeback;
 
 pub use deps::parse_list as file_list;
 pub use engine::{decide_layer, parse_timeout, settings_from_config, sweep_old_runs, Engine};
+pub use mode::{mode, mode_of_host, Mode};
 pub use policy::{
     host, install_hint, pick, Bubblewrap, Landlock, Layer, Overlay, Policy, Reads, Sandbox,
     SandboxExec, Wrapped, OVERLAY_SKILL_DATA_WRITES,
@@ -152,20 +153,12 @@ pub fn skill_code_runs(m: &Machine, sandbox: impl FnOnce() -> bool) -> bool {
 /// Python sandbox is usable on this machine: the python feature's guidance and secrets tools ask
 /// it, and a tool list asks [`skill_code_runs`] through [`sandbox_found`].
 pub fn available(settings: &Settings, find: &dyn Fn(&str) -> Option<PathBuf>) -> bool {
-    runtime_found(settings, find) && sandbox_found(find)
+    runtime_found(settings, find) && sandbox_found()
 }
 
-/// Is there a sandbox on this machine ([`host`]). One that worked once keeps working for the
-/// process: its probe starts a program, so it is not repeated (a missing one is probed again, the
-/// person may have installed it).
-pub fn sandbox_found(find: &dyn Fn(&str) -> Option<PathBuf>) -> bool {
-    use std::sync::atomic::{AtomicBool, Ordering};
-    static SANDBOX_FOUND: AtomicBool = AtomicBool::new(false);
-    SANDBOX_FOUND.load(Ordering::Relaxed)
-        || (host(crate::platform::Os::current(), find).is_ok() && {
-            SANDBOX_FOUND.store(true, Ordering::Relaxed);
-            true
-        })
+/// Is there a sandbox on this machine: [`mode`], which remembers the answer.
+pub fn sandbox_found() -> bool {
+    !matches!(mode(), Mode::Nothing(_))
 }
 
 /// The default and the most a script may run, in seconds (`run_python`'s `timeout=`, a skill's

@@ -21,7 +21,7 @@ use super::protocol::{
     PairIssued, Ping, Pong, Reply, ReplyTo, Subscribe, Subscribed, Unsubscribe, Welcome,
 };
 use super::{MAX_CONTROL_FRAME_BYTES, PRE_AUTH_FRAME_BYTES, PROTOCOL_VERSION};
-use crate::agent::follow::{FollowQueue, FOLLOW_QUEUE_CAP};
+use crate::agent::follow::{FollowQueue, Over, StreamOver, FOLLOW_QUEUE_CAP};
 use crate::agent::session::Sink;
 use crate::ipc::host::Host as IpcHost;
 use crate::ipc::protocol::IpcError;
@@ -53,6 +53,8 @@ pub struct ServerLimits {
     pub write_timeout: Duration,
     /// Calls one session may have running at once (32); one more is refused, by its id.
     pub max_calls: usize,
+    /// How long the files of a message wait for more, or for the message (60 s).
+    pub file_idle: Duration,
 }
 
 impl Default for ServerLimits {
@@ -63,6 +65,7 @@ impl Default for ServerLimits {
             idle_timeout: Duration::from_secs(90),
             write_timeout: Duration::from_secs(10),
             max_calls: 32,
+            file_idle: super::uploads::IDLE,
         }
     }
 }
@@ -1028,6 +1031,8 @@ struct FollowGate {
     /// More than [`FOLLOW_QUEUE_CAP`] events came before the snapshot did: they were dropped, so
     /// this stream does not go on for the follower.
     overflowed: bool,
+    /// The snapshot under way may say of the chat what does not hold any more.
+    snapshot_old: bool,
 }
 
 impl FollowGate {
@@ -1067,15 +1072,23 @@ impl FollowGate {
         self.after.is_some_and(|after| after > 0)
     }
 
+    /// What the snapshot says of the chat does not hold any more. `true`: the follower has it, so it
+    /// must subscribe again; `false`: [`Self::activate`] will say so.
+    fn refresh(&mut self) -> bool {
+        self.snapshot_old = self.after.is_none();
+        self.after.is_some()
+    }
+
     /// The snapshot's `afterSeq` is known: keep only the buffered events after it, in order.
     /// `None`: the follower must read the note and subscribe again, as when [`Self::restart`]
-    /// answers `true`: it got events of a stream that was replaced meanwhile, or the buffer
-    /// overflowed.
+    /// answers `true`: it got events of a stream that was replaced meanwhile, the
+    /// buffer overflowed, or the snapshot is old already.
     fn activate(&mut self, after: u64) -> Option<Vec<crate::agent::events::AgentEventEnvelope>> {
         let buffered = std::mem::take(&mut self.buffered);
         self.after = Some(after);
         let replaced = std::mem::take(&mut self.restarted) && after > 0;
-        if std::mem::take(&mut self.overflowed) || replaced {
+        let overflowed = std::mem::take(&mut self.overflowed);
+        if overflowed || replaced || std::mem::take(&mut self.snapshot_old) {
             return None;
         }
         let kept: Vec<_> = buffered.into_iter().filter(|env| env.seq > after).collect();
@@ -1116,6 +1129,8 @@ fn resync_fallback_frame(server_id: u64, chat_id: &str) -> Option<ControlFrame> 
         events: Vec::new(),
         resync: true,
         stream: None,
+        open_cards: None,
+        takes: Some(super::protocol::ChatTakes::not_known_now()),
     };
     crate::ipc::protocol::to_wire(&snapshot)
         .ok()
@@ -1257,6 +1272,9 @@ async fn session(
     mut watch: devices::DeviceWatch,
 ) {
     let write_timeout = limits.write_timeout;
+    // what this connection brings for a message is its own, and goes with it
+    let host = Arc::new(host.for_session(limits.file_idle));
+    let uploads = host.session_uploads();
     let (reader, mut writer) = tokio::io::split(stream);
     let mut reader = FrameReader::new(reader, MAX_CONTROL_FRAME_BYTES);
     let (out_tx, mut out_rx) = mpsc::unbounded_channel::<Outbound>();
@@ -1274,11 +1292,19 @@ async fn session(
             revoked = true;
             break 'session;
         }
+        // a `chat.file.put` that is answered comes by here, so this is the store as it is
+        let files_idle_at = uploads.idle_at();
         let read = tokio::select! {
             _ = watch.changed() => {
                 log::debug!(target: "control", "connection closed: the device was revoked");
                 revoked = true;
                 break 'session;
+            }
+            _ = tokio::time::sleep_until(files_idle_at.unwrap_or_else(tokio::time::Instant::now)),
+                if files_idle_at.is_some() =>
+            {
+                uploads.drop_idle();
+                continue;
             }
             out = out_rx.recv() => {
                 match out {
@@ -1427,7 +1453,7 @@ async fn session(
                 // frames, revocations and new client frames while a long call (up to 700 s)
                 // runs; its deadline and panic containment stay inside `dispatch_call`.
                 let unsub_id = if cmd == "follow.unsubscribe" {
-                    crate::ipc::protocol::from_value::<FollowUnsubscribeArgs>(args.clone())
+                    crate::ipc::protocol::from_wire::<FollowUnsubscribeArgs>(args.clone())
                         .ok()
                         .map(|a| a.id)
                 } else {
@@ -1464,7 +1490,7 @@ async fn session(
                     continue;
                 }
                 let chat_id =
-                    match crate::ipc::protocol::from_value::<FollowSubscribeArgs>(args.clone()) {
+                    match crate::ipc::protocol::from_wire::<FollowSubscribeArgs>(args.clone()) {
                         Ok(a) => a.chat_id,
                         Err(_) => {
                             let reply = ControlFrame::Reply(Reply {
@@ -1509,18 +1535,22 @@ async fn session(
                     });
                     // register first, then take the snapshot: events published in between are
                     // buffered and dropped if the snapshot already carries them, or delivered
-                    let restarted: Arc<dyn Fn() + Send + Sync> = {
+                    let over: StreamOver = {
                         let (out_tx, dropped) = (out_tx.clone(), Arc::clone(&dropped));
                         let (hub_id, gate) = (Arc::clone(&hub_id_cell), Arc::clone(&gate));
                         let chat_id = chat_id.clone();
-                        Arc::new(move || {
-                            if gate.lock().restart() {
+                        Arc::new(move |why| {
+                            let told = match why {
+                                Over::Replaced => gate.lock().restart(),
+                                Over::SnapshotOld => gate.lock().refresh(),
+                            };
+                            if told {
                                 let hub_id = hub_id.load(Ordering::Acquire);
                                 drop_follower(&out_tx, id, &dropped, hub_id, &chat_id);
                             }
                         })
                     };
-                    let hub_id = hub.subscribe(&chat_id, sink, restarted);
+                    let hub_id = hub.subscribe(&chat_id, sink, over);
                     hub_id_cell.store(hub_id, Ordering::Release);
                     let snapshot =
                         dispatch_call(&host, &auth.device_id, "follow.subscribe", args).await;
@@ -1620,6 +1650,7 @@ async fn session(
             }
         }
     }
+    uploads.close();
     if revoked {
         // a revoke triggered by an in-flight call (the device revoking itself) still gets its
         // reply before the session closes; a long unrelated call only delays close by the brief
@@ -1813,6 +1844,28 @@ mod subscribe_gate_tests {
         assert_eq!(flushed(5), (true, vec![]));
         // a snapshot with nothing in it: the new stream is followed from its start
         assert_eq!(flushed(0), (false, (1..=8).collect()));
+    }
+
+    /// What the snapshot says can be out of date while it is under way, on a chat with no event too,
+    /// and a new stream that comes after does not make it newer.
+    #[test]
+    fn an_old_snapshot_is_asked_for_again_whatever_it_carries() {
+        use super::flush_follow_gate;
+        use parking_lot::Mutex;
+        for (after, replaced) in [(0, false), (0, true), (5, false)] {
+            let gate = Mutex::new(FollowGate::default());
+            assert!(!gate.lock().refresh(), "not known before the snapshot");
+            if replaced {
+                assert!(!gate.lock().restart());
+            }
+            let mut told = false;
+            flush_follow_gate(&gate, after, || told = true, |_| panic!("nothing is sent"));
+            assert!(told, "after {after}");
+        }
+        let mut gate = FollowGate::default();
+        assert!(gate.activate(0).is_some());
+        assert!(!gate.restart(), "it has read nothing of the old stream");
+        assert!(gate.refresh(), "its snapshot is old all the same");
     }
 
     /// A snapshot that takes long never makes the host keep a whole turn in memory: at the cap the

@@ -30,10 +30,27 @@ pub const DECLINED: &str = "EPERM: not confirmed in the dialog; nothing was chan
 /// neither yet, or the feature stopped): nothing was saved, and the card says so as it is.
 pub const UNAVAILABLE: &str = "Approvals are not available right now";
 
+/// The confirmation of a lasting answer on a host (ADR 2026-12-31, section 4): it has no window, and
+/// no plugin that could press a button. The user's own answer in the chat's room, or on a paired
+/// desktop that asked in its native dialog first, is the yes. Used only where such an answer is
+/// carried out; on the desktop itself every lasting answer asks in the dialog.
+pub struct AnsweredByUser;
+
+impl Confirm for AnsweredByUser {
+    fn confirm(&self, _: &str, _: &str, _: &str) -> bool {
+        true
+    }
+}
+
 const TITLE: &str = "Writer secrets";
 
 fn ask(confirm: &dyn Confirm, message: String) -> Result<(), String> {
-    if confirm.confirm(TITLE, &message, ALLOW) {
+    ask_to(confirm, ALLOW, message)
+}
+
+/// [`ask`] with a confirming button that says what it does.
+fn ask_to(confirm: &dyn Confirm, yes: &str, message: String) -> Result<(), String> {
+    if confirm.confirm(TITLE, &message, yes) {
         Ok(())
     } else {
         Err(DECLINED.into())
@@ -111,6 +128,145 @@ pub fn save_from_card(
     )?;
     store.user_save_granted(id, value, consumer, project)?;
     Ok(existed)
+}
+
+/// An import that replaces the values of `names`: they cannot be brought back. One that replaces
+/// none has nothing to ask.
+pub fn replace_values(confirm: &dyn Confirm, names: &[String]) -> Result<(), String> {
+    let message = match names {
+        [] => return Ok(()),
+        [one] => format!("Replace the value of {}?", quoted(one)),
+        more => format!("Replace the values of {} secrets?", more.len()),
+    };
+    ask_to(confirm, "Replace", message)
+}
+
+/// Secrets that go to the paired server `(its name, its address)`, as two can have one name: `count`
+/// of them, of which `replaced` have a value there. Always asked: its agent may use them, a new one in
+/// every project, a replaced one where it could before and for the chats that wait for it
+/// (`plugin_secrets::ImportFor::Agent`).
+pub fn send_to_server(
+    confirm: &dyn Confirm,
+    (server, address): (&str, &str),
+    count: usize,
+    replaced: usize,
+) -> Result<(), String> {
+    let (secrets, them) = match count {
+        1 => ("1 secret".to_string(), "it"),
+        n => (format!("{n} secrets"), "them"),
+    };
+    let reach = match count - replaced {
+        0 => them.to_string(),
+        _ if replaced == 0 => format!("{them} in every project"),
+        _ => "the new ones in every project".into(),
+    };
+    let over = match replaced {
+        0 => String::new(),
+        1 => " 1 is replaced and keeps any project limit; a chat waiting for it can use it too."
+            .into(),
+        n => format!(
+            " {n} are replaced and keep any project limit; a chat waiting for one can use it too."
+        ),
+    };
+    let message = format!(
+        "Send {secrets} to {} at {address}? Its agent can use {reach}.{over}",
+        quoted(server)
+    );
+    ask_to(confirm, "Send", message)
+}
+
+/// The most names a question lists, and the most characters of one.
+const LISTED: usize = 8;
+const LISTED_CHARS: usize = 40;
+
+/// `names`, each in quotes and on one line, cut where the list or a name is long.
+fn listed(names: &[&str]) -> String {
+    let short = |name: &&str| {
+        let mut text: String = name.chars().take(LISTED_CHARS).collect();
+        if name.chars().nth(LISTED_CHARS).is_some() {
+            text.push('…');
+        }
+        quoted(&text.replace(char::is_control, " "))
+    };
+    let mut all: Vec<String> = names.iter().take(LISTED).map(short).collect();
+    if names.len() > LISTED {
+        all.push(format!("and {} more", names.len() - LISTED));
+    }
+    all.join(", ")
+}
+
+/// The MCP servers `names` of `agent` that go to the paired server `(its name, its address)`, with
+/// `values` values, in place of those it `had`. `signed_in`: those there that may lose their sign-in,
+/// which their agent keeps by their headers too. Always asked: they carry keys.
+pub fn send_mcp_servers(
+    confirm: &dyn Confirm,
+    (server, address): (&str, &str),
+    agent: &str,
+    (names, values): (&[&str], usize),
+    (had, signed_in): (&[&str], &[&str]),
+) -> bool {
+    let some = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
+    let to = format!("{} at {address}", quoted(server));
+    let (yes, message) = match names {
+        [] => {
+            let what = match had {
+                [] => String::new(),
+                _ => format!(" Servers: {}", listed(had)),
+            };
+            (
+                "Remove",
+                format!("Remove every MCP server of {agent} from {to}?{what}"),
+            )
+        }
+        _ => {
+            let with = match values {
+                0 => String::new(),
+                n => format!(" with {}", some(n, "value")),
+            };
+            let over = match had {
+                [] => "",
+                _ => " They replace the ones it has.",
+            };
+            let can = "The agent there can read the values.";
+            let can = if values == 0 {
+                String::new()
+            } else {
+                format!(" {can}")
+            };
+            let again = match signed_in {
+                [] => String::new(),
+                _ => format!(
+                    " After a changed header, sign in again to: {}.",
+                    listed(signed_in)
+                ),
+            };
+            let servers = some(names.len(), "MCP server");
+            (
+                "Send",
+                format!(
+                    "Send {servers} of {agent}{with} to {to}?{over}{can}{again} Servers: {}",
+                    listed(names)
+                ),
+            )
+        }
+    };
+    confirm.confirm("Writer servers", &message, yes)
+}
+
+/// A new sign-in of `agent` to the MCP server `name` on the paired server `(its name, its address)`,
+/// which works with the one it has: its program gives that up before it asks for another.
+pub fn sign_in_again(
+    confirm: &dyn Confirm,
+    (server, address): (&str, &str),
+    agent: &str,
+    name: &str,
+) -> bool {
+    let message = format!(
+        "{} is connected for {agent} on {} at {address}. Any sign-in it has is lost now, also when you do not finish the new one.",
+        listed(&[name]),
+        quoted(server)
+    );
+    confirm.confirm("Writer servers", &message, "Sign in again")
 }
 
 /// The "Grant" of a request card for a secret that already exists, for the chat's `project`.
@@ -282,6 +438,24 @@ pub fn approve_shell_always(
         ),
     )?;
     store.shell_rules_allow(project, rules)
+}
+
+/// "Always allow" of the rules of any other tool in `project`, where Writer keeps them (a server).
+pub fn approve_tools_always(
+    store: &PluginSecrets,
+    confirm: &dyn Confirm,
+    project: &str,
+    rules: &[String],
+) -> Result<(), String> {
+    ask(
+        confirm,
+        format!(
+            "Always allow the agent to use tools as these rules say in \"{}\"?\n{}",
+            folder_of(project),
+            rule_list(rules)
+        ),
+    )?;
+    store.tool_rules_allow(project, rules)
 }
 
 /// "For this chat" of shell rules: commands they cover run with no card until the chat ends.
@@ -474,6 +648,103 @@ mod tests {
         let raw: serde_json::Value =
             serde_json::from_str(include_str!("../../shared/vault-write-copy.json")).unwrap();
         assert_eq!(raw["rowPrefix"], crate::pysandbox::grants::VAULT_PREFIX);
+    }
+
+    #[test]
+    fn an_import_asks_only_about_what_it_replaces() {
+        let (no, yes) = (fake(false), fake(true));
+        replace_values(&no, &[]).unwrap();
+        assert!(no.asked.lock().is_empty());
+        assert_eq!(replace_values(&no, &["A".into()]).unwrap_err(), DECLINED);
+        replace_values(&yes, &["A".into(), "B".into()]).unwrap();
+        assert_eq!(no.asked.lock()[0], "Replace the value of \"A\"?");
+        assert_eq!(yes.asked.lock()[0], "Replace the values of 2 secrets?");
+    }
+
+    #[test]
+    fn sending_to_a_server_is_always_asked_and_says_what_its_agent_gets() {
+        let (no, yes) = (fake(false), fake(true));
+        let to = ("Box", "box:8443");
+        assert_eq!(send_to_server(&no, to, 1, 0).unwrap_err(), DECLINED);
+        send_to_server(&yes, ("Home \"x\"", "10.0.0.2:1"), 4, 2).unwrap();
+        send_to_server(&yes, to, 1, 1).unwrap();
+        send_to_server(&yes, to, 3, 3).unwrap();
+        assert_eq!(
+            no.asked.lock()[0],
+            "Send 1 secret to \"Box\" at box:8443? Its agent can use it in every project."
+        );
+        assert_eq!(
+            *yes.asked.lock(),
+            [
+                r#"Send 4 secrets to "Home \"x\"" at 10.0.0.2:1? Its agent can use the new ones in every project. 2 are replaced and keep any project limit; a chat waiting for one can use it too."#,
+                "Send 1 secret to \"Box\" at box:8443? Its agent can use it. 1 is replaced and keeps any project limit; a chat waiting for it can use it too.",
+                "Send 3 secrets to \"Box\" at box:8443? Its agent can use them. 3 are replaced and keep any project limit; a chat waiting for one can use it too."
+            ]
+        );
+    }
+
+    /// Which agent and which servers: two agents of one server, or two servers of one name, are told
+    /// apart before anything is sent or removed.
+    #[test]
+    fn sending_mcp_servers_names_the_agent_and_each_server() {
+        let yes = fake(true);
+        let to = ("Box", "box:8443");
+        let ask = |agent: &str, names: &[&str], values: usize, had: &[&str]| {
+            assert!(send_mcp_servers(
+                &yes,
+                to,
+                agent,
+                (names, values),
+                (had, &[])
+            ));
+            yes.asked.lock().pop().unwrap()
+        };
+        assert_eq!(
+            ask("Claude Code", &["notes"], 1, &[]),
+            r#"Send 1 MCP server of Claude Code with 1 value to "Box" at box:8443? The agent there can read the values. Servers: "notes""#
+        );
+        assert_eq!(
+            ask("OpenCode", &["a\n\"b"], 0, &["old"]),
+            r#"Send 1 MCP server of OpenCode to "Box" at box:8443? They replace the ones it has. Servers: "a \"b""#
+        );
+        assert_eq!(
+            ask("OpenCode", &[], 0, &["old", "older"]),
+            r#"Remove every MCP server of OpenCode from "Box" at box:8443? Servers: "old", "older""#
+        );
+        let long = "n".repeat(LISTED_CHARS + 1);
+        let many = ask("Claude Code", &[long.as_str(); LISTED + 3], 0, &[]);
+        assert!(many.ends_with(", and 3 more"), "{many}");
+        assert!(!many.contains(&long));
+        assert!(send_mcp_servers(
+            &yes,
+            to,
+            "Claude Code",
+            (&["a", "b"], 2),
+            (&["a", "b"], &["b"])
+        ));
+        assert!(yes.asked.lock()[0].contains(
+            r#"can read the values. After a changed header, sign in again to: "b". Servers: "a", "b""#
+        ));
+        let no = fake(false);
+        assert!(!send_mcp_servers(
+            &no,
+            to,
+            "OpenCode",
+            (&["a"], 0),
+            (&[], &[])
+        ));
+    }
+
+    #[test]
+    fn signing_in_again_says_what_is_lost() {
+        let (yes, no) = (fake(true), fake(false));
+        let to = ("Box", "box:8443");
+        assert!(sign_in_again(&yes, to, "Claude Code", "a\n\"b"));
+        assert_eq!(
+            yes.asked.lock()[0],
+            r#""a \"b" is connected for Claude Code on "Box" at box:8443. Any sign-in it has is lost now, also when you do not finish the new one."#
+        );
+        assert!(!sign_in_again(&no, to, "Claude Code", "a"));
     }
 
     #[test]

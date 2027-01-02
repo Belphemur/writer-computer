@@ -1,0 +1,6 @@
+#!/bin/sh
+# The Secret Service over `pass`: what Writer reads and writes its secrets through.
+. /usr/local/lib/writer-server/common.sh
+ready_when secret-store "the secret store does not answer" GetNameOwner string:org.freedesktop.secrets
+# warnings only: at `info` it says the name of each secret that is read
+exec $AS_KEEPER DBUS_SESSION_BUS_ADDRESS="$(cat "$STATE/bus")" pass-secret-service --log-level warn 3>&-

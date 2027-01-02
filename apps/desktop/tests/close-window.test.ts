@@ -238,18 +238,35 @@ describe("one close path", () => {
   });
 
   it("a save the user had cancelled, and that failed, is told in the window that asked", () => {
-    MENU_EVENT_HANDLERS[SECRET_ENTRY_FAILED]!({ name: "JIRA_TOKEN", message: "keychain locked" });
+    MENU_EVENT_HANDLERS[SECRET_ENTRY_FAILED]!({
+      task: "save",
+      name: "JIRA_TOKEN",
+      message: "keychain locked",
+    });
     expect(useEditorNoticeStore.getState().message).toBe(
       '"JIRA_TOKEN" was not saved: keychain locked',
     );
     // the native confirmation was declined after the Cancel: said in words, never with its code
     MENU_EVENT_HANDLERS[SECRET_ENTRY_FAILED]!({
+      task: "save",
       name: "JIRA_TOKEN",
       message: "EPERM: not confirmed in the dialog; nothing was changed",
     });
     expect(useEditorNoticeStore.getState().message).toBe(
       '"JIRA_TOKEN" was not saved: not confirmed in the dialog; nothing was changed',
     );
+    // an import and an export name no secret
+    MENU_EVENT_HANDLERS[SECRET_ENTRY_FAILED]!({ task: "import", name: null, message: "EIO: full" });
+    expect(useEditorNoticeStore.getState().message).toBe("The secrets were not imported: full");
+    MENU_EVENT_HANDLERS[SECRET_ENTRY_FAILED]!({ task: "send", name: null, message: "EIO: full" });
+    expect(useEditorNoticeStore.getState().message).toBe("The secrets were not sent: full");
+    for (const task of ["send", "import"]) {
+      const message = "ETIMEDOUT: no answer in time";
+      MENU_EVENT_HANDLERS[SECRET_ENTRY_FAILED]!({ task, name: null, message });
+      expect(useEditorNoticeStore.getState().message).toBe(
+        "The secrets may have been saved: check the server.",
+      );
+    }
   });
 
   it("a registered flusher settles before the window is destroyed", async () => {

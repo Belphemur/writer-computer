@@ -24,13 +24,41 @@ struct State {
     identities: HashMap<String, Value>,
     /// (event type, user, device) of every to-device message.
     to_device: Vec<(String, String, String)>,
+    /// Every to-device message for one device that nobody has synced yet: `(user, device, event)`.
+    to_device_events: Vec<(String, String, Value)>,
+    /// What was uploaded, or put there by [`TestApi::put_media`], by the id in its address.
+    media: HashMap<String, Media>,
+    /// The header lines of the last download, in small letters.
+    last_download: Vec<String>,
     /// Sync answers waiting for the bot.
     syncs: VecDeque<Value>,
+    /// `(event id, event type, content)` of every message sent to a room.
+    sent: Vec<(String, String, Value)>,
     members: Vec<Value>,
     lose_create: bool,
     slow_syncs: std::time::Duration,
     /// `(part of the path, status, body)`: such a request is answered with it.
     failure: Option<(String, u16, String)>,
+}
+
+/// How a download is answered.
+#[derive(Clone)]
+pub enum Media {
+    Bytes(Vec<u8>),
+    /// The bytes, with no word of how many they are.
+    Unsized(Vec<u8>),
+    /// A first byte, and then nothing until the client goes.
+    Stalled,
+    /// These, with no word of how many they are, and then nothing until the client goes.
+    Endless(Vec<u8>),
+    /// One byte, said to be this many.
+    Says(u64),
+    /// No file: this status and body.
+    Status(u16, String),
+    /// The head as it is, then these bytes, then these again and again until the client goes.
+    Raw(String, Vec<u8>, Vec<u8>),
+    /// Each answer once, in order; the last one again and again.
+    Turns(Vec<Media>),
 }
 
 pub struct TestApi {
@@ -115,6 +143,21 @@ impl TestApi {
         self.state.lock().syncs.push_back(answer);
     }
 
+    pub fn last_sent(&self) -> String {
+        self.state.lock().sent.last().unwrap().0.clone()
+    }
+
+    /// A sync answer with the message `id` that `sender` sent to `room`, as it was sent.
+    pub fn timeline(&self, room: &str, sender: &str, id: &str) -> Value {
+        let state = self.state.lock();
+        let (_, kind, content) = state.sent.iter().find(|(at, ..)| at == id).unwrap();
+        json!({"rooms": {"join": {room: {"timeline": {
+            "events": [{"type": kind, "sender": sender, "content": content, "event_id": id,
+                "origin_server_ts": 2}],
+            "limited": false, "prev_batch": "p",
+        }}}}})
+    }
+
     pub fn set_members(&self, members: Vec<Value>) {
         self.state.lock().members = members;
     }
@@ -134,6 +177,32 @@ impl TestApi {
     /// Every sync is answered only after `delay`.
     pub fn slow_syncs(&self, delay: std::time::Duration) {
         self.state.lock().slow_syncs = delay;
+    }
+
+    pub fn put_media(&self, id: &str, media: Media) {
+        self.state.lock().media.insert(id.to_string(), media);
+    }
+
+    pub fn last_download(&self) -> Vec<String> {
+        self.state.lock().last_download.clone()
+    }
+
+    /// The ids of what was uploaded, in no order.
+    pub fn media_ids(&self) -> Vec<String> {
+        self.state.lock().media.keys().cloned().collect()
+    }
+
+    /// The to-device messages that wait for one device, for its next sync.
+    pub fn to_device_events(&self, user: &str, device: &str) -> Vec<Value> {
+        let mut events = Vec::new();
+        self.state.lock().to_device_events.retain(|(u, d, event)| {
+            let hit = u == user && d == device;
+            if hit {
+                events.push(event.clone());
+            }
+            !hit
+        });
+        events
     }
 
     /// How many requests had `part` in their method and path.
@@ -169,12 +238,13 @@ fn answer(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     reader.read_line(&mut line)?;
     let mut words = line.split_whitespace();
     let (method, target) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
-    let (mut token, mut length) = (String::new(), 0usize);
+    let (mut token, mut length, mut headers) = (String::new(), 0usize, Vec::new());
     loop {
         let mut header = String::new();
         if reader.read_line(&mut header)? == 0 || header.trim().is_empty() {
             break;
         }
+        headers.push(header.trim().to_ascii_lowercase());
         let Some((name, value)) = header.split_once(':') else {
             continue;
         };
@@ -186,12 +256,22 @@ fn answer(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     }
     let mut body = vec![0; length];
     reader.read_exact(&mut body)?;
-    let body: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let raw = body;
+    let body: Value = serde_json::from_slice(&raw).unwrap_or(Value::Null);
     let path = target.split('?').next().unwrap_or("");
     let path = path
         .trim_start_matches("/_matrix/client/")
         .replace("%21", "!")
         .replace("%3A", ":");
+    if path.contains("media/download/") || path.contains("media/v3/download/") {
+        state.lock().last_download = headers;
+        return download(stream, &mut reader, state, &path);
+    }
+    if method == "POST" && path.ends_with("media/v3/upload") {
+        let mut s = state.lock();
+        let id = format!("up{}", s.requests.len());
+        s.media.insert(id, Media::Bytes(raw));
+    }
     let Some(reply) = reply(state, method, &path, &token, &body) else {
         return Ok(()); // the answer is lost
     };
@@ -211,6 +291,71 @@ fn answer(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
          Connection: close\r\n\r\n{text}",
         text.len()
     )
+}
+
+fn download(
+    mut stream: TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    state: &Mutex<State>,
+    path: &str,
+) -> std::io::Result<()> {
+    let media = {
+        let mut s = state.lock();
+        s.requests.push(format!("GET {path}"));
+        match s.media.get_mut(path.rsplit('/').next().unwrap_or("")) {
+            Some(Media::Turns(turns)) if turns.len() > 1 => Some(turns.remove(0)),
+            Some(Media::Turns(turns)) => turns.first().cloned(),
+            other => other.cloned(),
+        }
+    };
+    let none = || {
+        Media::Status(
+            404,
+            r#"{"errcode":"M_NOT_FOUND","error":"no such file"}"#.into(),
+        )
+    };
+    let head = "HTTP/1.1 200 X\r\nContent-Type: application/octet-stream\r\nConnection: close\r\n";
+    match media.unwrap_or_else(none) {
+        Media::Bytes(bytes) => {
+            write!(stream, "{head}Content-Length: {}\r\n\r\n", bytes.len())?;
+            stream.write_all(&bytes)
+        }
+        Media::Unsized(bytes) => {
+            write!(stream, "{head}\r\n")?;
+            stream.write_all(&bytes)
+        }
+        Media::Stalled => {
+            write!(stream, "{head}Content-Length: 1000\r\n\r\nx")?;
+            until_it_goes(stream, reader)
+        }
+        Media::Endless(bytes) => {
+            write!(stream, "{head}\r\n")?;
+            stream.write_all(&bytes)?;
+            until_it_goes(stream, reader)
+        }
+        Media::Says(size) => write!(stream, "{head}Content-Length: {size}\r\n\r\nx"),
+        Media::Raw(head, start, again) => {
+            stream.write_all(head.as_bytes())?;
+            stream.write_all(&start)?;
+            while !again.is_empty() {
+                stream.write_all(&again)?;
+            }
+            Ok(())
+        }
+        Media::Turns(_) => unreachable!("no turns in turns"),
+        Media::Status(status, text) => write!(
+            stream,
+            "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
+             Connection: close\r\n\r\n{text}",
+            text.len()
+        ),
+    }
+}
+
+fn until_it_goes(mut stream: TcpStream, reader: &mut BufReader<TcpStream>) -> std::io::Result<()> {
+    stream.flush()?;
+    let _ = reader.read(&mut [0; 1]);
+    Ok(())
 }
 
 fn reply(
@@ -279,9 +424,12 @@ fn reply(
     } else if has("sendToDevice") {
         let kind = parts[parts.len() - 2].to_string();
         for (who, devices) in body["messages"].as_object().into_iter().flatten() {
-            for (device, _) in devices.as_object().into_iter().flatten() {
+            for (device, content) in devices.as_object().into_iter().flatten() {
                 s.to_device
                     .push((kind.clone(), who.clone(), device.clone()));
+                let event = json!({"type": kind, "sender": user, "content": content});
+                s.to_device_events
+                    .push((who.clone(), device.clone(), event));
             }
         }
         json!({})
@@ -303,7 +451,15 @@ fn reply(
         }
         json!({"chunk": members})
     } else if has("send") {
-        json!({"event_id": format!("$sent{}", s.requests.len())})
+        let id = format!("$sent{}", s.requests.len());
+        let kind = parts[parts.len() - 2].to_string();
+        s.sent.push((id.clone(), kind, body.clone()));
+        json!({"event_id": id})
+    } else if has("upload") {
+        // stored just before, under the number of requests there were then
+        json!({"content_uri": format!("mxc://m.example/up{}", s.requests.len() - 1)})
+    } else if path.contains("media/") && has("config") {
+        json!({"m.upload.size": 50_000_000})
     } else if has("createRoom") {
         if s.lose_create {
             return None;

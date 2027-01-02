@@ -5,7 +5,7 @@
 
 use crate::control::client::{Connected, ControlClient};
 use crate::control::protocol::{ControlError, Hello};
-use crate::ipc::protocol::{from_value, to_wire};
+use crate::ipc::protocol::{from_wire, to_wire};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -20,6 +20,13 @@ pub const SHORT: Duration = crate::control::commands::DEFAULT_CALL_TIMEOUT;
 pub const HOST_INFO: Duration = crate::serve::agents::STATUS_CALL_TIMEOUT;
 /// `credentials.put`: the host descriptor's own deadline (auth import plus the store write).
 pub const CREDENTIALS_PUT: Duration = crate::serve::agents::CREDENTIALS_PUT_TIMEOUT;
+/// `secrets.import`: the host descriptor's own deadline.
+pub const SECRETS_IMPORT: Duration = crate::control::secrets_import::TIMEOUT;
+/// `mcp.*`: the host descriptors' own deadlines (`MCP_AUTH`: a start and a finish).
+pub const MCP_LIST: Duration = crate::control::mcp::LIST_TIMEOUT;
+pub const MCP_SET: Duration = crate::control::mcp::SET_TIMEOUT;
+pub const MCP_AUTH: Duration = crate::control::mcp::AUTH_TIMEOUT;
+pub const MCP_AUTH_CANCEL: Duration = crate::control::mcp::AUTH_CANCEL_TIMEOUT;
 /// `agents.install` / `agents.update`: the host descriptor's own deadline (installer, probes and
 /// auth import).
 pub const INSTALL: Duration = crate::serve::agents::INSTALL_CALL_TIMEOUT;
@@ -260,7 +267,8 @@ pub(crate) fn token_hello(device_id: &str, device_name: &str, token: &str) -> He
 }
 
 /// [`call`] keeping the typed [`ControlError`] (code and message) so callers classify
-/// `Unauthorized` by code, never by matching message text.
+/// `Unauthorized` by code, never by matching message text. An error from before the call itself was
+/// begun, the connection's or the deadline's, is marked [`ControlError::unsent`].
 #[allow(clippy::too_many_arguments)]
 pub fn call_typed<T, A>(
     address: &str,
@@ -279,6 +287,7 @@ where
     let address = address.to_string();
     block_on(async move {
         let deadline = deadline_in(timeout);
+        let calling = std::cell::Cell::new(false);
         until_deadline(
             deadline,
             async {
@@ -291,18 +300,17 @@ where
                         "the host did not accept the device token",
                     ));
                 };
-                let reply = match args {
-                    Some(args) => {
-                        let value = to_wire(args).map_err(|e| {
-                            ControlError::new(
-                                e.code,
-                                format!("the request could not be encoded: {}", e.message),
-                            )
-                        })?;
-                        client.call(cmd, value).await?
-                    }
-                    None => client.call_empty(cmd).await?,
+                let args = match args {
+                    Some(args) => to_wire(args).map_err(|e| {
+                        ControlError::new(
+                            e.code,
+                            format!("the request could not be encoded: {}", e.message),
+                        )
+                    })?,
+                    None => rmpv::Value::Map(Vec::new()),
                 };
+                calling.set(true);
+                let reply = client.call(cmd, args).await?;
                 decode_reply(reply).map_err(|_| {
                     ControlError::new(
                         crate::control::protocol::ControlErrorCode::Internal,
@@ -313,15 +321,17 @@ where
             crate::control::client::timed_out(),
         )
         .await
+        .map_err(|e| if calling.get() { e } else { e.unsent() })
     })
-    .map_err(ControlError::unavailable)?
+    .map_err(|e| ControlError::unavailable(e).unsent())?
 }
 
-/// Decode one control reply: named maps through the IPC decoder, arrays (`logs.tail`,
-/// `devices.list`) through the dynamic decoder. Both reject a wrong shape.
+/// Decode one control reply: named maps through the IPC decoder that knows enums (a card's
+/// answers), arrays (`logs.tail`, `devices.list`) through the dynamic decoder. Both reject a wrong
+/// shape.
 pub(crate) fn decode_reply<T: DeserializeOwned>(value: rmpv::Value) -> Result<T, String> {
     match value {
-        rmpv::Value::Map(_) => from_value(value),
+        rmpv::Value::Map(_) => from_wire(value),
         other => rmpv::ext::from_value(other).map_err(|e| e.to_string()),
     }
 }

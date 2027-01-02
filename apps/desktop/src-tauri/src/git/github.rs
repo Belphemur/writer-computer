@@ -3,6 +3,7 @@
 //! `gh`'s default host.
 
 use super::forge::Forge;
+use super::forge_hosts;
 use super::transport::{Exec, QUICK_TIMEOUT};
 
 pub static FORGE: Forge = Forge {
@@ -16,8 +17,11 @@ pub static FORGE: Forge = Forge {
     expires: false,
     signed_in,
     token,
-    accepts: |host, _| github_host(host),
+    // `gh`'s token is for GitHub's own hosts only
+    accepts: |host, _| forge_hosts::is_of(FORGE.id, host),
     owner,
+    // any other host is a GitHub Enterprise Server
+    api: |host| forge_hosts::api(host).unwrap_or_else(|| format!("https://{host}/api/v3")),
     default_host: Some("github.com"),
     value_options: &["--hostname", "-R", "--repo"],
     create: |_, name| {
@@ -34,21 +38,15 @@ fn signed_in(exec: &Exec) -> Option<Vec<String>> {
     }
 }
 
-/// The token `gh` holds for `host`; never stored by Writer.
+/// The token `gh` holds for `host`; never stored by Writer. The variables for an Enterprise Server
+/// are left out: with them `gh` answers for every host.
 fn token(exec: &Exec, host: &str) -> Option<String> {
-    let out = exec
-        .run(
-            exec.tool(FORGE.binary, &["auth", "token", "--hostname", host]),
-            QUICK_TIMEOUT,
-        )
-        .ok()?;
+    let mut cmd = exec.tool(FORGE.binary, &["auth", "token", "--hostname", host]);
+    cmd.env_remove("GH_ENTERPRISE_TOKEN")
+        .env_remove("GITHUB_ENTERPRISE_TOKEN");
+    let out = exec.run(cmd, QUICK_TIMEOUT).ok()?;
     let token = out.stdout.trim();
     (out.ok() && !token.is_empty()).then(|| token.to_string())
-}
-
-/// `gh`'s token is for GitHub's hosts only.
-fn github_host(host: &str) -> bool {
-    host == "github.com" || host.ends_with(".github.com") || host.ends_with(".ghe.com")
 }
 
 /// The login of the account `gh` is signed in as.

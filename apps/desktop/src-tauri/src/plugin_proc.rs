@@ -36,7 +36,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, ChildStdin, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -397,7 +397,7 @@ struct Proc {
 pub struct ProcManager {
     next: AtomicU64,
     procs: Arc<Mutex<HashMap<u64, Proc>>>,
-    /// Host spawn identity applied to every child (uid/gid + capability clear); `None` on the
+    /// What a server's agent children start with (`SpawnIdentity`); `None` on the
     /// desktop. Set once from the owning scope's spawner.
     identity: Option<Arc<crate::spawn_identity::SpawnIdentity>>,
 }
@@ -495,7 +495,8 @@ impl ProcManager {
         if procs.len() >= MAX_PROCS {
             return Err(format!("EBUSY: {MAX_PROCS} processes are already running"));
         }
-        let mut cmd = Command::new(&p.program);
+        let mut cmd =
+            crate::spawn_identity::SpawnIdentity::command(self.identity.as_deref(), &p.program);
         if p.inherit_env {
             crate::host_env::apply(&mut cmd);
         } else {
@@ -511,9 +512,6 @@ impl ProcManager {
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
-        if let Some(identity) = &self.identity {
-            identity.apply(&mut cmd);
-        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -525,7 +523,11 @@ impl ProcManager {
             cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
         }
         let id = self.next.fetch_add(1, Ordering::SeqCst) + 1;
-        let mut child = match cmd.spawn() {
+        let held = match &self.identity {
+            Some(identity) => identity.apply(&mut cmd),
+            None => Ok(()),
+        };
+        let mut child = match held.and_then(|()| cmd.spawn()) {
             Ok(c) => c,
             Err(e) => {
                 drop(procs);
@@ -687,7 +689,7 @@ impl ProcManager {
         let mut child = p.child.lock();
         // Only signal a child that has not been reaped: its pid is still ours.
         if matches!(child.try_wait(), Ok(None)) {
-            send_signal(&mut child, self.identity.as_deref(), sig, group);
+            send_signal(&mut child, sig, group);
         }
     }
 
@@ -730,12 +732,7 @@ fn join_with_timeout(t: std::thread::JoinHandle<()>, limit: Duration) -> bool {
 }
 
 #[cfg(unix)]
-fn send_signal(
-    child: &mut Child,
-    identity: Option<&crate::spawn_identity::SpawnIdentity>,
-    sig: Sig,
-    group: bool,
-) {
+fn send_signal(child: &mut Child, sig: Sig, group: bool) {
     let signo = match sig {
         Sig::Term => libc::SIGTERM,
         Sig::Kill => libc::SIGKILL,
@@ -745,7 +742,7 @@ fn send_signal(
     // `process_group(0)` made the child its own group leader: pgid == pid.
     let pid = child.id() as i32;
     let target = if group { -pid } else { pid };
-    if let Err(e) = crate::spawn_identity::send_signal(identity, target, signo) {
+    if let Err(e) = crate::spawn_identity::send_signal(target, signo) {
         log::warn!("plugin child {pid}: could not send {signo}: {e}");
         if sig == Sig::Kill {
             let _ = child.kill();
@@ -754,12 +751,7 @@ fn send_signal(
 }
 
 #[cfg(not(unix))]
-fn send_signal(
-    child: &mut Child,
-    _identity: Option<&crate::spawn_identity::SpawnIdentity>,
-    _sig: Sig,
-    _group: bool,
-) {
+fn send_signal(child: &mut Child, _sig: Sig, _group: bool) {
     let _ = child.kill();
 }
 
@@ -1508,7 +1500,6 @@ mod tests {
 
     #[test]
     fn the_full_consent_log_redacts_every_field_and_keeps_env_name_shape() {
-        crate::logging::test_logger();
         let r = ConsentRequest {
             plugin_id: "ghp_PLUGINSENTINEL1234567890".into(),
             vault: PathBuf::from("/v"),
@@ -1518,12 +1509,11 @@ mod tests {
             env_keys: vec!["sk-ENVSENTINEL12345678".into(), "PLAIN_KEY".into()],
             inherit_env: true,
         };
-        r.log_full();
-        let line = crate::logging::test_records()
-            .into_iter()
-            .rev()
-            .find(|l| l.contains("plugin spawn consent requested"))
-            .expect("the consent line was logged");
+        let lines = crate::logging::test_records_of(|| r.log_full());
+        let [line] = lines.as_slice() else {
+            panic!("one consent line: {lines:?}");
+        };
+        assert!(line.contains("plugin spawn consent requested"));
         for sentinel in [
             "PLUGINSENTINEL",
             "PROGRAMSENTINEL",

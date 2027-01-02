@@ -77,8 +77,19 @@ struct HubInner {
 struct Follower {
     chat_id: String,
     sink: Sink,
-    restarted: Arc<dyn Fn() + Send + Sync>,
+    over: StreamOver,
 }
+
+/// Why a follower subscribes again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Over {
+    /// What follows is not the stream it has been reading. One that has read nothing yet goes on.
+    Replaced,
+    /// The stream goes on, but what its snapshot said of the chat does not hold any more.
+    SnapshotOld,
+}
+
+pub type StreamOver = Arc<dyn Fn(Over) + Send + Sync>;
 
 /// The per-`AgentSessions` follow subscribers, keyed by chat. One hub is shared by every session
 /// the registry starts; `publish` runs on the pump thread after the envelope's seq is assigned.
@@ -93,14 +104,9 @@ impl FollowHub {
         }
     }
 
-    /// Add a subscriber for `chat_id`; returns its subscription handle. `restarted` is called
-    /// when what follows is not the stream the subscriber has been reading ([`Self::restart`]).
-    pub fn subscribe(
-        &self,
-        chat_id: &str,
-        sink: Sink,
-        restarted: Arc<dyn Fn() + Send + Sync>,
-    ) -> u64 {
+    /// Add a subscriber for `chat_id`; returns its subscription handle. `over` is called
+    /// when it has to subscribe again ([`Self::restart`], [`Self::refresh`]).
+    pub fn subscribe(&self, chat_id: &str, sink: Sink, over: StreamOver) -> u64 {
         let mut g = self.inner.lock();
         g.next = g.next.wrapping_add(1).max(1);
         let id = g.next;
@@ -109,7 +115,7 @@ impl FollowHub {
             Follower {
                 chat_id: chat_id.to_string(),
                 sink,
-                restarted,
+                over,
             },
         );
         id
@@ -118,18 +124,30 @@ impl FollowHub {
     /// The chat's stream ended for its followers: it got a new log, or it left this host. Each is
     /// told, so it reads the note and subscribes again.
     pub fn restart(&self, chat_id: &str) {
+        self.inner.lock().last_seq.remove(chat_id);
+        self.tell(chat_id, Over::Replaced);
+    }
+
+    /// What the snapshots of this chat say beside its events (what its model reads) has changed.
+    pub fn refresh(&self, chat_id: &str) {
+        self.tell(chat_id, Over::SnapshotOld);
+    }
+
+    fn tell(&self, chat_id: &str, why: Over) {
         let told: Vec<_> = {
-            let mut g = self.inner.lock();
-            g.last_seq.remove(chat_id);
-            g.subs
-                .values()
-                .filter(|f| f.chat_id == chat_id)
-                .map(|f| Arc::clone(&f.restarted))
-                .collect()
+            let g = self.inner.lock();
+            let of_chat = g.subs.values().filter(|f| f.chat_id == chat_id);
+            of_chat.map(|f| Arc::clone(&f.over)).collect()
         };
-        for restarted in told {
-            restarted();
+        for over in told {
+            over(why);
         }
+    }
+
+    /// The chats somebody follows now.
+    pub fn followed(&self) -> std::collections::BTreeSet<String> {
+        let g = self.inner.lock();
+        g.subs.values().map(|f| f.chat_id.clone()).collect()
     }
 
     pub fn unsubscribe(&self, id: u64) {
@@ -205,7 +223,7 @@ mod tests {
         let id = hub.subscribe(
             "chat-a",
             Arc::new(move |e| seen_a.lock().push((e.chat_id.clone(), e.seq))),
-            Arc::new(|| {}),
+            Arc::new(|_| {}),
         );
         let other = Arc::new(AtomicUsize::new(0));
         let other_count = Arc::clone(&other);
@@ -214,7 +232,7 @@ mod tests {
             Arc::new(move |_| {
                 other_count.fetch_add(1, Ordering::SeqCst);
             }),
-            Arc::new(|| {}),
+            Arc::new(|_| {}),
         );
         for seq in 1..=3 {
             hub.publish(&env("chat-a", seq));

@@ -60,6 +60,8 @@ fn made_here(id: &str, image: &str) -> HostRecord {
     host.setup = Some(MADE_BY.into());
     host.run_shape = Some(RunShape {
         vault_source: "/srv/notes".into(),
+        secrets_source: Some("/srv/secrets".into()),
+        git_key: Some("/srv/keys/vault".into()),
         bind: "0.0.0.0".into(),
         port: 9443,
         image: image.into(),
@@ -110,7 +112,7 @@ case "$1 $2" in
   "start writer-server") gone; : > up; exit 0;;
   "stop -t") gone; rm -f up; exit 0;;
   "rm -f") rm -f image up; exit 0;;
-  "run -d") echo "$label" > label; echo "$image" > image; : > up; exit 0;;
+  "run -d") cat > given; echo "$label" > label; echo "$image" > image; : > up; exit 0;;
   "logs --tail") gone; echo "writer-server: log of $(line image)"; exit 0;;
 esac
 exit 0
@@ -271,8 +273,16 @@ exit 0
         shown.unwrap().as_str().unwrap().to_string()
     }
 
-    /// The old server runs, its record says so, and its volumes were never named to `rm`.
+    /// How often a server was told that it stays, after which it removes what the old one needs.
+    fn accepted(&self) -> usize {
+        let calls = self.stub.calls.lock().unwrap();
+        calls.iter().filter(|cmd| *cmd == "host.accept").count()
+    }
+
+    /// The old server runs, its record says so, and its volumes were never named to `rm`. The new one
+    /// was not told that it stays: the old one still finds its files.
     fn assert_rolled_back(&self, before: &HostRecord) {
+        assert_eq!(self.accepted(), 0);
         assert_eq!(self.container(), (image(OLD), true), "{}", self.log());
         assert_eq!(&self.host(), before);
         assert!(!self.log().contains("volume"), "{}", self.log());
@@ -331,9 +341,16 @@ fn an_update_keeps_the_volumes_the_name_and_the_pairing() {
         "-p 0.0.0.0:9443:8443",
         "-v writer-data:/data",
         "--mount type=bind,source=/srv/notes,target=/data/vault",
+        // a server set up before they were passed has them from its next update on
+        "--security-opt seccomp=/dev/stdin",
+        "--security-opt systempaths=unconfined",
     ] {
         assert!(run.contains(part), "{part}: {run}");
     }
+    // the file the first of them names is what the container was given
+    let given = std::fs::read(s.dir.path().join("given")).unwrap();
+    let given: serde_json::Value = serde_json::from_slice(&given).unwrap();
+    assert_eq!(given["defaultAction"], "SCMP_ACT_ERRNO");
     assert!(run.ends_with(&image(&ours())), "{run}");
     assert!(!log.contains("volume rm") && !log.contains("serve pair"));
     let place = |what: &str| log.find(what).unwrap_or_else(|| panic!("{what}: {log}"));
@@ -346,6 +363,7 @@ fn an_update_keeps_the_volumes_the_name_and_the_pairing() {
     );
     let info = call(&s.app, "server_update_info", json!({"id": "host-1"})).unwrap();
     assert_eq!(info, json!({"managed": true, "available": null}));
+    assert_eq!(s.accepted(), 1);
 }
 
 /// `image inspect` succeeds while Docker already has a cached copy of the image.

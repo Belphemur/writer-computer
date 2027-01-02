@@ -15,7 +15,7 @@ use crate::config::ConfigValue;
 use crate::control::protocol::ControlArgs;
 use crate::features::host::Host;
 use crate::features::scope::{FeatureScope, Spawner};
-use crate::features::Feature;
+use crate::features::{points, Feature};
 use crate::ipc::protocol::{ErrorCode, IpcError};
 use host_agent::HostAgent;
 use matrix::MatrixTransport;
@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::git::api::{SyncState, SYNC_ATTENTION};
 use core::agent::{AgentNotification, AgentPort};
 use core::config::{GatewayConfig, SettingsWriter};
 use core::engine::Engine;
@@ -52,6 +53,9 @@ pub struct GatewayRuntime {
     host: Arc<dyn Host>,
     spawner: Spawner,
     queue: Arc<Mutex<VecDeque<(String, AgentNotification)>>>,
+    /// What the vault's sync needs of the user, not yet said in the control rooms
+    /// (`git.sync-attention`). It is told once, so it waits here for the engine and its worker.
+    attention: Mutex<VecDeque<SyncState>>,
     /// Set by the watcher observer; the worker checks it (never the watcher thread locks the
     /// engine).
     reconcile_pending: AtomicBool,
@@ -106,6 +110,23 @@ fn pump_engine(
     drain_engine(engine, stop, now);
 }
 
+/// What a control room is told (ADR 2026-12-30): how many, never which note or which remote.
+fn attention_line(state: SyncState) -> Option<String> {
+    Some(match state {
+        SyncState::Conflicts { count: 1 } => {
+            "1 note has a conflict. Resolve it in Writer.".to_string()
+        }
+        SyncState::Conflicts { count } => {
+            format!("{count} notes have conflicts. Resolve them in Writer.")
+        }
+        SyncState::NeedsLogin => "Git needs a new login. Set it in Writer.".to_string(),
+        SyncState::HostKeyChanged => {
+            "The Git server's host key changed. Check it in Writer.".to_string()
+        }
+        SyncState::Clear => return None,
+    })
+}
+
 /// Does this watcher batch touch a chat note that is not the gateway's own write?
 fn changed_chat_note(root: &Path, paths: &[PathBuf], own: &[PathBuf]) -> bool {
     paths.iter().any(|path| {
@@ -134,6 +155,7 @@ impl GatewayRuntime {
             host,
             spawner,
             queue: Arc::new(Mutex::new(VecDeque::new())),
+            attention: Mutex::default(),
             reconcile_pending: AtomicBool::new(false),
             clock: Arc::new(now_ms),
             pump_lock: Mutex::new(()),
@@ -227,7 +249,11 @@ impl GatewayRuntime {
             .ok_or_else(|| "the host identity is missing".to_string())?;
         let host_name = self.host_name();
         let config = GatewayConfig::from_lookup(|k| host.global_setting(k));
-        let transport = Arc::new(MatrixTransport::new(&data_dir, host_name)?);
+        let transport = Arc::new(MatrixTransport::over(
+            &data_dir,
+            host_name,
+            host.encrypted_secrets(),
+        )?);
         let host_agent = {
             let inner = self.inner.lock();
             inner
@@ -279,14 +305,46 @@ impl GatewayRuntime {
     /// One agent notification: queue it and make sure a worker drains it (issue #121 M3).
     fn on_notification(self: &Arc<Self>, chat: String, n: AgentNotification) {
         self.queue.lock().push_back((chat, n));
+        // whoever tells this may hold the engine, which is not asked then
+        self.start_worker();
+    }
+
+    /// Git needs the user, or no longer does: what was not said yet is not said then.
+    fn on_sync_attention(self: &Arc<Self>, state: SyncState) {
+        {
+            let mut waiting = self.attention.lock();
+            match state {
+                SyncState::Clear => waiting.clear(),
+                state => waiting.push_back(state),
+            }
+        }
         self.ensure_worker();
     }
 
     fn has_queued(&self) -> bool {
-        !self.queue.lock().is_empty()
+        !self.queue.lock().is_empty() || !self.attention.lock().is_empty()
     }
 
+    /// Start a worker when there is something to do. `inner` is never held while the engine is waited
+    /// for, here and in [`Self::worker_loop`]: who has the engine may have news that needs `inner`.
     fn ensure_worker(self: &Arc<Self>) {
+        let engine = {
+            let inner = self.inner.lock();
+            if inner.stopped || inner.worker_running {
+                return;
+            }
+            inner.engine.clone()
+        };
+        let Some(engine) = engine else {
+            return;
+        };
+        let active = self.has_queued() || engine.lock().wants_worker((self.clock)());
+        if active {
+            self.start_worker();
+        }
+    }
+
+    fn start_worker(self: &Arc<Self>) {
         let (engine, spawner, generation) = {
             let mut inner = self.inner.lock();
             if inner.stopped || inner.worker_running {
@@ -295,13 +353,6 @@ impl GatewayRuntime {
             let Some(engine) = inner.engine.clone() else {
                 return;
             };
-            let active = self.has_queued() || {
-                let mut eng = engine.lock();
-                eng.wants_worker((self.clock)())
-            };
-            if !active {
-                return;
-            }
             inner.worker_running = true;
             inner.worker_generation = inner.worker_generation.wrapping_add(1);
             #[cfg(test)]
@@ -312,6 +363,8 @@ impl GatewayRuntime {
         let spawned = spawner.spawn("gateway-sync", move |token| {
             if let Some(rt) = weak.upgrade() {
                 rt.worker_loop(engine, token, generation);
+                // what came while it was leaving
+                rt.ensure_worker();
             }
         });
         if let Err(e) = spawned {
@@ -355,8 +408,9 @@ impl GatewayRuntime {
             let mut q = self.queue.lock();
             q.drain(..).collect()
         };
+        let attention = std::mem::take(&mut *self.attention.lock());
         let reconcile = self.reconcile_pending.swap(false, Ordering::AcqRel);
-        // fresh timestamp after the long-poll: card expiry, pairing timers and rate windows
+        // fresh timestamp after the long-poll: pairing timers and rate windows
         // never use the pre-sync time
         let after = (self.clock)();
         let synced = {
@@ -373,6 +427,9 @@ impl GatewayRuntime {
             };
             for (chat, n) in items {
                 eng.on_agent_notification(&chat, n, after);
+            }
+            for line in attention.into_iter().filter_map(attention_line) {
+                eng.tell_control_rooms(&line);
             }
             synced
         };
@@ -400,6 +457,7 @@ impl GatewayRuntime {
             }
             let now = (self.clock)();
             let synced = self.sync_pass_checked(&engine, Some(&token), now);
+            let wants = engine.lock().wants_worker(now);
             let keep = {
                 let mut inner = self.inner.lock();
                 if inner.stopped {
@@ -408,10 +466,7 @@ impl GatewayRuntime {
                     }
                     false
                 } else {
-                    let active = self.has_queued() || {
-                        let mut eng = engine.lock();
-                        eng.wants_worker(now)
-                    };
+                    let active = wants || self.has_queued();
                     if !active && inner.worker_generation == generation {
                         inner.worker_running = false;
                     }
@@ -423,13 +478,7 @@ impl GatewayRuntime {
             }
             let delay = if synced {
                 failures = 0;
-                // logged out with a card open, nothing happens before the card expires; the short
-                // cap keeps a login or a new request from waiting on this sleep
-                let quiet = engine.lock().quiet_until();
-                match quiet {
-                    Some(at) => Duration::from_millis(at.saturating_sub(now).clamp(200, 1_000)),
-                    None => Duration::from_millis(200),
-                }
+                Duration::from_millis(200)
             } else {
                 failures = failures.saturating_add(1).min(6);
                 let backoff_ms = 500u64
@@ -493,35 +542,6 @@ impl GatewayRuntime {
         }
         self.reconcile_on_change();
         true
-    }
-
-    /// Names of the agent secret requests waiting in any open chat (names only).
-    fn pending_secret_names(&self) -> Vec<String> {
-        let engine = { self.inner.lock().engine.clone() };
-        engine
-            .map(|e| e.lock().pending_secret_names())
-            .unwrap_or_default()
-    }
-
-    /// Every pending host-agent secret request for `name` (chat, request, project), sorted.
-    fn pending_secret_targets(&self, name: &str) -> Vec<(String, String, Option<String>)> {
-        let engine = { self.inner.lock().engine.clone() };
-        engine
-            .map(|e| e.lock().pending_secret_targets(name))
-            .unwrap_or_default()
-    }
-
-    /// Answer the pending agent secret request `name` (the value is already in the host secret
-    /// store): queue the agent-core call and run the actions outside the engine lock.
-    fn answer_secret(&self, name: &str) -> bool {
-        let Some(engine) = self.engine() else {
-            return false;
-        };
-        let queued = { engine.lock().request_answer_secret(name) };
-        if queued {
-            self.pump(&engine, now_ms());
-        }
-        queued
     }
 
     fn on_workspace_close(&self, label: &str) {
@@ -870,6 +890,12 @@ impl Feature for Gateway {
         let runtime = GatewayRuntime::new(host, scope.spawner())?;
         let managed = scope.manage(runtime);
         let weak = Arc::downgrade(&managed);
+        let sync_weak = weak.clone();
+        points::extend(host, &SYNC_ATTENTION, "gateway", move |a| {
+            if let Some(rt) = sync_weak.upgrade() {
+                rt.on_sync_attention(a.state);
+            }
+        });
         let observer_weak = weak.clone();
         scope
             .observe(Box::new(move |_label, root, paths, own| {
@@ -920,26 +946,6 @@ impl Feature for Gateway {
         command == "gateway.status"
     }
 
-    fn pending_secret_names(&self, host: &dyn Host) -> Vec<String> {
-        runtime(host)
-            .map(|rt| rt.pending_secret_names())
-            .unwrap_or_default()
-    }
-
-    fn pending_secret_targets(
-        &self,
-        host: &dyn Host,
-        name: &str,
-    ) -> Vec<(String, String, Option<String>)> {
-        runtime(host)
-            .map(|rt| rt.pending_secret_targets(name))
-            .unwrap_or_default()
-    }
-
-    fn answer_secret(&self, host: &dyn Host, name: &str) -> bool {
-        runtime(host).is_some_and(|rt| rt.answer_secret(name))
-    }
-
     fn close_host_chat(&self, host: &dyn Host, chat_id: &str) {
         let Some(rt) = runtime(host) else {
             return;
@@ -956,15 +962,22 @@ impl Feature for Gateway {
         rt.ensure_worker();
     }
 
-    fn host_chat_changed(&self, host: &dyn Host, _chat_id: &str) {
+    fn host_chat_changed(&self, host: &dyn Host, chat_id: &str) {
         // the note change was marked as Writer's own write and the watcher observer skipped it;
         // flag the same reconcile the observer sets so the next worker pass mirrors it
-        if let Some(rt) = runtime(host) {
-            rt.reconcile_on_change();
+        let Some(rt) = runtime(host) else {
+            return;
+        };
+        rt.reconcile_on_change();
+        // a chat given to this host is heard before the giver can write to it
+        if let Some(engine) = rt.engine() {
+            engine.lock().note_changed(chat_id);
         }
     }
 }
 
+#[cfg(test)]
+mod attention_tests;
 #[cfg(all(test, unix))]
 mod shared_agent_tests;
 #[cfg(test)]

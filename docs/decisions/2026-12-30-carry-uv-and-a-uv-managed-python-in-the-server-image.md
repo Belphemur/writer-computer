@@ -178,5 +178,6 @@ What it proposes, and does not build:
 
 ## More Information
 
+- **2026-12-31.** The image has one user ([one user under s6-overlay](2026-12-31-run-the-server-image-under-s6-overlay-with-one-user.md)). uv and Python stay root's; "neither user can change them" reads "the user cannot".
 - uv's guide, read on 2026-12-30: <https://docs.astral.sh/uv/guides/integration/docker/>.
 - Revisit when a uv update fails `server-image` for more than two weeks, when uv makes the system certificate store its default (then `UV_TLS_CA_STORE` can go), or when servers need more than one Python.

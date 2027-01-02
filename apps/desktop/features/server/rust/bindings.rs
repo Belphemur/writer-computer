@@ -1,5 +1,8 @@
 //! The server feature's typed IPC surface: its one command list and the TypeScript exporter.
-use super::{commands, connections, login, remote_setup, update};
+use super::{
+    commands, connections, followed_cards, followed_send, git_setup, login, mcp_setup, mcp_signin,
+    remote_setup, secret_send, update,
+};
 use tauri::{Runtime, Wry};
 use tauri_specta::{collect_commands, Builder};
 
@@ -15,9 +18,11 @@ pub fn builder<R: Runtime>() -> Builder<R> {
         .typ::<remote_setup::RemoteProgress>()
         .typ::<login::LoginOutput>()
         .typ::<login::LoginFinished>()
+        .typ::<mcp_signin::McpSignInChanged>()
         .typ::<connections::FollowEventPayload>()
         .typ::<connections::FollowResyncPayload>()
         .typ::<connections::ConnectionStatusPayload>()
+        .typ::<followed_send::ChatSendProgress>()
         .commands(collect_commands![
             commands::server_hosts_list::<Wry>,
             commands::server_setups::<Wry>,
@@ -37,6 +42,17 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_secrets_list::<Wry>,
             commands::server_secret_enter::<Wry>,
             commands::server_secrets_delete::<Wry>,
+            secret_send::server_secrets_send_open::<Wry>,
+            secret_send::server_secrets_import_open::<Wry>,
+            mcp_setup::server_mcp_read::<Wry>,
+            mcp_setup::server_mcp_view::<Wry>,
+            mcp_setup::server_mcp_check::<Wry>,
+            mcp_setup::server_mcp_enter::<Wry>,
+            mcp_setup::server_mcp_send::<Wry>,
+            mcp_setup::server_mcp_close::<Wry>,
+            mcp_signin::server_mcp_sign_in::<Wry>,
+            mcp_signin::server_mcp_sign_in_answer::<Wry>,
+            mcp_signin::server_mcp_sign_in_cancel::<Wry>,
             commands::server_forward_login::<Wry>,
             commands::server_login_start::<Wry>,
             commands::server_login_input::<Wry>,
@@ -55,6 +71,12 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_follow_unsubscribe::<Wry>,
             commands::server_chat_read::<Wry>,
             commands::server_chat_action::<Wry>,
+            followed_cards::server_chat_card_view::<Wry>,
+            followed_cards::server_chat_card_answer::<Wry>,
+            followed_send::server_chat_send::<Wry>,
+            followed_send::server_chat_send_cancel::<Wry>,
+            followed_send::server_chat_picture::<Wry>,
+            followed_send::server_chat_file_stamps::<Wry>,
             commands::server_ownership_take::<Wry>,
             commands::server_ownership_take_cancel::<Wry>,
             commands::server_move_chat_to_host::<Wry>,
@@ -67,6 +89,16 @@ pub fn builder<R: Runtime>() -> Builder<R> {
             commands::server_gateway_status::<Wry>,
             commands::server_gateway_verification_accept::<Wry>,
             commands::server_gateway_verification_reject::<Wry>,
+            git_setup::server_git_defaults::<Wry>,
+            git_setup::server_git_view::<Wry>,
+            git_setup::server_git_prepare::<Wry>,
+            git_setup::server_git_setup::<Wry>,
+            git_setup::server_git_sync::<Wry>,
+            git_setup::server_git_can_add::<Wry>,
+            git_setup::server_git_key_add::<Wry>,
+            git_setup::server_git_tidy::<Wry>,
+            git_setup::server_git_keys_left::<Wry>,
+            git_setup::server_git_remove::<Wry>,
         ])
 }
 
