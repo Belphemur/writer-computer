@@ -1,7 +1,7 @@
 ---
 name: writer-server-mode-campaign
 description: Keep writer-computer server-mode phase state current.
-version: 0.12.28
+version: 0.12.29
 author: Writer maintainers
 license: MIT
 platforms: [linux]
@@ -53,7 +53,7 @@ campaign current so any session resumes from the file, not from context. The fil
 - Tracking issue #117 (phases list), spec §9.2, ADR Implementation Plan + Verification.
 
 - Phases 9 to 14, closed phases: see `references/closed-phases.md`.
-- **Phases 15 to 18 are built (2027-01-01), on `feat/phase-15-server-parity`, PR #134 to the default branch, not merged yet.** 15 a server does what the desktop does, 16 secrets export, import and sending them to a server, 17 images in a server's chats, 18 the desktop's MCP servers on a server and their sign-in. Every lane with its pull request and squash commit, what was left out and the lessons: `references/phase-15-server-parity.md`. Owner rulings and scope: `references/closed-phases.md`, with the five rulings of 2027-01-01 (supported kernel, Landlock as the fallback, global secrets, writing in a followed chat, the SDK crate). The last three lanes are #149 (one bounded picture download), #150 (lasting tool approvals in Writer's store) and #151 (the review threads of #134). PR #152 is not part of it: it lands on its own after #134. What nobody has proven on a real server or in a real window: the "not proven anywhere" lines of `TODOS.md`. Ledger rows 23 to 26.
+- **Phases 15 to 18 are built (2027-01-01), merged into the default branch on 2027-01-01 as `f2529ecc` (PR #134, from `feat/phase-15-server-parity`).** 15 a server does what the desktop does, 16 secrets export, import and sending them to a server, 17 images in a server's chats, 18 the desktop's MCP servers on a server and their sign-in. Every lane with its pull request and squash commit, what was left out and the lessons: `references/phase-15-server-parity.md`. Owner rulings and scope: `references/closed-phases.md`, with the five rulings of 2027-01-01 (supported kernel, Landlock as the fallback, global secrets, writing in a followed chat, the SDK crate). The last three lanes are #149 (one bounded picture download), #150 (lasting tool approvals in Writer's store) and #151 (the review threads of #134). PR #152 is not part of it: it lands on its own after #134. What nobody has proven on a real server or in a real window: the "not proven anywhere" lines of `TODOS.md`. Ledger rows 23 to 26.
 - A PR-wide review answered by parallel fix lanes (the round-3 review of PR #122): load `references/review-fix-lanes.md`.
 
 ## Procedure
