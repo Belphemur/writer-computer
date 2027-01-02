@@ -349,6 +349,39 @@ fn the_agent_commit_goes_first_and_no_user_commit_runs_during_a_turn() {
     assert!(repo.changes().unwrap().is_empty());
 }
 
+/// A message sent right after a turn (or a tool's write that landed after it) finds the turn's version
+/// still to be made: it is made before the user's, which would take its files.
+#[test]
+fn a_turn_that_starts_at_once_finds_the_last_ones_version_made() {
+    let app = app_with(vec![&Git], &[]);
+    let dir = vault();
+    let root = dir.path().canonicalize().unwrap();
+    write(&root, "agent.md", "1");
+    crate::git::setup(&root, crate::git::SetupMode::LocalOnly, "Studio").unwrap();
+    let vaults = runtime::vaults(&desk(&app)).unwrap();
+    vaults.open("main", &root);
+    emit_point(&app, &TURN_STARTED_POINT, &started(&root));
+    write(&root, "agent.md", "2");
+    emit_point(&app, &TURN_FINISHED_POINT, &finished(&root, &["agent.md"]));
+    write(&root, "mine.md", "new");
+    // (no tick in between)
+    emit_point(&app, &TURN_STARTED_POINT, &started(&root));
+    let log = subjects(&root);
+    assert_eq!(log[..2], ["user(add): mine", "agent(edit): Tidy the plan"]);
+
+    // one that cannot be made yet holds the user's back too, and is still made later
+    write(&root, "agent.md", "3");
+    emit_point(&app, &TURN_FINISHED_POINT, &finished(&root, &["agent.md"]));
+    let lock = vaults.write_lock(&root);
+    let held = lock.lock();
+    runtime::turn_started_within(&desk(&app), &started(&root), Duration::from_millis(300));
+    drop(held);
+    assert_eq!(subjects(&root).len(), 3, "nothing was made");
+    emit_point(&app, &TURN_FINISHED_POINT, &finished(&root, &[]));
+    runtime::tick(&desk(&app), later(10));
+    assert_eq!(subjects(&root)[0], "agent(edit): Tidy the plan");
+}
+
 use crate::agent::api::{TURN_FINISHED as TURN_FINISHED_POINT, TURN_STARTED as TURN_STARTED_POINT};
 
 #[test]
@@ -2253,6 +2286,36 @@ fn a_late_finish_of_an_older_turn_leaves_the_newer_turns_start() {
     );
     assert!(ask_turn(&app, &root, "chat-1", 2, "a.md").is_none());
     assert!(!vaults.turn_running("main"));
+}
+
+/// What a tool writes once its turn is over (a Stop does not end it) is told as that turn's, finished
+/// once more: a version of the chat, made also when the next turn runs already.
+#[test]
+fn a_write_after_the_turns_end_is_a_version_of_its_chat() {
+    for next_runs in [false, true] {
+        let app = app_with(vec![&Git], &[]);
+        let (_dir, root) = baseline_vault(&app);
+        let of_turn = |turn: u64, files: &[&str]| TurnFinished {
+            turn,
+            ..finished(&root, files)
+        };
+        start_turn_n(&app, &root, "chat-1", 1);
+        emit_point(&app, &TURN_FINISHED_POINT, &of_turn(1, &[]));
+        if next_runs {
+            start_turn_n(&app, &root, "chat-1", 2);
+        }
+        write(&root, "late.md", "late");
+        emit_point(&app, &TURN_FINISHED_POINT, &of_turn(1, &["late.md"]));
+        if next_runs {
+            emit_point(&app, &TURN_FINISHED_POINT, &of_turn(2, &[]));
+        }
+        runtime::tick(&desk(&app), later(10));
+        let repo = crate::git::Repo::open(&root).unwrap().unwrap();
+        let made = &repo.log(None, 1).unwrap()[0].message;
+        assert_eq!(made.chat.as_deref(), Some("chat-1"), "{next_runs}");
+        assert!(subjects(&root)[0].starts_with("agent("), "{next_runs}");
+        assert!(repo.changes().unwrap().is_empty(), "{next_runs}");
+    }
 }
 
 /// A start hook of turn 1 that comes late, after turn 2's, overwrites nothing of turn 2.

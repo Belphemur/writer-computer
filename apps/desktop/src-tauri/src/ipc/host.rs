@@ -319,12 +319,15 @@ pub trait ChatHandle: Send + Sync {
     /// written or a run finished after the user's late approval, a refusal): a message of its own
     /// on an idle chat, with the next message of a turn that runs. The default does nothing.
     fn note_late(&self, _text: String) {}
-    /// A script's copy-back is about to write these vault-relative paths (ADR 2026-12-10): the chat
-    /// keeps their pre-images for the turn's Changes card. The default, for a chat with no card of
-    /// changes, does nothing.
-    /// Returns the paths whose pre-image could not be kept (those are not written); the default
-    /// keeps none and refuses none.
-    fn note_vault_writes(&self, _rels: &[String]) -> Vec<String> {
+    /// Hears what one call of a tool of Writer's changes in the vault (`vault_writes::reported`), for
+    /// the Changes card of the turn in which this handle was asked for: a call asks for its handle when
+    /// it starts. The default, for a chat with no card of changes, hears nothing.
+    fn ledger(&self) -> Option<Box<dyn crate::vault_writes::Ledger>> {
+        None
+    }
+    /// Of the vault-relative paths `rels`, those Undo could not bring back once they are changed: a
+    /// script's copy-back (ADR 2026-12-10) does not change them. The default refuses none.
+    fn without_undo(&self, _rels: &[String]) -> Vec<String> {
         Vec::new()
     }
     /// A place for one run of this chat (a Python run, a skill's script), asked at its start and

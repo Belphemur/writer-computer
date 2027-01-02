@@ -2029,18 +2029,18 @@ mod secrets {
             .worker_threads(1)
             .build()
             .unwrap();
-        let link = crate::ipc::server::DirectLink {
-            dispatcher: Arc::new(crate::ipc::server::Dispatcher::new(
+        let link = crate::ipc::server::DirectLink::new(
+            Arc::new(crate::ipc::server::Dispatcher::new(
                 crate::ipc::Registry::new(ipc::COMMANDS.iter()),
                 h.clone(),
             )),
-            runtime: rt.handle().clone(),
-            caller: crate::ipc::InAppCaller {
+            rt.handle().clone(),
+            crate::agent::ports::InAppCall {
                 chat: "chat-1".into(),
                 tool_call: Some("toolu_1".into()),
+                alive: Arc::new(|| true),
             },
-            alive: Arc::new(|| true),
-        };
+        );
 
         let argv = vec![
             format!("vault={}", h.vault.display()),
@@ -3215,15 +3215,15 @@ mod secrets {
             h.clone(),
         ));
         let ask = |chat: &str| {
-            let link = crate::ipc::server::DirectLink {
-                dispatcher: dispatcher.clone(),
-                runtime: rt.handle().clone(),
-                caller: crate::ipc::InAppCaller {
+            let link = crate::ipc::server::DirectLink::new(
+                dispatcher.clone(),
+                rt.handle().clone(),
+                crate::agent::ports::InAppCall {
                     chat: chat.into(),
                     tool_call: Some("toolu_1".into()),
+                    alive: std::sync::Arc::new(|| true),
                 },
-                alive: std::sync::Arc::new(|| true),
-            };
+            );
             let env = Env::for_chat(
                 data.path().to_path_buf(),
                 chat,
@@ -3275,15 +3275,15 @@ mod secrets {
             h.clone(),
         ));
         let ask = |argv: Vec<String>| {
-            let link = crate::ipc::server::DirectLink {
-                dispatcher: dispatcher.clone(),
-                runtime: rt.handle().clone(),
-                caller: crate::ipc::InAppCaller {
+            let link = crate::ipc::server::DirectLink::new(
+                dispatcher.clone(),
+                rt.handle().clone(),
+                crate::agent::ports::InAppCall {
                     chat: "chat-1".into(),
                     tool_call: None,
+                    alive: std::sync::Arc::new(|| true),
                 },
-                alive: std::sync::Arc::new(|| true),
-            };
+            );
             let env = Env::for_chat(
                 data.path().to_path_buf(),
                 "chat-1",
@@ -3380,15 +3380,15 @@ mod secrets {
         ));
         // `carrier` made the call; the arguments name `named` (the environment's chat)
         let ask = |carrier: &str, named: &str| {
-            let link = crate::ipc::server::DirectLink {
-                dispatcher: dispatcher.clone(),
-                runtime: rt.handle().clone(),
-                caller: crate::ipc::InAppCaller {
+            let link = crate::ipc::server::DirectLink::new(
+                dispatcher.clone(),
+                rt.handle().clone(),
+                crate::agent::ports::InAppCall {
                     chat: carrier.into(),
                     tool_call: None,
+                    alive: Arc::new(|| true),
                 },
-                alive: Arc::new(|| true),
-            };
+            );
             let env = Env::for_chat(
                 data.path().to_path_buf(),
                 named,

@@ -98,6 +98,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
         in_host: IN_HOST,
+        own_version: true,
         row: words("Restored a version of", "Restoring a version of"),
         ..cmd!(
             "git:restore",
@@ -114,6 +115,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
         in_host: IN_HOST,
+        own_version: true,
         // without a remote it only saves a version: words true for both outcomes
         row: words("Ran version history sync", "Running version history sync"),
         ..cmd!(
@@ -131,6 +133,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
         in_host: IN_HOST,
+        own_version: true,
         row: words("Resolved a conflict in", "Resolving a conflict in"),
         ..cmd!(
             "git:resolve",
@@ -147,6 +150,7 @@ pub static COMMANDS: &[CommandSpec] = &[
     CommandSpec {
         feature: FEATURE,
         in_host: IN_HOST,
+        own_version: true,
         row: words("Saved a version", "Saving a version"),
         ..cmd!(
             "git:commit",

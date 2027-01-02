@@ -37,10 +37,10 @@ command is kept by project in the server's secret store, and the agent is told "
 write Claude's settings files any more; rules saved there before stay in force
 ([decision](../../../../docs/decisions/2027-01-01-keep-a-servers-lasting-tool-approvals-in-writers-store-never-in-the-agents-settings-file.md)).
 
-**Open beside it: #152** (`fix/p15-7-tool-writes-author`), what Writer's own tools write in a turn belongs to the turn.
-The container proof found the bug, and the desktop has it too. Its review refused the first fix: the Undo could
-delete a moved image, or a note renamed by case only. It lands on its own after #134, once a move is recorded as a
-move and undone by renaming back. Never merge it with #134 to save a round.
+**Landed after it: #152** (`fix/p15-7-tool-writes-author`), what Writer's own tools write in a turn belongs to the turn.
+The container proof found the bug, and the desktop had it too. Three data-loss reviews refused its Undo; two fix
+passes closed what the first two found. The maintainer accepted the third review's cases on 2027-01-02 ("undo is a
+rarely used feature and anyway we have git repo under the vault for it"): they are listed in spec 6.5 and `TODOS.md`.
 
 **Lessons:**
 

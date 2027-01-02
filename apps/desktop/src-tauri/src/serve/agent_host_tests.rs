@@ -142,25 +142,14 @@ impl AgentHost {
     /// Call one of Writer's tools from inside the chat: the running agent asks for it over its own
     /// stream, and its answer is the reply. How long that took is the second value.
     fn tool(&self, chat: &HostChat, name: &str, arguments: Value) -> (String, Duration) {
-        let call = json!({"name": name, "arguments": arguments});
         let began = std::time::Instant::now();
-        let answer = self.answer_to(chat, || {
-            self.send(chat, &format!("[fake:in-process-call] {call}"));
-        });
+        let answer = tool_of(&self.served, chat, name, arguments);
         (answer, began.elapsed())
     }
 
     /// What the tool call of the chat answers once `act` was done, at the end of its turn.
     fn answer_to(&self, chat: &HostChat, act: impl FnOnce()) -> String {
-        let answers = || self.note(chat).matches("IN-PROCESS:").count();
-        let before = answers();
-        act();
-        wait_for("the call answered", || answers() > before);
-        wait_for("the turn ended", || {
-            !self.chats().turn(&chat.chat_id).running
-        });
-        let note = self.note(chat);
-        note.rsplit("IN-PROCESS:").next().unwrap().to_string()
+        answer_of(&self.served, chat, act)
     }
 
     fn open_cards(&self, chat: &HostChat) -> Vec<OpenCard> {
@@ -210,6 +199,32 @@ impl AgentHost {
     fn control(&self, command: &str, args: Value) -> Result<Value, IpcError> {
         self.served.control(command, args)
     }
+}
+
+/// [`AgentHost::answer_to`] of a host that is already inside another rig.
+fn answer_of(served: &Served, chat: &HostChat, act: impl FnOnce()) -> String {
+    let chats = crate::features::host_chats(&served.host.features().unwrap()).unwrap();
+    let note = || {
+        chat_store::load(&served.root, &chat.chat_id)
+            .map(|(_, text)| text)
+            .unwrap()
+    };
+    let answers = || note().matches("IN-PROCESS:").count();
+    let before = answers();
+    act();
+    wait_for("the call answered", || answers() > before);
+    wait_for("the turn ended", || !chats.turn(&chat.chat_id).running);
+    note().rsplit("IN-PROCESS:").next().unwrap().to_string()
+}
+
+/// What Writer's tool `name` answers when the running agent of `chat` calls it over its own stream.
+pub(crate) fn tool_of(served: &Served, chat: &HostChat, name: &str, arguments: Value) -> String {
+    let call = json!({"name": name, "arguments": arguments});
+    answer_of(served, chat, || {
+        let chats = crate::features::host_chats(&served.host.features().unwrap()).unwrap();
+        let text = format!("[fake:in-process-call] {call}");
+        send_to(&chats, chat, None, HostMessage::text(&text)).unwrap_or_else(|e| panic!("{e}"));
+    })
 }
 
 fn device(served: &Served) -> String {

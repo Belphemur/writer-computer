@@ -859,19 +859,52 @@ fn commit_user_checked(
     result.map(|c| c.is_some())
 }
 
-fn commit_agent(host: &dyn Host, label: &str, turn: &AgentTurn) {
-    let Some(v) = vaults(host) else { return };
-    let Some(root) = v.root_of(label) else { return };
+/// The versions of the turns that ended and wait for the ticker, made now: a user's version made before
+/// them would take their files. `false` when one could not be made in `budget` (it stays first in
+/// line), so no user's version may be made either.
+fn commit_ended_turns(host: &dyn Host, v: &Vaults, label: &str, deadline: Instant) -> bool {
+    let next = || v.with(label, |vault| vault.cadence.take_ended()).flatten();
+    while let Some(turn) = next() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if !commit_agent(host, label, &turn, Some(left)) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Makes the version of `turn`, in `budget` when one is given. `false`: it is still to be made, and
+/// queued for that.
+fn commit_agent(host: &dyn Host, label: &str, turn: &AgentTurn, budget: Option<Duration>) -> bool {
+    let Some(v) = vaults(host) else { return true };
+    let Some(root) = v.root_of(label) else {
+        return true;
+    };
+    let wait = || {
+        v.with(label, |vault| vault.cadence.requeue(turn.clone()));
+        false
+    };
     let _busy = Busy::new(&v.committing);
     let lock = v.write_lock(&root);
-    let _write = lock.lock();
+    let asked = Instant::now();
+    let _write = match budget {
+        Some(b) => match lock.try_lock_for(b) {
+            Some(guard) => guard,
+            None => return wait(),
+        },
+        None => lock.lock(),
+    };
     let dev = device::name();
     recover_now(host, label, &root, &dev);
     let lfs = lfs_of(host, label, false);
     ensure_lfs_installed(host, &v, &root, lfs);
-    let Some(exec) = commit_exec(host, None) else {
-        return;
+    let left = budget.map(|b| b.saturating_sub(asked.elapsed()));
+    let Some(exec) = commit_exec(host, left) else {
+        return true;
     };
+    if exec.too_short_to_sign() && git::signs_commits(&root) {
+        return wait();
+    }
     let made = git::commit_agent_with(&root, turn, "Agent turn", &dev, lfs, Some(&exec));
     let kept_out = git::host::kept_out(&root, &turn.files);
     v.with(label, |vault| vault.kept_out = kept_out);
@@ -886,9 +919,11 @@ fn commit_agent(host: &dyn Host, label: &str, turn: &AgentTurn) {
             announce(host, label);
         }
         Ok(None) => {}
+        Err(git::Error::OutOfTime) => return wait(),
         Err(git::Error::Operation(_)) => announce(host, label),
         Err(e) => {
             log::warn!(target: "git", "git: agent commit failed: {}", failure_log(&e));
+            let waits = matches!(e, git::Error::Signing { .. });
             v.set_error(label, Some(&e));
             if matches!(e, git::Error::Signing { .. }) {
                 // the turn's commit stays queued, first in line at the retry
@@ -900,8 +935,10 @@ fn commit_agent(host: &dyn Host, label: &str, turn: &AgentTurn) {
             }
             v.identity.forget(&root);
             announce(host, label);
+            return !waits;
         }
     }
+    true
 }
 
 /// Finishes a sync that was interrupted after it moved the branch, telling the window's editors
@@ -1101,7 +1138,9 @@ pub fn tick(host: &dyn Host, now: Instant) {
                 // the sync owns the repository: the turn's commit goes at the next pass
                 v.with(&label, |vault| vault.cadence.requeue(turn));
             }
-            Some(Action::CommitAgent(turn)) => commit_agent(host, &label, &turn),
+            Some(Action::CommitAgent(turn)) => {
+                commit_agent(host, &label, &turn, None);
+            }
             _ => {}
         }
         if let Some(n) = v
@@ -1236,6 +1275,9 @@ pub(super) fn turn_started_within(host: &dyn Host, args: &TurnStarted, budget: D
                 false
             } else if v.held(&label) {
                 log::info!(target: "git", "git: turn start: the save is skipped, a signature failed a moment ago (the signer is known blocked)");
+                false
+            } else if !commit_ended_turns(host, &v, &label, deadline) {
+                log::warn!(target: "git", "git: turn start: the save is skipped, an earlier turn's version could not be made yet");
                 false
             } else {
                 let saved = commit_user_with(

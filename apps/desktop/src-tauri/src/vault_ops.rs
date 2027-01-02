@@ -850,6 +850,17 @@ fn give_name(
     }
 }
 
+/// Gives the file at `from` the path `to`, never over anything (`false` when something is there, and
+/// the file stays): the content has the new name before it loses the old one.
+pub(crate) fn rename_new(from: &Path, to: &Path) -> std::io::Result<bool> {
+    let ((folder, name), (into, as_name)) = (Folder::of(from)?, Folder::of(to)?);
+    if !give_name(&folder, name, &into, as_name)? {
+        return Ok(false);
+    }
+    folder.remove(name)?;
+    Ok(true)
+}
+
 /// How a new entry is named when its plain name is taken: the value is the first number it gets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Numbering {
@@ -984,6 +995,12 @@ pub fn remove_file(abs: &Path) -> Result<(), VaultOpError> {
 /// knows and looked at there: what a save put at `abs` a moment ago gets its name back, or a numbered
 /// one beside it when another save has the name by then. It is only ever removed once it has one.
 pub fn remove_file_if_unchanged(abs: &Path, seen: &Seen) -> Result<bool, VaultOpError> {
+    // one change, whatever steps it takes: a file that got its name back was not removed
+    let removed = |r: &Result<bool, VaultOpError>| !matches!(r, Ok(false));
+    crate::vault_writes::changing_when(abs, || remove_unchanged(abs, seen), removed)
+}
+
+fn remove_unchanged(abs: &Path, seen: &Seen) -> Result<bool, VaultOpError> {
     if !seen.holds(abs) {
         return Ok(false);
     }
@@ -1680,6 +1697,13 @@ pub fn stamp_turn_note(root: &Path, rel: &str, pre: &TurnPre, end: Option<&str>)
         if crate::index::exempt::covers(root, rel, text) {
             return Err(());
         }
+        // a file the turn made that says when it was created is not made now (one moved here, or a
+        // copy): that is set once
+        let dated = || note_stamp::facts(rel, text, s.zone).created_at.is_some();
+        let pre = match pre {
+            TurnPre::Text(None) if dated() => &TurnPre::Changed,
+            pre => pre,
+        };
         let out = match pre {
             TurnPre::Text(old) => note_stamp::stamp(old.as_deref(), text, s.now_ms, s.zone),
             // no earlier text to keep `created_at` from: only `updated_at` moves, as for any
@@ -3172,12 +3196,20 @@ mod tests {
         assert!(after.contains("created_at: 2026-12-01T10:00:00Z"));
         assert!(!after.contains("updated_at: 2026-12-18\n"), "{after}");
         assert!(after.contains("updated_at: 20"), "{after}");
-        // a note the turn created gets both keys, whatever the agent wrote in them
+        // a note the turn created gets both keys: what is no time is not a `created_at`
+        for made in ["New\n", "---\ncreated_at: soon\n---\nNew\n"] {
+            put(&r, "a/new.md", made);
+            assert!(stamp_turn_note(&r, "a/new.md", &TurnPre::Text(None), None));
+            let created = get(&r, "a/new.md");
+            assert!(!created.contains("soon"), "{created}");
+            assert!(created.contains("created_at: 20") && created.contains("updated_at: 20"));
+        }
+        // one that says when it was created was somewhere before (a move the turn did not see)
         put(&r, "a/new.md", "---\ncreated_at: 1999-01-01\n---\nNew\n");
         assert!(stamp_turn_note(&r, "a/new.md", &TurnPre::Text(None), None));
-        let created = get(&r, "a/new.md");
-        assert!(!created.contains("1999"), "{created}");
-        assert!(created.contains("created_at: 20") && created.contains("updated_at: 20"));
+        let moved = get(&r, "a/new.md");
+        assert!(moved.contains("created_at: 1999-01-01\n"), "{moved}");
+        assert!(moved.contains("updated_at: 20"), "{moved}");
         // a body the turn left as it found it, and the keys the only difference: put back as found
         put(&r, "a/same.md", OLD);
         put(

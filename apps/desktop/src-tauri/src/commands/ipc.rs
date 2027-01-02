@@ -35,15 +35,11 @@ pub struct AppDispatch<R: tauri::Runtime>(pub AppHandle<R>);
 impl<R: tauri::Runtime> crate::agent::ports::AppLinkPort for AppDispatch<R> {
     fn link(&self, call: crate::agent::ports::InAppCall) -> Arc<dyn crate::cli::AppLink> {
         match self.0.try_state::<InAppIpc>() {
-            Some(ipc) => Arc::new(server::DirectLink {
-                dispatcher: Arc::clone(&ipc.0),
-                runtime: tauri::async_runtime::handle().inner().clone(),
-                caller: crate::ipc::InAppCaller {
-                    chat: call.chat,
-                    tool_call: call.tool_call,
-                },
-                alive: call.alive,
-            }),
+            Some(ipc) => Arc::new(server::DirectLink::new(
+                Arc::clone(&ipc.0),
+                tauri::async_runtime::handle().inner().clone(),
+                call,
+            )),
             // not set up yet (or no app data folder): said as the app not answering
             None => Arc::new(crate::agent::ports::NoAppLink),
         }

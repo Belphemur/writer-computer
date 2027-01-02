@@ -10041,6 +10041,219 @@ fn the_cli_gets_the_servers_handshake_before_the_start_answer_and_its_call_reach
     assert!(!h.app_data().join("agent-run").exists());
 }
 
+/// The app's link as it is on both hosts where a tool writes: the chat hears it (`ipc::server`).
+struct ChatLink {
+    chat: crate::ipc::chat::SessionChat,
+    /// Runs when the call's tool is about to run, on its thread.
+    at_work: Arc<dyn Fn() + Send + Sync>,
+}
+
+#[derive(Clone)]
+struct ChatLinkPort {
+    chat: Arc<Mutex<Option<Arc<super::runner::Session>>>>,
+    at_work: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl super::ports::AppLinkPort for ChatLinkPort {
+    fn link(&self, _: super::ports::InAppCall) -> Arc<dyn crate::cli::AppLink> {
+        let session = self.chat.lock().clone().expect("the chat is set");
+        Arc::new(ChatLink {
+            chat: crate::ipc::chat::SessionChat::new(session),
+            at_work: Arc::clone(&self.at_work),
+        })
+    }
+}
+
+impl crate::cli::AppLink for ChatLink {
+    fn call(
+        &self,
+        _: &crate::cli::Env,
+        _: &str,
+        _: Option<&Path>,
+        _: crate::ipc::protocol::Routing,
+        _: rmpv::Value,
+    ) -> Result<rmpv::Value, crate::ipc::client::ClientError> {
+        Err(crate::ipc::client::ClientError::NotRunning)
+    }
+
+    fn ledger(&self) -> Option<Box<dyn crate::vault_writes::Ledger>> {
+        (self.at_work)();
+        crate::ipc::ChatHandle::ledger(&self.chat)
+    }
+}
+
+/// A file one of Writer's in-process tools writes is on the turn's Changes card with its diff and an
+/// Undo, and a note is stamped once more at the turn's end, never `created_at`.
+#[test]
+fn what_an_in_process_tool_writes_is_on_the_card_with_its_undo() {
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let note = h.root.join("Plan.md");
+    let before =
+        "---\ncreated_at: 2026-01-01T00:00:00Z\nupdated_at: 2026-01-01T00:00:00Z\n---\none\n";
+    std::fs::write(&note, before).unwrap();
+    let call = |id: &str, name: &str, args: &str| {
+        format!(
+            r#"{{"type":"control_request","request_id":"{id}","request":{{"subtype":"mcp_message","server_name":"writer","message":{{"method":"tools/call","params":{{"name":"{name}","arguments":{args},"_meta":{{"claudecode/toolUseId":"toolu_{id}"}}}},"jsonrpc":"2.0","id":7}}}}}}"#
+        )
+    };
+    let turn = std::fs::read_to_string(fixture("synthetic-in-process-call-turn")).unwrap();
+    let mut lines: Vec<String> = turn.lines().map(String::from).collect();
+    lines.splice(
+        1..3,
+        [
+            call("w1", "append", r#"{"path":"Plan.md","content":"two"}"#),
+            call("w2", "create", r#"{"path":"New.md","content":"new"}"#),
+            call("w3", "read", r#"{"path":"Plan.md"}"#),
+        ],
+    );
+    std::fs::write(h.fdir.join("derived.jsonl"), lines.join("\n") + "\n").unwrap();
+    let turns = format!("{}\n", h.fdir.join("derived.jsonl").display());
+    std::fs::write(h.fdir.join("turns.txt"), turns).unwrap();
+    let chat: Arc<Mutex<Option<Arc<super::runner::Session>>>> = Arc::default();
+    let port = ChatLinkPort {
+        chat: Arc::clone(&chat),
+        at_work: Arc::new(|| ()),
+    };
+    h.sessions.ports().set_app_link(Arc::new(port));
+    start_wired_chat(&h);
+    *chat.lock() = h.sessions.by_chat(CHAT);
+    h.send(CHAT, "write");
+
+    let summary = turn_changes(&mut h);
+    let files: Vec<(&str, ChangeStatus)> = summary
+        .files
+        .iter()
+        .map(|f| (f.path.as_str(), f.status))
+        .collect();
+    assert_eq!(
+        files,
+        [
+            ("Plan.md", ChangeStatus::Modified),
+            ("New.md", ChangeStatus::Added)
+        ]
+    );
+    assert!(summary
+        .files
+        .iter()
+        .all(|f| !f.no_diff && f.origin != ChangeOrigin::Command));
+    assert!(!summary.bash);
+    let now = std::fs::read_to_string(&note).unwrap();
+    assert!(now.contains("created_at: 2026-01-01T00:00:00Z"), "{now}");
+    assert_eq!(now.matches("updated_at:").count(), 1, "{now}");
+    let changes = h.sessions.changes();
+    let paths = ["Plan.md".to_string(), "New.md".to_string()];
+    let out = changes
+        .revert(CHAT, &summary.turn_id, &h.root, &paths)
+        .unwrap();
+    assert!(
+        out.iter().all(|r| r.result == RevertResult::Reverted),
+        "{out:?}"
+    );
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), before);
+    assert!(!h.root.join("New.md").exists());
+    chat.lock().take();
+}
+
+/// A Stop ends the turn, not the tool that runs in it: what the tool writes then is a record of its own
+/// under the turn it was called in, with no Undo, and never the next turn's.
+#[test]
+fn what_a_tool_writes_after_a_stop_is_not_the_next_turns() {
+    use crate::agent::api::{self, FileChangeKind};
+    let mut h = Harness::new(&["ok-turn"], "normal");
+    let note = h.root.join("Plan.md");
+    std::fs::write(&note, "old\n").unwrap();
+    let call = r#"{"type":"control_request","request_id":"w1","request":{"subtype":"mcp_message","server_name":"writer","message":{"method":"tools/call","params":{"name":"append","arguments":{"path":"Plan.md","content":"late"}},"jsonrpc":"2.0","id":7}}}"#;
+    let turn = std::fs::read_to_string(fixture("synthetic-in-process-call-turn")).unwrap();
+    let mut lines: Vec<&str> = turn.lines().collect();
+    lines.splice(1..3, [call]);
+    std::fs::write(h.fdir.join("derived.jsonl"), lines.join("\n") + "\n").unwrap();
+    let turns = format!(
+        "{}\n{}\n",
+        h.fdir.join("derived.jsonl").display(),
+        fixture("ok-turn").display()
+    );
+    std::fs::write(h.fdir.join("turns.txt"), turns).unwrap();
+    // the turns that end, as Git hears them: the number, the files
+    type Ended = (u64, Vec<(FileChangeKind, String)>);
+    let ended: Arc<Mutex<Vec<Ended>>> = Arc::default();
+    let log = Arc::clone(&ended);
+    h.sessions
+        .points()
+        .extend_raw(&api::TURN_FINISHED, "probe-ended", move |t| {
+            let files = t.files.iter().map(|f| (f.kind, f.path.clone())).collect();
+            log.lock().push((t.turn, files));
+        });
+    let (at_work, working) = std::sync::mpsc::channel();
+    let (go, released) = std::sync::mpsc::channel::<()>();
+    let (at_work, released) = (Mutex::new(at_work), Mutex::new(released));
+    let chat: Arc<Mutex<Option<Arc<super::runner::Session>>>> = Arc::default();
+    let port = ChatLinkPort {
+        chat: Arc::clone(&chat),
+        at_work: Arc::new(move || {
+            at_work.lock().send(()).unwrap();
+            released
+                .lock()
+                .recv_timeout(crate::test_script::PATIENCE)
+                .unwrap();
+        }),
+    };
+    h.sessions.ports().set_app_link(Arc::new(port));
+    start_wired_chat(&h);
+    *chat.lock() = h.sessions.by_chat(CHAT);
+    h.send(CHAT, "write");
+    working.recv_timeout(crate::test_script::PATIENCE).unwrap();
+    h.sessions.cancel("w", CHAT).unwrap();
+    h.turn_finished(CHAT);
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), "old\n");
+    go.send(()).unwrap();
+
+    let late = turn_changes(&mut h);
+    let listed: Vec<&str> = late.files.iter().map(|f| f.path.as_str()).collect();
+    assert_eq!(listed, ["Plan.md"]);
+    let written = std::fs::read_to_string(&note).unwrap();
+    assert!(written.contains("late"), "{written}");
+    let undo = |h: &Harness| {
+        let detail = h.sessions.changes().detail(CHAT, &late.turn_id, &h.root);
+        detail.unwrap().files[0].undo
+    };
+    assert_eq!(undo(&h), UndoState::Unavailable);
+    h.wait_until("the late version is asked for", || ended.lock().len() == 2);
+    {
+        let ended = ended.lock();
+        assert_eq!(
+            ended[0],
+            (ended[1].0, vec![]),
+            "the turn itself wrote nothing"
+        );
+        let edit = (FileChangeKind::Edit, "Plan.md".to_string());
+        assert_eq!(ended[1].1, [edit]);
+    }
+
+    // the user works on the note, and the next turn writes nothing
+    let mine = format!("{written}an hour of work\n");
+    std::fs::write(&note, &mine).unwrap();
+    // (a fake that the Stop killed counts its turns from one again)
+    h.set_turns(&["ok-turn"]);
+    h.send(CHAT, "next");
+    assert_eq!(h.turn_finished(CHAT), TurnFinishReason::Completed);
+    h.wait_until("the next turn ended", || ended.lock().len() == 3);
+    assert_eq!(ended.lock()[2].1, []);
+    h.drain();
+    let cards = h
+        .seen
+        .iter()
+        .filter(|e| matches!(e.event, AgentEvent::TurnChanges(_)));
+    assert_eq!(cards.count(), 1, "no card for the next turn");
+    let out = h
+        .sessions
+        .changes()
+        .revert(CHAT, &late.turn_id, &h.root, &["Plan.md".into()])
+        .unwrap();
+    assert_eq!(out[0].result, RevertResult::Unavailable);
+    assert_eq!(std::fs::read_to_string(&note).unwrap(), mine);
+    chat.lock().take();
+}
+
 #[test]
 fn each_chats_in_process_call_reaches_the_app_as_that_chat() {
     let mut h = Harness::new(&["synthetic-in-process-call-turn"], "normal");

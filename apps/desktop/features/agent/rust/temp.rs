@@ -906,18 +906,18 @@ mod tests {
         }
 
         fn env(&self, chat: &str) -> Env {
-            let link = crate::ipc::server::DirectLink {
-                dispatcher: Arc::new(crate::ipc::server::Dispatcher::new(
+            let link = crate::ipc::server::DirectLink::new(
+                Arc::new(crate::ipc::server::Dispatcher::new(
                     Registry::new(IPC.iter()),
                     self.host.clone(),
                 )),
-                runtime: self.rt.handle().clone(),
-                caller: InAppCaller {
+                self.rt.handle().clone(),
+                crate::agent::ports::InAppCall {
                     chat: chat.into(),
                     tool_call: None,
+                    alive: Arc::new(|| true),
                 },
-                alive: Arc::new(|| true),
-            };
+            );
             Env::for_chat(
                 self.data.clone(),
                 chat,

@@ -17,6 +17,7 @@ pub mod binary;
 mod boundary_tests;
 pub mod branch;
 pub mod branch_notes;
+pub(crate) mod call_changes;
 pub mod card_note;
 pub mod cards;
 pub mod changes;
@@ -77,6 +78,8 @@ pub mod title;
 pub mod tool_keys;
 pub mod tool_route;
 pub mod tool_table;
+#[cfg(test)]
+mod tool_turn_tests;
 pub mod transport;
 #[cfg(test)]
 pub(crate) mod transport_tests;

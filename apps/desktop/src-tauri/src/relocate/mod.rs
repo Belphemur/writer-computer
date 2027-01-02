@@ -121,6 +121,23 @@ fn same_file(a: &Path, b: &Path) -> bool {
     }
 }
 
+/// Are `a` and `b` two spellings of one entry of a folder (a disk that ignores case)? Two entries
+/// that are one file (hard links) are not.
+pub(crate) fn same_entry(a: &Path, b: &Path) -> bool {
+    let fold = |p: &Path| crate::index::resolve::lower(&p.to_string_lossy());
+    if a == b {
+        return true;
+    }
+    if fold(a) != fold(b) || !same_file(a, b) {
+        return false;
+    }
+    let listed = |p: &Path| {
+        let (folder, name) = open_folder::Folder::of(p).ok()?;
+        Some(folder.names().ok()?.iter().any(|n| n == name))
+    };
+    !(listed(a) == Some(true) && listed(b) == Some(true))
+}
+
 fn name_of(path: &str) -> &str {
     path.rfind('/').map_or(path, |i| &path[i + 1..])
 }
@@ -596,8 +613,22 @@ fn temp_beside(target: &Path) -> PathBuf {
 }
 
 /// Renames by the folders that hold both names (`open_folder`): the paths come with their links
-/// resolved, and one put on the way since is an error.
+/// resolved, and one put on the way since is an error. It is one move to whoever listens
+/// (`vault_writes`), also when it takes two steps.
 fn rename_atomic(from: &Path, to: &Path, case_only: bool) -> std::io::Result<()> {
+    crate::vault_writes::moving(from, to, || rename_steps(from, to, case_only))
+}
+
+/// Gives the file at `from`, which a move brought there, its path `to` back, never over another file
+/// (`false` when one is there).
+pub(crate) fn put_back(from: &Path, to: &Path) -> std::io::Result<bool> {
+    if same_entry(from, to) {
+        return rename_atomic(from, to, true).map(|()| true);
+    }
+    vault_ops::rename_new(from, to)
+}
+
+fn rename_steps(from: &Path, to: &Path, case_only: bool) -> std::io::Result<()> {
     if case_only {
         let tmp = temp_beside(from);
         open_folder::rename(from, &tmp)?;

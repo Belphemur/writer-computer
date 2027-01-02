@@ -2972,6 +2972,94 @@ fn a_message_after_a_crash_mid_turn_never_runs_under_the_dead_turns_number() {
     );
 }
 
+fn call_started(id: &str, tool: &str) -> AgentEvent {
+    AgentEvent::ToolCallStarted {
+        tool_call_id: id.into(),
+        tool: tool.into(),
+        parent_tool_call_id: None,
+        message_id: "m2".into(),
+        foreign: false,
+    }
+}
+
+/// The turn is open as soon as what the watcher reports can be a command's: the call is announced (or
+/// allowed), and its input comes in an event of its own.
+#[test]
+fn a_change_reported_before_the_commands_input_is_the_turns() {
+    for asked in [false, true] {
+        let w = Window::new(2.0);
+        let (a, fa) = w.idle_chat(1);
+        let note = w.root.join("n.md");
+        a.send(message("one")).unwrap();
+        wait_for("written", || sent(&fa).len() == 1);
+        if asked {
+            let mut card = permission("p1");
+            if let AgentEvent::PermissionRequest {
+                tool, tool_call_id, ..
+            } = &mut card
+            {
+                *tool = "Bash".into();
+                *tool_call_id = Some("sh".into());
+            }
+            fa.events(vec![started(), card, call_started("sh", "Bash")]);
+            wait_for("the card", || {
+                let allow = PermissionDecision::Allow;
+                a.permission("p1", allow, None, None, None).is_ok()
+            });
+        } else {
+            fa.events(vec![started(), call_started("sh", "Bash")]);
+        }
+        let changes = w.sessions.changes();
+        wait_for("the turn is open", || {
+            changes.open_turn_id(&a.chat_id).is_some()
+        });
+        std::fs::write(&note, "the command's\n").unwrap();
+        a.vault_paths_changed(std::slice::from_ref(&note), Instant::now());
+        fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+        wait_for("the card of the turn", || !cards(&a).is_empty());
+        assert_eq!(cards(&a)[0].files[0].path, "n.md", "asked={asked}");
+    }
+}
+
+/// After a lost stream one batch can say a whole turn: nothing of it is left open for the next one.
+#[test]
+fn a_batch_that_ends_the_turn_leaves_none_open() {
+    let w = Window::new(2.0);
+    let (a, fa) = w.idle_chat(1);
+    let note = w.root.join("n.md");
+    std::fs::write(&note, "before\n").unwrap();
+    a.send(message("one")).unwrap();
+    wait_for("written", || sent(&fa).len() == 1);
+    let input = |id: &str, input: serde_json::Value| AgentEvent::ToolCallInput {
+        tool_call_id: id.into(),
+        input,
+        writer_command: None,
+    };
+    fa.events(vec![
+        started(),
+        call_started("ed", "Edit"),
+        input("ed", json!({"file_path": note})),
+        call_started("sh", "Bash"),
+        input("sh", json!({"command": "make"})),
+        finished_event(TurnFinishReason::Completed),
+    ]);
+    fa.events(vec![text("after")]);
+    wait_for("the next line", || {
+        has(&a.snapshot(0).1, |e| matches!(e, AgentEvent::Text { .. }))
+    });
+    assert!(w.sessions.changes().open_turn_id(&a.chat_id).is_none());
+    // (what the user does then is in no turn)
+    std::fs::write(&note, "the user's\n").unwrap();
+    a.send(message("two")).unwrap();
+    wait_for("written", || sent(&fa).len() == 2);
+    fa.events(vec![finished_event(TurnFinishReason::Completed)]);
+    wait_for("the second end", || {
+        let ends = |e: &&AgentEventEnvelope| matches!(e.event, AgentEvent::TurnFinished { .. });
+        a.snapshot(0).1.iter().filter(ends).count() == 2
+    });
+    assert!(cards(&a).is_empty(), "{:?}", cards(&a));
+}
+
 /// A process that keeps exiting before it takes the message: the message is reported as not
 /// sent, and its secret notes go back to the chat.
 #[test]

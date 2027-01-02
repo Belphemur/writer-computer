@@ -461,7 +461,11 @@ impl Approver for AppApprover {
     }
 
     fn before_vault_writes(&self, paths: &[String]) -> Vec<String> {
-        self.chat.note_vault_writes(paths)
+        self.chat.without_undo(paths)
+    }
+
+    fn ledger(&self) -> Option<Box<dyn crate::vault_writes::Ledger>> {
+        self.chat.ledger()
     }
 
     fn records_changes(&self) -> bool {

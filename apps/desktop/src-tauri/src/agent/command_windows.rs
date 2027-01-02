@@ -1,7 +1,8 @@
 //! When a chat's shell commands are running: the windows in which a vault change seen by the file
 //! watcher is blamed on a `Bash` call. Tauri-free and pure (times are passed in). Owned by
 //! `changes.rs`, which turns an explained change into a "changed by a command" record.
-//! Spec: `SPECs/native-agent-spec.md` "Turn changes" (shell commands).
+//! Spec: `SPECs/native-agent-spec.md` "Turn changes" (shell commands). A call of a tool of Writer's in
+//! a server process the backend starts has a window too (`runner::Session::changes_unseen`).
 //!
 //! One window per `Bash` call, main agent or sub-agent, keyed by its tool call id: it opens at the
 //! call's `tool-call-started` (the CLI runs an auto-allowed tool ~10 ms after its `tool_use`, so

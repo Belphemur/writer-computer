@@ -10,7 +10,7 @@
 //! path nor contents are ever logged. The CLI half is `cli::cmd_render`.
 
 use super::{boxed, BoxFuture, Call, CommandDescriptor, ErrorCode, IpcError, Rpc, VaultRule};
-use crate::{previews, vault_ops};
+use crate::{previews, vault_ops, vault_writes};
 use base64::Engine;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::path::{Path, PathBuf};
@@ -207,6 +207,8 @@ async fn render(call: Call, args: RenderArgs, command: Render) -> Result<RenderR
         }
     };
     let scale = scale_of(args.scale, format)?;
+    // asked for now: the picture is the turn's that asked for it, however long the window draws
+    let chat = call.in_app_chat();
     let to = match (command.to, args.overwrite) {
         (to, false) => to,
         (Destination::Create, true) => Destination::Replace,
@@ -261,13 +263,17 @@ async fn render(call: Call, args: RenderArgs, command: Render) -> Result<RenderR
                 .map(|p| p.to_string_lossy().into_owned())
                 .map_err(|_| IpcError::new(ErrorCode::Internal, "could not write the preview"));
         };
-        if to == Destination::Replace {
-            // `target` has no link in it: one that appears now is replaced, not followed
-            vault_ops::write_bytes(&target, &bytes)?;
-        } else if !vault_ops::create_bytes_in_place(&target, &bytes)? {
-            return Err(already_exists(&image));
-        }
-        Ok(image)
+        let write = || {
+            if to == Destination::Replace {
+                // `target` has no link in it: one that appears now is replaced, not followed
+                vault_ops::write_bytes(&target, &bytes).map(|()| true)
+            } else {
+                vault_ops::create_bytes_in_place(&target, &bytes)
+            }
+        };
+        vault_writes::reported(&root, chat.and_then(|chat| chat.ledger()), write)?
+            .then_some(image.clone())
+            .ok_or_else(|| already_exists(&image))
     })
     .await?;
     Ok(RenderReply { path })

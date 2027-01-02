@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Files an agent changes with Writer's own tools (create, append, move, bases, drawings, icons, skills) now show on the turn's Changes card, with Undo where it can lose nothing, and version history records them as the agent's, on the desktop and on a server. Undo of a moved file gives it its old path back.
 - Writer server: a picture or PDF from a Matrix room is fetched with one request that Writer cuts at 20 MB and at its time limit, so a homeserver cannot send more than that.
 - Writer server: "Always" for a tool that is not a shell command is kept in the server's own secret store, as the rule its card showed, and the next request it covers has no card. Agents on a server can no longer edit Claude Code's settings files.
 - Writer server: Linux 6.18 is the oldest supported kernel; a server on an older one says so in its row. The row also says when the agents' confinement leaves the secret store's key agent reachable.
