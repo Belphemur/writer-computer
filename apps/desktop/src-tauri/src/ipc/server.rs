@@ -643,6 +643,27 @@ pub struct DirectLink {
     pub caller: InAppCaller,
     /// Is the chat's process that made the call still there? Polled while the command runs.
     pub alive: Arc<dyn Fn() -> bool + Send + Sync>,
+    /// The chat as it is when the call starts: its turn is the call's ([`super::ChatHandle::ledger`]).
+    chat: Option<Arc<dyn super::ChatHandle>>,
+}
+
+impl DirectLink {
+    pub fn new(
+        dispatcher: Arc<Dispatcher>,
+        runtime: tokio::runtime::Handle,
+        call: crate::agent::ports::InAppCall,
+    ) -> DirectLink {
+        DirectLink {
+            chat: dispatcher.host.chat(&call.chat),
+            dispatcher,
+            runtime,
+            caller: InAppCaller {
+                chat: call.chat,
+                tool_call: call.tool_call,
+            },
+            alive: call.alive,
+        }
+    }
 }
 
 /// How often [`DirectLink`] looks whether the call's process is still there.
@@ -678,5 +699,10 @@ impl crate::cli::AppLink for DirectLink {
 
     fn command_panicked(&self, feature: Option<&'static str>) {
         self.dispatcher.host.command_panicked(feature);
+    }
+
+    fn ledger(&self) -> Option<Box<dyn crate::vault_writes::Ledger>> {
+        // a file whose text could not be kept is changed all the same: it is listed with no Undo
+        self.chat.as_ref()?.ledger()
     }
 }

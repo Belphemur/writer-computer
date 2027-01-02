@@ -132,6 +132,14 @@ pub fn is_tool(spec: &CommandSpec) -> bool {
     !EXCLUDED.contains(&spec.name)
 }
 
+/// Does the tool `name` of a server process the backend starts ([`super::AgentCall`]) change the
+/// vault there, where the app only sees the files change? Not a chat-bound one: the app does that.
+pub fn writes_out_of_the_app(name: &str) -> bool {
+    registry::commands().any(|c| {
+        tool_name(c) == name && is_tool(c) && c.writes && !c.chat_bound() && !c.own_version
+    })
+}
+
 /// The commands served as tools right now: the registry minus [`EXCLUDED`] and minus the commands
 /// of a feature whose switch is off.
 pub fn tool_specs(env: &Env) -> Vec<&'static CommandSpec> {
@@ -342,7 +350,9 @@ fn call_result(
         Ok(inv) => inv,
         Err(e) => return error(format!("{}: {e}", spec.name)),
     };
-    let out = execute_invocation(&inv, cwd, env);
+    let run = || execute_invocation(&inv, cwd, env);
+    let ledger = (!spec.own_version).then(|| env.app.ledger()).flatten();
+    let out = crate::vault_writes::reported(Path::new(vault), ledger, run);
     if out.code != EXIT_OK {
         let text = out.stderr.trim().trim_start_matches("writer: ").to_string();
         return error(capped(if text.is_empty() { out.stdout } else { text }));
@@ -891,6 +901,21 @@ mod tests {
 
     fn text_of(result: &Value) -> String {
         result["content"][0]["text"].as_str().unwrap().to_string()
+    }
+
+    /// What runs in the host is the version history's own: another command there would drop out of the
+    /// turn's changes, and needs a fact of its own.
+    #[test]
+    fn only_the_history_tools_make_their_own_version() {
+        for c in registry::commands() {
+            // (each of them, and no other: one that reads makes none)
+            let history = c.writes && c.feature == Some("git");
+            assert_eq!(c.own_version, history, "{}", c.name);
+        }
+        assert!(writes_out_of_the_app("create") && writes_out_of_the_app("base_create"));
+        for not in ["read", "git_restore", "skill_create", "run_python", "Write"] {
+            assert!(!writes_out_of_the_app(not), "{not}");
+        }
     }
 
     /// ADR 2026-12-16: the shell route prints the text the tool returns (one handler), so the

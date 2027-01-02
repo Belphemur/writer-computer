@@ -475,15 +475,11 @@ impl Drop for HostRuntime {
 
 impl crate::agent::ports::AppLinkPort for HostAppLink {
     fn link(&self, call: crate::agent::ports::InAppCall) -> Arc<dyn crate::cli::AppLink> {
-        Arc::new(crate::ipc::server::DirectLink {
-            dispatcher: Arc::clone(&self.dispatcher),
-            runtime: self.runtime.handle().clone(),
-            caller: crate::ipc::InAppCaller {
-                chat: call.chat,
-                tool_call: call.tool_call,
-            },
-            alive: call.alive,
-        })
+        Arc::new(crate::ipc::server::DirectLink::new(
+            Arc::clone(&self.dispatcher),
+            self.runtime.handle().clone(),
+            call,
+        ))
     }
 }
 

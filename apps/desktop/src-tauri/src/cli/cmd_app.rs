@@ -59,6 +59,14 @@ pub trait AppLink: Send + Sync {
     /// (`None`: core), the way the socket reports a feature command that panics (ADR 2026-11-17).
     /// Nothing to report from the `writer` binary, whose panic ends its own process.
     fn command_panicked(&self, _feature: Option<&'static str>) {}
+
+    /// Hears what the tool that runs changes in the vault (`vault_writes`): it is the turn's, for its
+    /// Changes card, its Undo and its version. The `writer` binary's server cannot
+    /// say which chat called it (one serves every chat of a vault): the app sees that call in the
+    /// backend's own stream and watches the vault meanwhile (`mcp::writes_out_of_the_app`).
+    fn ledger(&self) -> Option<Box<dyn crate::vault_writes::Ledger>> {
+        None
+    }
 }
 
 /// The `writer` binary's link: the local socket of the running app (`ipc::client`).

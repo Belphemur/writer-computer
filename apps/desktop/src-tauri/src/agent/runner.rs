@@ -14,6 +14,7 @@
 
 use super::api;
 use super::backend::Backend;
+use super::call_changes::CallChanges;
 use super::card_note::{CardNote, ReviewOutcome};
 use super::changes::{ChangeStore, ClosedTurn};
 use super::chat_store::{self, id8};
@@ -1793,10 +1794,11 @@ impl Session {
                             .pending
                             .values()
                             .any(|p| p.command_call.as_deref() == Some(tool_call_id));
-                        if tools.is_shell(tool) && !waiting {
+                        if self.changes_unseen(&g, tool) && !waiting {
                             let by = g.subs.author_of(Some(tool_call_id));
                             self.changes.command_started(
                                 &self.chat_id,
+                                &self.root,
                                 tool_call_id,
                                 by.as_ref(),
                                 Instant::now(),
@@ -1853,7 +1855,9 @@ impl Session {
                     } => {
                         let by = g.subs.author_of(tool_call_id.as_deref());
                         captures.push((tool.clone(), input.clone(), by));
-                        if let Some(call) = tool_call_id.as_deref().filter(|_| tools.is_shell(tool))
+                        if let Some(call) = tool_call_id
+                            .as_deref()
+                            .filter(|_| self.changes_unseen(&g, tool))
                         {
                             self.changes
                                 .command_finished(&self.chat_id, call, Instant::now());
@@ -1895,6 +1899,10 @@ impl Session {
                             g.tool_names.clear();
                             // taken before `apply` flushes a queued message that starts the next turn
                             closed = self.changes.close_turn(&self.chat_id);
+                            // calls that began and ended in this very batch (a resync) ran long
+                            // ago: what is on disk now is not what they found, and the next turn
+                            // must not hold it
+                            captures.clear();
                         }
                     }
                     _ => {}
@@ -2209,7 +2217,7 @@ impl Session {
                         suggestions: suggestions.clone(),
                         command_call: tool_call_id
                             .clone()
-                            .filter(|_| self.backend.tools().is_shell(tool)),
+                            .filter(|_| self.changes_unseen(g, tool)),
                         shell: self.backend.tools().is_shell(tool),
                         question: None,
                     },
@@ -2399,6 +2407,21 @@ impl Session {
             text: tool_route::COLLISION_NOTICE.into(),
             lasting: true,
         })
+    }
+
+    /// Does a call of `tool` change the vault where the app sees only the files change: the shell,
+    /// or a tool of Writer's in a server process the backend starts? The watcher's reports are then
+    /// the call's while it runs (`command_windows.rs`). In-process a tool says itself what it writes
+    /// (`vault_writes`).
+    fn changes_unseen(&self, g: &Inner, tool: &str) -> bool {
+        let tools = self.backend.tools();
+        let served_apart = || g.launch.mcp.as_ref().is_some_and(|w| !w.in_band());
+        let writes = || {
+            tool_route::server_prefix(tools)
+                .and_then(|prefix| tool.strip_prefix(prefix.as_str()))
+                .is_some_and(crate::cli::mcp::writes_out_of_the_app)
+        };
+        tools.is_shell(tool) || (served_apart() && writes())
     }
 
     /// Marks a call (or its permission request) of a tool named like Writer's that Writer did not
@@ -3318,7 +3341,7 @@ impl Session {
             turn_in_session(g.turn_seq),
             g.queue.len()
         ));
-        self.changes.begin_turn(&self.chat_id);
+        self.changes.begin_turn(&self.chat_id, turn);
         g.last_activity = Instant::now();
         if g.state == AgentSessionState::Idle || g.state == AgentSessionState::Reconnecting {
             self.set_state(g, AgentSessionState::Running, "flush_queue");
@@ -4315,8 +4338,13 @@ impl Session {
         if let (PermissionResolution::Allowed, Some(call)) = (resolution, &p.command_call) {
             // the command runs from now
             let by = g.subs.author_of(Some(call));
-            self.changes
-                .command_started(&self.chat_id, call, by.as_ref(), Instant::now());
+            self.changes.command_started(
+                &self.chat_id,
+                &self.root,
+                call,
+                by.as_ref(),
+                Instant::now(),
+            );
         }
         self.transport.answer_permission(request_id, reply);
         self.log.push(AgentEvent::PermissionResolved {
@@ -5063,11 +5091,37 @@ impl Session {
         true
     }
 
-    /// A script's copy-back is about to write `rels` in the vault (ADR 2026-12-10): their
-    /// pre-images go to the turn's Changes card, so the writes show there with Undo.
-    pub(crate) fn note_vault_writes(&self, rels: &[String]) -> Vec<String> {
+    /// Of `rels`, the files Undo could not bring back once they are changed: a script's copy-back
+    /// (ADR 2026-12-10) leaves those alone.
+    pub(crate) fn without_undo(&self, rels: &[String]) -> Vec<String> {
         self.changes
-            .capture_paths(&self.chat_id, self.root_dir(), rels, None)
+            .without_undo(&self.chat_id, self.root_dir(), rels)
+    }
+
+    /// The turn a call that starts now is made in.
+    pub(crate) fn turn_of_call(&self) -> u64 {
+        self.changes.turn_of(&self.chat_id)
+    }
+
+    /// Hears what a call made in the turn `turn` changes in the vault.
+    pub(crate) fn call_changes(self: &Arc<Self>, turn: u64) -> CallChanges {
+        let me = Arc::clone(self);
+        CallChanges::new(
+            Arc::clone(&self.changes),
+            &self.chat_id,
+            self.root_dir().to_path_buf(),
+            turn,
+            move |summary| me.late_changes(turn, summary),
+        )
+    }
+
+    /// What a call of turn `turn` changed after that turn was over: a record of its own, under the
+    /// chat's name.
+    fn late_changes(&self, turn: u64, summary: TurnChangesSummary) {
+        log::info!(target: "agent", "agent: {} file(s) changed after their turn was over", summary.files.len());
+        self.log.push(AgentEvent::TurnChanges(summary.clone()));
+        self.emit_turn_finished_for(turn, Some(&summary), Vec::new());
+        self.push_session_changes();
     }
 
     /// The outcome of a call that answered "still waiting" (`ipc::finish_later`): the agent hears

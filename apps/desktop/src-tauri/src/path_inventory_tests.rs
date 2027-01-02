@@ -265,7 +265,7 @@ const LOOKS: Table = &[
         &[
             ("code_files.rs", 1),
             ("fs_entry.rs", 14),
-            ("open_folder.rs", 11),
+            ("open_folder.rs", 12),
             ("skills_run.rs", 17),
             ("vault_ops.rs", 17),
         ],
@@ -300,7 +300,7 @@ const LOOKS: Table = &[
         "the vault: what is there, how big and since when, to list it, name it or refuse; its text is read elsewhere",
         &[
             ("agent/branch_notes.rs", 2),
-            ("agent/changes.rs", 13),
+            ("agent/changes.rs", 31),
             ("agent/chat_store.rs", 21),
             ("agent/config_sync.rs", 7),
             ("agent/files.rs", 2),
@@ -361,6 +361,7 @@ const LOOKS: Table = &[
             ("skills_store.rs", 27),
             ("spellcheck/personal.rs", 1),
             ("vault_events.rs", 1),
+            ("vault_writes.rs", 6),
             ("watcher.rs", 4),
         ],
     ),

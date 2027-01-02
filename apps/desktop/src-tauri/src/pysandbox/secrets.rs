@@ -174,10 +174,15 @@ pub trait Approver: Sync {
         Vec::new()
     }
 
+    /// Hears what the copy-back (ADR 2026-12-10) changes in the vault, for the turn's Changes card.
+    /// The default: nobody does.
+    fn ledger(&self) -> Option<Box<dyn crate::vault_writes::Ledger>> {
+        None
+    }
+
     /// The vault-relative paths the run is about to create, change or delete (copy-back, ADR
-    /// 2026-12-10), told once before the first write: the app keeps their pre-images for the turn's
-    /// Changes card. Returns the paths whose pre-image could not be kept: those are refused, never
-    /// written (no Undo). The default: nothing to tell, nothing refused.
+    /// 2026-12-10), asked once before the first write. Returns those whose text could not be kept for
+    /// Undo: they are refused, never written. The default: nothing refused.
     fn before_vault_writes(&self, _paths: &[String]) -> Vec<String> {
         Vec::new()
     }

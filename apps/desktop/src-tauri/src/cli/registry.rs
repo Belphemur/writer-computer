@@ -300,6 +300,9 @@ pub struct CommandSpec {
     /// agents' processes do not see. The socket command (`Feature::ipc_commands`) by which a backend's
     /// `writer mcp` has the host run it ([`super::mcp::InHost`]); a shell is refused.
     pub in_host: Option<&'static str>,
+    /// What it changes in the vault is saved as a version of its own (a restore, a merge, a sync), so
+    /// it is never among the changes of the agent's turn that called it.
+    pub own_version: bool,
     /// What the tool's description says in this environment, appended to `summary` in the tool
     /// list (a setting the model should know: whether the network is available). `None`: the
     /// summary alone. Never part of `help`, which is the same everywhere.
@@ -713,6 +716,7 @@ macro_rules! cmd {
             asks_when: &[],
             gate: None,
             in_host: None,
+            own_version: false,
             note: None,
             mcp_default_flags: &[],
             secret_param: None,

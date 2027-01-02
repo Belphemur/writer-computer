@@ -22,6 +22,7 @@ use crate::settings_snapshot::SNAPSHOT_ENV;
 use crate::spawn_identity::tests_support::host_identity;
 use crate::test_script::{write_program, Gate};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -700,6 +701,68 @@ fn called(tool: &str, call: &str, input: &Value) -> [String; 2] {
             json!({"input": input, "executed": false}),
         ),
     ]
+}
+
+/// What a tool of Writer's server writes is its turn's. The program's one `writer mcp` cannot say which
+/// chat called it, so the host takes the change from the watcher while the stream shows the call.
+#[test]
+fn what_a_tool_of_its_writer_server_writes_is_a_change_of_the_turn() {
+    use crate::agent::api::{FileChangeKind, TurnFinished, TURN_FINISHED};
+    let (s, program) = served(true);
+    let (gateway, (chat, _said), env, server) = chatting(&s, &program);
+    let ended = Arc::new(parking_lot::Mutex::new(Vec::new()));
+    let heard = Arc::clone(&ended);
+    let listen = move |t: &TurnFinished| heard.lock().push((t.chat_id.clone(), t.files.clone()));
+    let points = s.host.points().unwrap();
+    points.extend_raw(&TURN_FINISHED, "test", listen);
+    let there: BTreeSet<String> = ignore::WalkBuilder::new(&s.root)
+        .standard_filters(false)
+        .build()
+        .flatten()
+        .filter_map(|e| Some(e.path().strip_prefix(&s.root).ok()?.to_str()?.to_string()))
+        .collect();
+    let input = json!({"path": "Plants.md", "content": "water"});
+    for event in called("writer_create", "call_1", &input) {
+        server.emit(&event);
+    }
+    let sessions = crate::features::control_chat_sessions(&s.host).unwrap();
+    wait_for("the call is seen", || {
+        sessions.changes().open_turn_id(&chat).is_some()
+    });
+    let answer = &mcp(&s, &env, &[call("create", input)])[0]["result"];
+    assert_eq!(answer["isError"], false, "{answer}");
+    // what the watcher tells, told here: under load macOS reports a file many seconds late
+    let root = s.root.canonicalize().unwrap();
+    let paths = vec![root.join("Plants.md")];
+    sessions.paths_changed(crate::serve::SERVE_LABEL, &root, paths, Vec::new());
+    wait_for("the change is the chat's", || {
+        sessions
+            .changes()
+            .session_summary(&chat, &s.root)
+            .is_some_and(|c| c.files.iter().any(|f| f.path == "Plants.md"))
+    });
+    let event = |kind: &str, mut data: Value| {
+        data["sessionID"] = json!(SESSION);
+        server.emit(&json!({"id": "e", "created": 1, "type": kind, "data": data}).to_string());
+    };
+    event(
+        "session.tool.success",
+        json!({"assistantMessageID": "msg_1", "id": "call_1", "content": [], "metadata": {}, "executed": false}),
+    );
+    event("session.execution.succeeded", json!({}));
+    wait_for("the turn ended", || !ended.lock().is_empty());
+    let (of, files) = ended.lock().remove(0);
+    assert_eq!(of, chat);
+    // the vault's own files, made just before, can be reported as late as during the call
+    // (`command_windows`): only those may be beside it
+    let files: Vec<_> = files
+        .iter()
+        .map(|f| (f.kind, f.path.as_str()))
+        .filter(|(_, path)| !there.contains(*path))
+        .collect();
+    // (no history here to say that it was not there before)
+    assert_eq!(files, [(FileChangeKind::Edit, "Plants.md")]);
+    gateway.shutdown();
 }
 
 /// The plugin Writer wrote for the program, loaded by Node with a `ctx` that stands for OpenCode's.

@@ -808,6 +808,9 @@ pub struct FileChange {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rendered: Option<crate::text_diff::note::NoteDiff>,
     pub undo: UndoState,
+    /// Why there is no Undo, where the answer helps the user.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_why: Option<String>,
 }
 
 /// One note of the session diff: its summary and the diff against the first-touch version.
@@ -1588,6 +1591,7 @@ mod tests {
                 truncated: false,
                 rendered: None,
                 undo: UndoState::ChangedSince,
+                undo_why: None,
             }],
             bash: true,
         };
