@@ -2,7 +2,8 @@
 
 ## As built (2027-01-01)
 
-All four phases are on `feat/phase-15-server-parity`, one pull request (#134) to the default branch. Each lane
+All four phases were built on `feat/phase-15-server-parity` and merged into the default branch on 2027-01-01 by
+one pull request (#134, squash commit `f2529ecc`). Each lane
 was a stacked pull request with one blind review, squashed into the phase branch:
 
 | Phase | Lane                                                            | PR   | Commit     |
@@ -23,7 +24,7 @@ was a stacked pull request with one blind review, squashed into the phase branch
 | 18    | B the sign-in to them                                           | #148 | `0960cbe2` |
 | 17    | one download that Writer bounds, for a room's pictures and PDFs | #149 | `9e7ff987` |
 | 15    | a server's lasting tool approvals in Writer's own store         | #150 | `305f99c6` |
-| all   | the review threads of #134, the rulings, the container proof    | #151 | see the PR |
+| all   | the review threads of #134, the rulings, the container proof    | #151 | `8e6ef9e6` |
 
 **Not built:** syncing a mounted folder that is already a clone; "Key file" in the setup dialog; a list of the
 approvals a server keeps; free text from a followed pane; the room's line when an MCP server needs a sign-in;
